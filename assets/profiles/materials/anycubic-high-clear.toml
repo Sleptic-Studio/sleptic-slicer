@@ -1,0 +1,74 @@
+[identity]
+id = "anycubic-high-clear"
+brand = "Anycubic"
+family = "clear"
+name = "High Clear Resin"
+profile_version = "1.1.0"
+
+[intent]
+target_layer_height_mm = 0.05
+
+[defaults]
+density_g_ml = 1.1
+bottom_layer_count = 5
+price_per_liter = 44.0
+support_overhang_angle_deg = 45.0
+
+[defaults.scale_compensation_pct]
+x = 0.0
+y = 0.0
+z = 0.0
+
+[per_printer.generic-machine]
+light_off_delay_s = 0.5
+normal_exposure_sec = 4.0
+bottom_exposure_sec = 25.0
+bottom_layer_count = 5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 360.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m5-pm5]
+light_off_delay_s = 0.5
+normal_exposure_sec = 4.0
+bottom_exposure_sec = 25.0
+bottom_layer_count = 5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 300.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m5s-pm5s]
+light_off_delay_s = 0.5
+normal_exposure_sec = 4.0
+bottom_exposure_sec = 25.0
+bottom_layer_count = 5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 300.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m5s-pro-m5sp]
+light_off_delay_s = 0.5
+normal_exposure_sec = 4.0
+bottom_exposure_sec = 30.0
+bottom_layer_count = 5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 360.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m7-pm7]
+light_off_delay_s = 1.0
+normal_exposure_sec = 4.0
+bottom_exposure_sec = 35.0
+bottom_layer_count = 4
+lift_distance_mm = 8.0
+lift_speed_mm_min = 360.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m7-pro-pwsz]
+light_off_delay_s = 0.5
+normal_exposure_sec = 4.0
+bottom_exposure_sec = 25.0
+bottom_layer_count = 4
+lift_distance_mm = 8.0
+lift_speed_mm_min = 360.0
+retract_speed_mm_min = 360.0

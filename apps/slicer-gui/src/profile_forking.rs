@@ -78,7 +78,7 @@ pub(crate) fn forked_resin(
     copy_blocks.retain(|printer, _| sections.printer_blocks.contains(printer));
     let intent = if sections.with_intent { source.intent } else { Default::default() };
     let defaults = if sections.with_defaults { source.defaults } else { Default::default() };
-    Ok(MaterialProfile { extension: false, identity, intent, defaults, per_printer: copy_blocks })
+    Ok(MaterialProfile { extension: false, identity, intent, defaults, per_printer: copy_blocks, variants: source.variants.clone() })
 }
 
 /// The name in lowercase words joined by `-` (`Tough Grey 2` gives

@@ -695,6 +695,27 @@ fn previews_background_and_geometry() {
     let p = crate::preview::render_mesh(&m, 30, 30, [1, 2, 3]);
     assert_eq!(p.len(), 2700);
     assert!(p.as_chunks::<3>().0.iter().any(|p| *p != [1, 2, 3]));
+    // R302: the model is drawn in sand (red over blue), not the old blue.
+    assert!(p.as_chunks::<3>().0.iter().filter(|p| **p != [1, 2, 3]).all(|p| p[0] > p[2]));
+}
+/// R336: previews draw the part in its resin's colour: every model pixel
+/// is that colour, shaded (no channel brighter than the colour, the
+/// channels in its proportions).
+#[test]
+fn previews_draw_the_model_in_the_given_colour() {
+    let m = mesh();
+    for rgb in [[200u8, 40, 30], [40, 90, 210], [250, 250, 250]] {
+        let p = crate::preview::render_mesh_in(&m, 30, 30, [1, 2, 3], rgb);
+        let model: Vec<[u8; 3]> = p.as_chunks::<3>().0.iter().copied().filter(|p| *p != [1, 2, 3]).collect();
+        assert!(!model.is_empty());
+        for px in model {
+            let shade = f64::from(px[0]) / f64::from(rgb[0]);
+            assert!(shade > 0.4 && shade <= 1.0, "{px:?} from {rgb:?}");
+            for k in 0..3 {
+                assert!((f64::from(px[k]) - f64::from(rgb[k]) * shade).abs() <= 1.5, "{px:?} from {rgb:?}");
+            }
+        }
+    }
 }
 #[test]
 fn io_failures_surface() {
@@ -802,4 +823,32 @@ fn another_parts_unit_is_ignored_for_the_roots() {
     });
     let (g, _) = read_threemf_from_package(&package).unwrap();
     assert_eq!(leaves(&g)[0].vertices[1].coords(), [1.0, 0.0, 0.0]);
+}
+
+/// A scene drawn part by part is pixel for pixel the scene merged into one
+/// mesh and drawn (a 306-part stack merged 69 million triangles, gigabytes,
+/// for a thumbnail): parts moved, turned and overlapping, a shared mesh.
+#[test]
+fn a_scene_drawn_part_by_part_is_the_merged_scene() {
+    let cube = Arc::new(sc_mesh_fixtures::unit_cube_mesh());
+    let mut scene = Scene::new();
+    let poses = [
+        Transform3D::Identity,
+        Transform3D::Affine(AffineTransform3D::from_translation([0.4, 0.3, 0.2])),
+        Transform3D::Affine(AffineTransform3D::from_translation([2.0, -1.0, 0.0]))
+            .compose(&Transform3D::Affine(AffineTransform3D::from_rotation_z(0.7))),
+        Transform3D::Affine(AffineTransform3D::from_uniform_scale(1.7)),
+    ];
+    for pose in poses {
+        let id = scene.add_leaf(None, pose, LeafPayload::Mesh(cube.clone())).unwrap();
+        scene.add_root(id).unwrap();
+    }
+    let merged = scene.merge_meshes().unwrap().unwrap();
+    for (w, h) in [(256, 256), (64, 48), (31, 77)] {
+        let rgb = [200, 120, 40];
+        let one = crate::preview::render_mesh_in(&merged, w, h, [242; 3], rgb);
+        let parts = crate::preview::render_scene_in(&scene, w, h, [242; 3], rgb).unwrap().unwrap();
+        assert_eq!(one, parts, "{w} x {h}");
+    }
+    assert_eq!(crate::preview::render_scene(&Scene::new(), 8, 8, [0; 3]).unwrap(), None, "no faces, no picture");
 }

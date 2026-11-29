@@ -9,4 +9,4 @@ pub mod scanline;
 pub mod accuracy;
 pub mod pixel_map;
 
-pub use scanline::rasterize_layer;
+pub use scanline::{rasterize_layer, recycle};

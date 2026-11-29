@@ -252,7 +252,7 @@ fn decide_repair(
         }
         // No scene any more is the outdated case; the revision check above
         // makes it unreachable in practice.
-        Err(EditRefused::Empty) => RepairVerdict::DroppedOutdated,
+        Err(EditRefused::Empty | EditRefused::Stacked) => RepairVerdict::DroppedOutdated,
         Err(EditRefused::Refused(error)) => RepairVerdict::Refused(error),
     }
 }

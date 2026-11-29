@@ -33,7 +33,10 @@ impl SliceParams {
 pub(crate) struct SliceResult {
     /// The plate's joined contours in world coordinates (saving, the layer
     /// view).
-    pub merged: ContourStack,
+    /// Shared by every holder (the plate's result, the held slice, saving
+    /// and export): a 306-part stack's contours took 7 GB, and each copy
+    /// another 7.
+    pub merged: std::sync::Arc<ContourStack>,
     /// Its layers; saving compares them with what slicing now would give.
     pub schedule: LayerSchedule,
     /// The inputs' fingerprint, saved so reopening can tell whether the
@@ -43,6 +46,39 @@ pub(crate) struct SliceResult {
     /// The profile it was really made with. Export uses this one, since the
     /// profiles on disk may have changed since.
     pub profile: SliceProfile,
+}
+
+impl Drop for SliceResult {
+    /// The last holder of the contours frees them on a thread of their own:
+    /// a 306-part stack's 2.3 million polygons took seconds to free, and the
+    /// window froze for them whenever a new slice (or project) replaced one.
+    fn drop(&mut self) {
+        let empty = std::sync::Arc::new(ContourStack::new_unchecked(Vec::new()));
+        let merged = std::mem::replace(&mut self.merged, empty);
+        if std::sync::Arc::strong_count(&merged) == 1 && !merged.is_empty() {
+            release_off_thread(merged);
+        }
+    }
+}
+
+/// Drops `value` on a new thread (on this one if none can be started).
+pub(crate) fn release_off_thread<T: Send + 'static>(value: T) {
+    let handle = std::thread::Builder::new()
+        .name("release".into())
+        .spawn(move || drop(value));
+    #[cfg(test)]
+    if let Ok(handle) = handle {
+        RELEASES.with(|released| released.borrow_mut().push(handle));
+    }
+    #[cfg(not(test))]
+    let _ = handle;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The threads [`release_off_thread`] started on this (test) thread.
+    pub(crate) static RELEASES: std::cell::RefCell<Vec<std::thread::JoinHandle<()>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What pressing Slice should do about the slice held.

@@ -88,11 +88,10 @@ export component TransformPanel inherits Rectangle {
     in property <string> bbox-x-text;
     in property <string> bbox-y-text;
     in property <string> bbox-z-text;
-    // One-click plate-alignment actions. Both are pure translations,
+    // One-click plate alignment. A pure translation,
     // same as the Position fields, computed from the object's actual
     // world-space bounding box on the Rust side.
     callback center-on-plate-requested();
-    callback drop-to-plate-requested();
     // True while a new file is loading. Disables every interactive
     // element in the panel (each field, both buttons — `Rectangle`
     // itself has no `enabled` property to gate the whole subtree at
@@ -198,17 +197,6 @@ export component TransformPanel inherits Rectangle {
 
                 Tooltip {
                     text: @markdown("\{@tr("Transform" => "Centres the object over the plate on X and Y. Z is untouched.")}");
-                }
-            }
-            Button {
-                text: @tr("Transform" => "Drop to plate");
-                enabled: !root.loading;
-                clicked => {
-                    root.drop-to-plate-requested();
-                }
-
-                Tooltip {
-                    text: @markdown("\{@tr("Transform" => "Moves the object straight down (or up) until its lowest point rests on the plate. X and Y are untouched.")}");
                 }
             }
         }

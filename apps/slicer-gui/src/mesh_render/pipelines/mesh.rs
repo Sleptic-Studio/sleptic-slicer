@@ -14,6 +14,12 @@ use super::{Recipe, bind_one, pipeline_layout, render_pipeline, shader, uniform_
 
 pub(in crate::mesh_render) struct MeshPipeline {
     pub(in crate::mesh_render) pipeline: wgpu::RenderPipeline,
+    /// Depth only, no colour or stencil (R316): run over every part before
+    /// a clear resin's parts are drawn, so only the nearest surface of the
+    /// whole print is shaded. Without it, shells inside the part and parts
+    /// overlapping each other (a support's cone in its pillar) showed
+    /// through as extra surfaces.
+    pub(in crate::mesh_render) depth_prepass: wgpu::RenderPipeline,
     pub(in crate::mesh_render) uniform_buffer: wgpu::Buffer,
     pub(in crate::mesh_render) uniforms_bind_group: wgpu::BindGroup,
     /// The layout of a scene's part table; every uploaded scene binds its
@@ -30,8 +36,21 @@ fn depth_and_marks() -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
         format: DEPTH_FORMAT,
         depth_write_enabled: Some(true),
-        depth_compare: Some(Compare::Less),
+        // Less or equal: after the depth pre-pass the nearest surface is
+        // drawn again at exactly its own depth.
+        depth_compare: Some(Compare::LessEqual),
         stencil,
+        bias: Default::default(),
+    }
+}
+
+/// The pre-pass's depth: written and tested, the stencil left alone.
+fn depth_first() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(Compare::Less),
+        stencil: Default::default(),
         bias: Default::default(),
     }
 }
@@ -50,7 +69,7 @@ impl MeshPipeline {
             let layout = pipeline_layout(device, "mesh-viewer pll", &[&frame_layout, &models_bind_group_layout]);
 
             // Position and normal.
-            let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+            let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
             let corners = wgpu::VertexBufferLayout {
                 array_stride: size_of::<SceneUploadVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -63,12 +82,42 @@ impl MeshPipeline {
                 Recipe {
                     label: "mesh-viewer pipeline",
                     shader: &shader,
-                    vertices: &[corners],
+                    vertices: &[corners.clone()],
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull: Some(wgpu::Face::Back),
                     depth: Some(depth_and_marks()),
                     samples: MSAA_SAMPLES,
+                    // R315: clear resin is drawn see-through. The image
+                    // stays opaque (alpha: one over the rest), so the view
+                    // never shows the window behind it.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    color_writes: true,
+                },
+            );
+            let depth_prepass = render_pipeline(
+                device,
+                &layout,
+                Recipe {
+                    label: "mesh-viewer depth pre-pass",
+                    shader: &shader,
+                    vertices: &[corners.clone()],
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull: Some(wgpu::Face::Back),
+                    depth: Some(depth_first()),
+                    samples: MSAA_SAMPLES,
                     blend: None,
+                    color_writes: false,
                 },
             );
 
@@ -80,7 +129,7 @@ impl MeshPipeline {
                 mapped_at_creation: false,
             });
             let uniforms_bind_group = bind_one(device, "mesh-viewer uniforms bg", &frame_layout, uniform_buffer.as_entire_binding());
-            MeshPipeline { pipeline, uniform_buffer, uniforms_bind_group, models_bind_group_layout }
+            MeshPipeline { pipeline, depth_prepass, uniform_buffer, uniforms_bind_group, models_bind_group_layout }
         })
     }
 }

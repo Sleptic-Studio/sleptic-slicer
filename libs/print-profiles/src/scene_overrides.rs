@@ -30,6 +30,40 @@ pub struct SceneOverrides {
     pub layer_height_mm: Option<PositiveFiniteMm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_compensation_pct: Option<ScaleCompensation>,
+    /// Variable layer height (R282): the tallest step a sloped surface may
+    /// show, mm. Set, layers thin down where surfaces are nearly flat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_layer_step_mm: Option<PositiveFiniteMm>,
+    /// The thinnest variable layer, mm (default: a fifth of the layer height).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_layer_min_mm: Option<PositiveFiniteMm>,
+    /// Smoothing of variable layers (R291, as Orca's Smooth): the radius in
+    /// layers of the blur over layer heights; none or 0 is no smoothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_layer_smooth_radius: Option<u32>,
+    /// Smoothing never thickens a layer past its adaptive height (Orca's
+    /// "Keep min").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_layer_keep_min: Option<bool>,
+}
+impl SceneOverrides {
+    /// These overrides less the values a resin profile sets (exposures,
+    /// bottom layers, light-off delay, lift and retract): a plate that
+    /// changes resin prints the new resin's values, not ones typed for the
+    /// old one. Layer height, compensation and variable layers stay.
+    pub fn without_resin_values(self) -> Self {
+        Self {
+            transition_layers: None,
+            light_off_delay_s: None,
+            bottom_layer_count: None,
+            normal_exposure_sec: None,
+            bottom_exposure_sec: None,
+            lift_distance_mm: None,
+            lift_speed_mm_min: None,
+            retract_speed_mm_min: None,
+            ..self
+        }
+    }
 }
 #[derive(Deserialize)]
 struct SceneOverridesDocument {
@@ -46,6 +80,14 @@ struct SceneOverridesDocument {
     retract_speed_mm_min: Option<PositiveFiniteMmPerMin>,
     layer_height_mm: Option<PositiveFiniteMm>,
     scale_compensation_pct: Option<ScaleCompensation>,
+    #[serde(default)]
+    variable_layer_step_mm: Option<PositiveFiniteMm>,
+    #[serde(default)]
+    variable_layer_min_mm: Option<PositiveFiniteMm>,
+    #[serde(default)]
+    variable_layer_smooth_radius: Option<u32>,
+    #[serde(default)]
+    variable_layer_keep_min: Option<bool>,
 }
 impl TryFrom<SceneOverridesDocument> for SceneOverrides {
     type Error = &'static str;
@@ -79,6 +121,10 @@ impl TryFrom<SceneOverridesDocument> for SceneOverrides {
             retract_speed_mm_min: v.retract_speed_mm_min,
             layer_height_mm: v.layer_height_mm,
             scale_compensation_pct: v.scale_compensation_pct,
+            variable_layer_step_mm: v.variable_layer_step_mm,
+            variable_layer_min_mm: v.variable_layer_min_mm,
+            variable_layer_smooth_radius: v.variable_layer_smooth_radius,
+            variable_layer_keep_min: v.variable_layer_keep_min,
         })
     }
 }
@@ -92,6 +138,10 @@ pub struct PlateSettings {
     pub aa: Option<AaLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_layer_height: Option<PositiveFiniteMm>,
+    /// The plate's resin (R337: each plate may print a different one);
+    /// `None` (projects from before) uses the project's resin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resin: Option<MaterialId>,
 }
 impl PlateSettings {
     pub fn parse(s: &str) -> Result<Self, toml_edit::de::Error> {

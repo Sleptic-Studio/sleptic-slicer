@@ -128,6 +128,11 @@ pub struct MaterialProfile {
     pub defaults: MaterialDefaults,
     #[serde(default)]
     pub per_printer: BTreeMap<CalibrationTarget, MaterialPerPrinter>,
+    /// Settings that differ by product or colour (R341: makers give a black
+    /// or a clear bottle of the same resin other exposures, and a resin's
+    /// 2.0 version other values than its 1.0).
+    #[serde(default, rename = "variant", skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<MaterialVariant>,
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -141,6 +146,8 @@ struct MaterialDocument {
     defaults: MaterialDefaults,
     #[serde(default)]
     per_printer: BTreeMap<CalibrationTarget, CalibrationDocument>,
+    #[serde(default)]
+    variant: Vec<MaterialVariant>,
     per_environment: Option<support_settings::Retired>,
     per_session_state: Option<support_settings::Retired>,
 }
@@ -196,6 +203,7 @@ impl TryFrom<MaterialDocument> for MaterialProfile {
             intent: v.intent,
             defaults: v.defaults,
             per_printer,
+            variants: v.variant,
         })
     }
 }
@@ -401,12 +409,97 @@ impl MaterialDefaults {
         self.support_overhang_angle_deg.unwrap_or(45.0)
     }
 }
+/// Settings for one product or colour of a resin (R341). `product` and
+/// `color` are the makers' names, as the resin colour list names them; a
+/// variant with only a colour applies to that colour of every product. Its
+/// blocks override only the fields they set, printer by printer.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MaterialVariant {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub per_printer: BTreeMap<CalibrationTarget, MaterialPerPrinter>,
+}
+impl MaterialVariant {
+    /// How well this variant fits a product and colour: `None` when it names
+    /// another, else 2 for its product plus 1 for its colour (the most
+    /// specific variant wins).
+    fn fit(&self, product: Option<&str>, color: Option<&str>) -> Option<u8> {
+        let same = |mine: &Option<String>, wanted: Option<&str>| match mine {
+            None => Some(false),
+            Some(name) => wanted
+                .is_some_and(|w| w.trim().eq_ignore_ascii_case(name.trim()))
+                .then_some(true),
+        };
+        let product = same(&self.product, product)?;
+        let color = same(&self.color, color)?;
+        (product || color).then_some(u8::from(product) * 2 + u8::from(color))
+    }
+}
+/// The variant of `variants` for a product and colour, if one fits.
+pub fn matching_variant<'a>(
+    variants: &'a [MaterialVariant],
+    product: Option<&str>,
+    color: Option<&str>,
+) -> Option<&'a MaterialVariant> {
+    let mut best: Option<(u8, &MaterialVariant)> = None;
+    for v in variants {
+        if let Some(score) = v.fit(product, color)
+            && best.is_none_or(|(b, _)| score > b)
+        {
+            best = Some((score, v));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+/// The calibration blocks with a variant laid over them: each of the
+/// variant's blocks overrides the fields it sets of the same block (a
+/// printer's own block, made from the generic one when the base has none).
+/// A variant's generic block changes only the generic block, so a printer
+/// the maker gave its own values keeps them.
+pub fn with_variant(
+    per_printer: &BTreeMap<CalibrationTarget, MaterialPerPrinter>,
+    variant: Option<&MaterialVariant>,
+) -> BTreeMap<CalibrationTarget, MaterialPerPrinter> {
+    let mut out = per_printer.clone();
+    let Some(variant) = variant else {
+        return out;
+    };
+    let generic = per_printer.get(&CalibrationTarget::Generic).copied().unwrap_or_default();
+    for (target, top) in &variant.per_printer {
+        let under = per_printer.get(target).copied().unwrap_or(generic);
+        out.insert(target.clone(), top.over(under));
+    }
+    out
+}
+impl MaterialPerPrinter {
+    /// These values, with `under`'s where these leave a field unset.
+    pub fn over(self, under: Self) -> Self {
+        Self {
+            motion: self.motion.or(under.motion),
+            transition_layers: self.transition_layers.or(under.transition_layers),
+            bottom_compensation_mm: self.bottom_compensation_mm.or(under.bottom_compensation_mm),
+            xy_compensation_mm: self.xy_compensation_mm.or(under.xy_compensation_mm),
+            aa_levels: self.aa_levels.or(under.aa_levels),
+            light_off_delay_s: self.light_off_delay_s.or(under.light_off_delay_s),
+            normal_exposure_sec: self.normal_exposure_sec.or(under.normal_exposure_sec),
+            bottom_exposure_sec: self.bottom_exposure_sec.or(under.bottom_exposure_sec),
+            bottom_layer_count: self.bottom_layer_count.or(under.bottom_layer_count),
+            lift_distance_mm: self.lift_distance_mm.or(under.lift_distance_mm),
+            lift_speed_mm_min: self.lift_speed_mm_min.or(under.lift_speed_mm_min),
+            retract_speed_mm_min: self.retract_speed_mm_min.or(under.retract_speed_mm_min),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveMaterial {
     pub identity: MaterialIdentity,
     pub intent: MaterialIntent,
     pub defaults: MaterialDefaults,
     pub per_printer: BTreeMap<CalibrationTarget, MaterialPerPrinter>,
+    pub variants: Vec<MaterialVariant>,
 }
 impl From<MaterialProfile> for EffectiveMaterial {
     fn from(m: MaterialProfile) -> Self {
@@ -415,6 +508,7 @@ impl From<MaterialProfile> for EffectiveMaterial {
             intent: m.intent,
             defaults: m.defaults,
             per_printer: m.per_printer,
+            variants: m.variants,
         }
     }
 }
@@ -512,6 +606,14 @@ impl EffectiveMaterial {
     }
     pub fn per_printer(&self) -> &BTreeMap<CalibrationTarget, MaterialPerPrinter> {
         &self.per_printer
+    }
+    /// This resin as one product and colour of it prints (R341): the
+    /// variant that fits laid over the calibration blocks. With no variant
+    /// fitting, the resin as it is.
+    pub fn for_variant(mut self, product: Option<&str>, color: Option<&str>) -> Self {
+        let variant = matching_variant(&self.variants, product, color).cloned();
+        self.per_printer = with_variant(&self.per_printer, variant.as_ref());
+        self
     }
     pub fn calibration_for(
         &self,

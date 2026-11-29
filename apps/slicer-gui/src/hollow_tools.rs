@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Sleptic-Source-1.0
 //! Editable hollow settings travel with the mesh and its undo snapshot.
 use sc_mesh_core::{IndexedMesh, IndexedTriangle, Normal, Vertex, indexed_mesh::MeshMetadata};
-use sc_print_glue::hollow::{DrainHole, hollow_with_holes};
+use sc_print_glue::hollow::{DrainHole, HollowedMesh, drill_hollowed};
 use sc_scene::{NodeId, Scene};
 use sc_scene_edit::SceneEdit;
 use serde::{Deserialize, Serialize};
@@ -183,7 +183,7 @@ fn closest_on_triangle(
 /// original (a point on the mirror plane) is left out.
 fn placed_holes(
     mesh: &IndexedMesh,
-    cavity: &sc_print_glue::hollow::HollowedMesh,
+    cavity: &HollowedMesh,
     request: &DrainRequest,
 ) -> Result<Vec<([f64; 3], [f64; 3], f64)>, String> {
     let mut lo = [f64::INFINITY; 3];
@@ -303,6 +303,45 @@ pub(crate) fn remove(scene: &Scene, id: NodeId) -> Option<SceneEdit> {
     })
 }
 
+/// The last hollow made, by model and wall: adding, removing or clearing
+/// drain holes reuses it instead of hollowing again (R282: every hole added
+/// hollowed the model twice).
+static LAST_HOLLOW: std::sync::Mutex<Option<(u64, Arc<HollowedMesh>)>> = std::sync::Mutex::new(None);
+
+fn hollowed(mesh: &IndexedMesh, thickness: f64) -> Result<Arc<HollowedMesh>, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    thickness.to_bits().hash(&mut hasher);
+    for v in &mesh.vertices {
+        v.coords().map(f32::to_bits).hash(&mut hasher);
+    }
+    for f in &mesh.faces {
+        f.vertices.map(u32::from).hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    let mut last = LAST_HOLLOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((k, h)) = last.as_ref()
+        && *k == key
+    {
+        return Ok(Arc::clone(h));
+    }
+    let h = Arc::new(sc_print_glue::hollow::hollow(mesh, thickness).map_err(|e| e.to_string())?);
+    *last = Some((key, Arc::clone(&h)));
+    Ok(h)
+}
+
+/// Whether a hollow with holes `kept..total` just added is refused for the
+/// holes it could not cut (`skipped`). A hole the user placed is refused so
+/// they can move it; Auto picked its spots itself, so one it cannot cut is
+/// left out and the others stay, as the command line does. Auto is refused
+/// only when none of its holes could be cut (Sleptic scan: Grip.STL's second
+/// floor hole failed, and the whole part stayed solid with a message to
+/// "move" a hole the user never placed).
+fn refuses_skipped(auto: bool, kept: usize, total: usize, skipped: &[usize]) -> bool {
+    let new = skipped.iter().filter(|&&i| i >= kept).count();
+    if auto { new > 0 && new == total - kept } else { new > 0 }
+}
+
 /// Rebuild from the saved original, never from a previously voxelized surface.
 pub(crate) fn edit(
     scene: &Scene,
@@ -345,6 +384,9 @@ pub(crate) fn edit(
         HoleChange::Auto(diameter) => Some(*diameter),
         _ => None,
     };
+    let initial = hollowed(&baked, thickness)?;
+    let kept = s.holes.len();
+    let adding = matches!(change, HoleChange::Add(_) | HoleChange::Auto(_));
     match change {
         HoleChange::Add(request) => {
             if !(request.diameter_mm.is_finite() && request.diameter_mm > 0.0)
@@ -354,8 +396,6 @@ pub(crate) fn edit(
             {
                 return Err(sc_print_glue::hollow::HollowError::InvalidDrain.to_string());
             }
-            let initial =
-                sc_print_glue::hollow::hollow(&baked, thickness).map_err(|e| e.to_string())?;
             for (position, direction, depth) in placed_holes(&baked, &initial, &request)? {
                 let p = local_point(position);
                 let end = local_point(std::array::from_fn(|i| position[i] + direction[i]));
@@ -374,21 +414,20 @@ pub(crate) fn edit(
         _ => {}
     }
     if let Some(diameter) = auto {
-        let initial =
-            sc_print_glue::hollow::hollow(&baked, thickness).map_err(|e| e.to_string())?;
-        for p in initial.suggested_holes {
+        if !(diameter.is_finite() && diameter > 0.0) {
+            return Err(sc_print_glue::hollow::HollowError::InvalidDrain.to_string());
+        }
+        // Through each cavity floor's own wall (R282), not down to the
+        // model's lowest point through whatever lies below.
+        for hole in sc_print_glue::hollow::drain_holes(&baked, &initial, diameter) {
+            let p = hole.position;
             let local = local_point(p);
-            let end = local_point([p[0], p[1], p[2] - 1.0]);
-            let bottom = baked
-                .vertices
-                .iter()
-                .map(|v| f64::from(v.coords()[2]))
-                .fold(f64::INFINITY, f64::min);
+            let end = local_point(std::array::from_fn(|i| p[i] + hole.direction[i]));
             s.holes.push(Hole {
                 position: local,
                 direction: std::array::from_fn(|i| end[i] - local[i]),
                 diameter,
-                depth: p[2] - bottom + 1.0,
+                depth: hole.depth_mm,
             });
         }
     }
@@ -412,7 +451,15 @@ pub(crate) fn edit(
             }
         })
         .collect();
-    let result = hollow_with_holes(&baked, thickness, &holes).map_err(|e| e.to_string())?;
+    let result = drill_hollowed((*initial).clone(), &holes);
+    // A hole just asked for that cannot be cut is refused; older ones that
+    // no longer cut (the wall changed) are dropped from the list.
+    if adding && refuses_skipped(auto.is_some(), kept, s.holes.len(), &result.skipped_holes) {
+        return Err(sc_print_glue::hollow::HollowError::DrillFailed.to_string());
+    }
+    for &i in result.skipped_holes.iter().rev() {
+        s.holes.remove(i);
+    }
     s.saved_mm3 = result.saved_mm3 / volume_scale(&world);
     let mut mesh =
         sc_scene::bake_mesh_to_world(&result.mesh, &inverse).map_err(|e| e.to_string())?;
@@ -495,7 +542,7 @@ pub(crate) fn drain_risk(
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if let Some((_, id, before, world, baked, lo)) = candidates.into_iter().next() {
+    if let Some((distance, id, before, world, baked, _)) = candidates.into_iter().next() {
         if let Some(s) = settings(&before) {
             return edit(scene, id, s.thickness, HoleChange::Auto(diameter));
         }
@@ -503,7 +550,12 @@ pub(crate) fn drain_risk(
             position: point,
             direction: [0.0, 0.0, -1.0],
             diameter_mm: diameter,
-            depth_mm: point[2] - lo[2] + 1.0,
+            // Through the floor under the cup only (R282), not down to the
+            // model's lowest point.
+            depth_mm: distance
+                + sc_print_glue::hollow::exit_below(&baked, [point[0], point[1], point[2] - distance - 0.01])
+                    .unwrap_or(0.0)
+                + 1.0,
         };
         let result =
             sc_print_glue::hollow::drill_holes(&baked, &[hole]).map_err(|e| e.to_string())?;

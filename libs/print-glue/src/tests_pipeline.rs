@@ -222,9 +222,9 @@ fn first_height_snaps_to_step_without_normal_height_range_clamping() {
             PackingMode::None,
         )
         .unwrap();
-        let LayerSchedule::Uniform(grid) = profile.schedule();
-        assert_eq!(grid.first_layer_height().value(), first);
-        assert_eq!(grid.total_layers().get(), count);
+        let grid = profile.schedule();
+        assert_eq!(grid.first_layer_height_mm(), first);
+        assert_eq!(grid.total_layers(), count);
     }
     let mut missing_height = material.clone();
     missing_height.intent.target_layer_height_mm = None;
@@ -552,4 +552,24 @@ fn fingerprint_error_messages_are_stable() {
     let listed = SliceInputFingerprintError::Enumeration(empty);
     assert_eq!(listed.to_string(), "Cannot enumerate fingerprint inputs: scene has no mesh leaves to slice");
     assert!(listed.source().is_some());
+}
+
+/// A rotated part's layers end at its real top. The rotated box of a
+/// non-box mesh reaches higher than the mesh, which left empty layers that
+/// cure nothing at the end of tilted and auto-oriented prints.
+#[test]
+fn layers_end_at_a_rotated_parts_real_top() {
+    let (printer, _) = selection();
+    let mut scene = Scene::new();
+    let tilt = AffineTransform3D::from_translation([0., 0., 1.]).compose(&AffineTransform3D::from_rotation_x(std::f64::consts::FRAC_PI_4));
+    let node = scene
+        .add_leaf(None, Transform3D::Affine(tilt), LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::aob_saddle_tetrahedron())))
+        .unwrap();
+    scene.add_root(node).unwrap();
+    let real_top = f64::from(scene.tight_aabb().unwrap().unwrap().max()[2]);
+    let boxed_top = f64::from(scene.aabb().unwrap().unwrap().max()[2]);
+    assert!(boxed_top > real_top + 0.5, "the rotated box overshoots: {boxed_top} vs {real_top}");
+    let profile = slice_profile_for_scene(&scene, &printer.hardware, mm(0.05), None, AaLevel::Off, PackingMode::None).unwrap();
+    let expected = total_layers_for_height(real_top, 0.05, 0.05).unwrap().get();
+    assert_eq!(profile.schedule().total_layers(), expected);
 }

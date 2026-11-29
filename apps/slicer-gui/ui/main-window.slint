@@ -12,7 +12,8 @@ export struct CubeFace { id: int, facing: float, label: string, label-path: stri
 // One facet of the view cube's rounded edges and corners (SVG path, cube px).
 export struct CubeRound { path: string, facing: float }
 export struct NavAxis { label: string, x0: float, y0: float, x: float, y: float, visible: bool }
-import { CheckBox, ComboBox, LineEdit, Palette, ProgressIndicator, Slider, SpinBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { ComboBox, LineEdit, Palette, ProgressIndicator, SpinBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { CheckBox, Slider } from "accent-widgets.slint";
 import { PrimaryButton } from "primary-button.slint";
 import { HomePage, DevicePage, ProjectPage, RecentProject, DriveRow, HistoryRow, PlateRow } from "hub-pages.slint";
 export { RecentProject, DriveRow, HistoryRow, PlateRow }
@@ -82,11 +83,19 @@ component WorkTab inherits Rectangle {
 
     // An icon-only tab is narrower.
     property <length> side: root.caption == "" ? 10px : 14px;
-    property <brush> ink: root.current ? ShellTheme.accent-text : Palette.foreground;
+    // The workspace's colour (R299): the open tab's icon and underline.
+    in property <color> tint: ShellTheme.icon-blue;
+    property <brush> ink: Palette.foreground;
 
     border-radius: 12px;
-    // The open tab is filled; another shades while the pointer is on it.
-    background: root.current ? ShellTheme.accent : touch.has-hover ? ShellTheme.field : transparent;
+    // The open tab is a quiet grey with its workspace colour under it;
+    // another shades while the pointer is on it.
+    background: root.current || touch.has-hover ? ShellTheme.field : transparent;
+    if root.current: Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - 3px;
+        width: parent.width - 2 * root.side; height: 3px; border-radius: 1.5px;
+        background: root.tint;
+    }
     accessible-role: button;
     accessible-label: root.caption != "" ? root.caption : root.name;
     accessible-action-default => { root.chosen(); }
@@ -109,11 +118,13 @@ component WorkTab inherits Rectangle {
                 source: root.icon;
                 width: 16px;
                 height: 16px;
-                colorize: root.ink;
+                colorize: root.current ? root.tint : root.ink;
             }
         }
 
-        Text {
+        // An icon-only tab has no text, so no spacing pushes its icon off
+        // centre (R304).
+        if root.caption != "": Text {
             text: root.caption;
             color: root.ink;
             font-weight: root.current ? 700 : 400;
@@ -303,7 +314,7 @@ component IconTool inherits Rectangle {
     property <string> tooltip-text: root.enabled || root.disabled-reason == "" ? root.label : root.label + " - " + root.disabled-reason;
     in property <bool> enabled: true;
     in property <bool> active: false;
-    // 0 blue, 1 yellow, 2 red (ShellTheme.icon-tint); -1 plain text colour.
+    // 0 blue, 1 yellow, 2 red (ShellTheme.icon-tint); 3 the sand accent; -1 plain text colour.
     in property <int> tint: -1;
     callback clicked();
     accessible-role: button;
@@ -325,25 +336,95 @@ component IconTool inherits Rectangle {
 component AutoPrepareTool inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> disabled-reason;
+    // The mode it prepares for (Functional, Hybrid, Artistic), shown on the
+    // button's right-hand part, whose arrow opens the choice: a split button,
+    // as Bambu's Slice plate and PreForm's printer pick (the mode is what
+    // Auto prepare does, so it stays in sight rather than in a settings page).
+    in property <string> mode;
+    // A window too narrow for it leaves the mode part out, so the toolbar
+    // keeps its width: the mode is then chosen in More (and named in the
+    // button's tooltip).
+    in property <bool> split: true;
     property <string> label: @tr("Auto prepare");
     property <string> tip: @tr("Auto prepare: orient, arrange and add supports");
+    property <string> mode-tip: @tr("Auto prepare for: {}", root.mode);
     callback clicked();
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-description: root.tip;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
+    callback choose-mode();
     height: 36px; border-radius: ShellTheme.radius;
     border-width: 1px; border-color: root.enabled ? ShellTheme.icon-yellow.transparentize(0.4) : ShellTheme.border;
-    background: touch.has-hover && root.enabled ? ShellTheme.icon-yellow.transparentize(0.82) : transparent;
     opacity: root.enabled ? 1 : 0.5;
     HorizontalLayout {
-        padding-left: 8px; padding-right: 10px; spacing: 6px;
-        VerticalLayout { alignment: center; Image { source: @image-url("icons/auto-prepare.svg"); width: 20px; height: 20px; colorize: root.enabled ? ShellTheme.icon-yellow : ShellTheme.muted; } }
-        Text { text: root.label; vertical-alignment: center; color: ShellTheme.text; font-weight: 600; }
+        Rectangle {
+            accessible-role: button;
+            accessible-label: root.label;
+            accessible-description: root.tip;
+            accessible-enabled: root.enabled;
+            accessible-action-default => { if root.enabled { root.clicked(); } }
+            border-radius: ShellTheme.radius;
+            background: touch.has-hover && root.enabled ? ShellTheme.icon-yellow.transparentize(0.82) : transparent;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px; spacing: 6px;
+                VerticalLayout { alignment: center; Image { source: @image-url("icons/auto-prepare.svg"); width: 20px; height: 20px; colorize: root.enabled ? ShellTheme.icon-yellow : ShellTheme.muted; } }
+                Text { text: root.label; vertical-alignment: center; color: ShellTheme.text; font-weight: 600; }
+            }
+            touch := TouchArea { mouse-cursor: root.enabled ? pointer : default; clicked => { if root.enabled { root.clicked(); } } }
+            Tooltip { text: @markdown("\{root.enabled || root.disabled-reason == "" ? root.tip + " (" + root.mode + ")" : root.tip + " - " + root.disabled-reason}"); }
+        }
+        if root.split: Rectangle { width: 1px; background: root.enabled ? ShellTheme.icon-yellow.transparentize(0.6) : ShellTheme.border; }
+        if root.split: Rectangle {
+            accessible-role: button;
+            accessible-label: @tr("Auto prepare mode");
+            accessible-description: root.mode;
+            accessible-enabled: root.enabled;
+            accessible-action-default => { if root.enabled { root.choose-mode(); } }
+            border-radius: ShellTheme.radius;
+            background: mode-touch.has-hover && root.enabled ? ShellTheme.icon-yellow.transparentize(0.82) : transparent;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 6px; spacing: 4px;
+                Text { text: root.mode; vertical-alignment: center; color: ShellTheme.muted; font-size: 12px; }
+                VerticalLayout { alignment: center; Image { source: @image-url("icons/chevron-down.svg"); width: 12px; height: 12px; colorize: ShellTheme.muted; } }
+            }
+            mode-touch := TouchArea { mouse-cursor: root.enabled ? pointer : default; clicked => { if root.enabled { root.choose-mode(); } } }
+            Tooltip { text: @markdown("\{root.mode-tip}"); }
+        }
     }
-    touch := TouchArea { mouse-cursor: root.enabled ? pointer : default; clicked => { if root.enabled { root.clicked(); } } }
-    Tooltip { text: @markdown("\{root.enabled || root.disabled-reason == "" ? root.tip : root.tip + " - " + root.disabled-reason}"); }
+}
+
+// One of Auto prepare's modes in its menu: the name, what it is for, and a
+// tick on the one in use.
+component ModeRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> chosen;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-description: root.detail;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => { root.clicked(); }
+    min-height: layout.preferred-height;
+    border-radius: ShellTheme.radius;
+    background: touch.has-hover ? ShellTheme.field : transparent;
+    layout := HorizontalLayout {
+        padding: 8px; spacing: 8px;
+        Rectangle {
+            width: 14px;
+            if root.chosen: Path {
+                width: 12px; height: 12px; y: 3px;
+                viewbox-width: 12; viewbox-height: 12;
+                commands: "M 2 6.5 L 5 9.5 L 10 3";
+                stroke: ShellTheme.accent; stroke-width: 2px;
+                stroke-line-cap: round; stroke-line-join: round;
+                fill: transparent;
+            }
+        }
+        VerticalLayout { spacing: 2px;
+            Text { text: root.title; color: ShellTheme.text; font-weight: root.chosen ? 600 : 400; }
+            Text { text: root.detail; color: ShellTheme.muted; font-size: 12px; wrap: word-wrap; }
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 // Surface of every dropdown and popover: panel colour, hairline border and a
@@ -421,7 +502,7 @@ component SidebarBar inherits Rectangle {
     height: 34px; border-radius: 6px; background: ShellTheme.field;
     HorizontalLayout {
         padding-left: 8px; padding-right: 2px; spacing: 8px;
-        VerticalLayout { alignment: center; Image { source: root.icon; width: 16px; height: 16px; colorize: ShellTheme.icon-tint(0); } }
+        VerticalLayout { alignment: center; Image { source: root.icon; width: 16px; height: 16px; colorize: ShellTheme.muted; } }
         Text { text: root.title; color: ShellTheme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
         @children
     }
@@ -435,6 +516,14 @@ component PictureTile inherits Rectangle {
 }
 
 // One printer or resin in the "More printers / More resins" chooser (R101).
+// A colour of the selected resin's product (R305, R310).
+export struct ResinColorRow {
+    name: string,
+    swatch: color,
+    clear: bool,
+    current: bool,
+}
+
 export struct ChooserRow {
     // Not empty: a heading line (a brand's series, or a resin kind), not a choice.
     heading: string,
@@ -444,19 +533,38 @@ export struct ChooserRow {
     in-list: bool,
     // The current choice.
     current: bool,
+    // A series (or resin kind) card: opens its items (R293).
+    group: bool,
+    // A card's count ("6 printers").
+    detail: string,
+    // A resin the user tuned (R338): their own settings, not the maker's.
+    tuned: bool,
 }
 
-// One level of the Simple / Advanced / Expert switch.
+// One field of the resin tuning panel (R338).
+export struct TuneRow {
+    label: string,
+    unit: string,
+    value: string,
+    // The manufacturer's value, shown when the resin is tuned; empty otherwise.
+    original: string,
+}
+
+// One level of the Simple / Advanced / Expert switch, filled in its own
+// signature colour when active (R353): Simple blue, Advanced yellow, Expert red.
 component LevelTab inherits Rectangle {
     in property <string> label;
     in property <bool> active;
+    in property <color> tint: ShellTheme.accent;
+    // Dark text on the yellow, white on the blue and red.
+    in property <color> tint-text: ShellTheme.accent-text;
     callback clicked();
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
     border-radius: 11px;
-    background: root.active ? ShellTheme.accent : transparent;
-    Text { text: root.label; font-size: 12px; color: root.active ? ShellTheme.accent-text : ShellTheme.text; font-weight: root.active ? 700 : 400; horizontal-alignment: center; vertical-alignment: center; }
+    background: root.active ? root.tint : transparent;
+    Text { text: root.label; font-size: 12px; color: root.active ? root.tint-text : ShellTheme.text; font-weight: root.active ? 700 : 400; horizontal-alignment: center; vertical-alignment: center; }
     TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -468,9 +576,10 @@ component SettingsTab inherits Rectangle {
     accessible-role: tab;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    min-width: label-text.preferred-width + 14px;
-    label-text := Text { text: root.label; font-size: 13px; color: root.active ? ShellTheme.text : ShellTheme.muted; font-weight: root.active ? 700 : 400; horizontal-alignment: center; vertical-alignment: center; }
-    if root.active: Rectangle { y: parent.height - 2px; height: 2px; width: label-text.preferred-width; x: 7px; background: ShellTheme.accent; }
+    // Six tabs fit the sidebar (R293: "Others" ran past its edge).
+    min-width: label-text.preferred-width + 10px;
+    label-text := Text { text: root.label; font-size: 12px; color: root.active ? ShellTheme.text : ShellTheme.muted; font-weight: root.active ? 700 : 400; horizontal-alignment: center; vertical-alignment: center; }
+    if root.active: Rectangle { y: parent.height - 2px; height: 2px; width: label-text.preferred-width; x: (parent.width - self.width) / 2; background: ShellTheme.accent; }
     TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -479,7 +588,7 @@ component SettingsSection inherits HorizontalLayout {
     in property <string> title;
     in property <image> icon;
     padding-top: 8px; padding-bottom: 2px; spacing: 6px; height: 34px;
-    if root.icon.width > 0: VerticalLayout { alignment: center; Image { source: root.icon; width: 14px; height: 14px; colorize: ShellTheme.icon-tint(0); } }
+    if root.icon.width > 0: VerticalLayout { alignment: center; Image { source: root.icon; width: 14px; height: 14px; colorize: ShellTheme.muted; } }
     Text { text: root.title; color: ShellTheme.text; font-size: 13px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
 }
 
@@ -508,10 +617,14 @@ component StatTile inherits Rectangle {
 export component MainWindow inherits Window {
     // The open file's name, starred while it has unsaved changes, or the
     // app's name when nothing is open.
-    title: root.project-title != ""
-        ? (root.unsaved-changes ? "* " : "") + root.project-title
-        : @tr("Sleptic Slicer");
-    icon: @image-url("../assets/images/sleptic.svg");
+    // A test build can carry another name (SLEPTIC_APP_NAME at build time,
+    // app_state.rs) so it is never mistaken for the real app.
+    in property <string> brand: "Sleptic";
+    out property <string> shown-title: root.project-title != ""
+        ? (root.unsaved-changes ? "* " : "") + root.project-title + (root.brand == "Sleptic" ? "" : " - " + root.brand + " Slicer")
+        : (root.brand == "Sleptic" ? @tr("Sleptic Slicer") : root.brand + " Slicer");
+    title: root.shown-title;
+    icon: @image-url("../assets/images/sleptic-app.svg");
     default-font-family: "Noto Sans";
 
     min-height: 700px;
@@ -529,13 +642,15 @@ export component MainWindow inherits Window {
     changed motion-expanded => { root.sidebar-changed(); }
     changed supports-expanded => { root.sidebar-changed(); }
     // One floating tool panel at a time: they share the same spot.
-    changed supports-tool-active => { if root.supports-tool-active { root.hollow-tool-active = false; root.model-tools-active = false; } }
-    changed hollow-tool-active => { if root.hollow-tool-active { root.supports-tool-active = false; root.model-tools-active = false; } }
-    changed model-tools-active => { if root.model-tools-active { root.supports-tool-active = false; root.hollow-tool-active = false; } }
+    changed supports-tool-active => { if root.supports-tool-active { root.stack-tool-active = false; root.hollow-tool-active = false; root.model-tools-active = false; root.variable-tool-active = false; } }
+    changed hollow-tool-active => { if root.hollow-tool-active { root.stack-tool-active = false; root.supports-tool-active = false; root.model-tools-active = false; root.variable-tool-active = false; } }
+    changed variable-tool-active => { if root.variable-tool-active { root.stack-tool-active = false; root.supports-tool-active = false; root.model-tools-active = false; root.hollow-tool-active = false; } root.vlh-tool-opened(); }
+    changed model-tools-active => { if root.model-tools-active { root.stack-tool-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.variable-tool-active = false; } }
     property <bool> material-matches: root.settings-search == "" || root.settings-match(@tr("Normal exposure") + " " + @tr("Bottom exposure") + " " + @tr("Bottom layers") + " " + @tr("Transition layers") + " " + @tr("Light-off delay"), root.settings-search);
     property <bool> supports-matches: root.settings-search == "" || root.settings-match(@tr("Enable supports") + " " + @tr("Support preset") + " " + @tr("Support spacing") + " " + @tr("Overhang angle") + " " + @tr("Symmetric supports (detected models)") + " " + @tr("Tip contact diameter") + " " + @tr("Tip length") + " " + @tr("Contact depth") + " " + @tr("Shaft diameter") + " " + @tr("Tree supports") + " " + @tr("Branch angle limit") + " " + @tr("Min column diameter") + " " + @tr("Max column diameter") + " " + @tr("Lift") + " " + @tr("Raft") + " " + @tr("Lattice raft") + " " + @tr("Skate raft (pads under the columns)") + " " + @tr("Raft thickness") + " " + @tr("Raft margin") + " " + @tr("Base diameter") + " " + @tr("Base height"), root.settings-search);
-    property <bool> quality-matches: root.settings-search == "" || root.settings-match(@tr("Layer height") + " " + @tr("First layer height") + " " + @tr("Anti-aliasing") + " " + @tr("AA gray levels") + " " + @tr("Bottom compensation") + " " + @tr("XY compensation"), root.settings-search);
+    property <bool> quality-matches: root.settings-search == "" || root.settings-match(@tr("Layer height") + " " + @tr("First layer height") + " " + @tr("Variable layer detail") + " " + @tr("Finest variable layer") + " " + @tr("Smoothing radius") + " " + @tr("Keep min") + " " + @tr("Anti-aliasing") + " " + @tr("AA gray levels") + " " + @tr("Bottom compensation") + " " + @tr("XY compensation"), root.settings-search);
     property <bool> others-matches: root.settings-search == "" || root.settings-match(@tr("Arrange gap"), root.settings-search);
+    property <bool> hollow-matches: root.settings-search == "" || root.settings-match(@tr("Wall thickness") + " " + @tr("Drain diameter") + " " + @tr("Direction") + " " + @tr("Depth") + " " + @tr("Hole length") + " " + @tr("Mirror") + " " + @tr("Hollow"), root.settings-search);
     property <bool> motion-matches: root.settings-search == "" || root.settings-match(@tr("Lift distance") + " " + @tr("Lift speed") + " " + @tr("Retract speed"), root.settings-search);
     property <bool> process-matches: root.settings-search == "" || root.settings-match(@tr("Layer height") + " " + @tr("First layer height") + " " + @tr("Anti-aliasing") + " " + @tr("AA gray levels") + " " + @tr("Bottom compensation") + " " + @tr("XY compensation") + " " + @tr("Arrange gap"), root.settings-search);
     // Move (0) / Rotate (1) / Scale (2); -1 = no tool, the default: a
@@ -566,8 +681,29 @@ export component MainWindow inherits Window {
     // Preview opens on the 3D view of the sliced plate (R95: the top layer
     // alone often looked nearly empty, as if slicing had failed).
     in-out property <bool> preview-3d: true;
+    // Simulation (R282): the print as the printer runs it, driven from Rust
+    // (simulation.rs). Shown instead of the 2D layer when set.
+    in-out property <bool> preview-sim: false;
+    in-out property <bool> sim-playing: false;
+    in-out property <int> sim-speed-index: 1;
+    // The clock slider, 0 to 1000 (set from Rust as the clock runs).
+    in-out property <float> sim-slider: 0;
+    in property <string> sim-time-text;
+    in property <string> sim-phase-text;
+    in property <string> sim-layer-text;
+    in property <float> sim-plate-mm: 0;
+    in property <float> sim-printed-mm: 0;
+    in property <float> sim-part-x0-mm: 0;
+    in property <float> sim-part-w-mm: 1;
+    in property <float> sim-part-h-mm: 1;
+    in property <float> sim-lift-mm: 6;
+    in property <string> sim-outline;
+    in property <bool> sim-uv: false;
     in property <float> preview-plate-aspect: 1.6;
     in-out property <float> preview-zoom: 1;
+    // The 2D layer path is simplified for the zoom shown (Rust rebuilds it
+    // when a zoom step crosses a power of two): ask for the layer again.
+    changed preview-zoom => { root.layer-picked(); }
     in-out property <length> preview-pan-x: 0px;
     in-out property <length> preview-pan-y: 0px;
     in property <string> process-summary;
@@ -616,6 +752,11 @@ export component MainWindow inherits Window {
     in-out property <bool> orient-advanced: false;
     in-out property <bool> orient-options-open:false;
     in-out property <bool> orient-for-supports: true;
+    // Auto prepare's mode: 0 Functional, 1 Hybrid, 2 Artistic (saved with the
+    // sidebar).
+    in-out property <int> prepare-mode: 0;
+    changed prepare-mode => { root.sidebar-changed(); }
+    property <string> prepare-mode-name: root.prepare-mode == 2 ? @tr("Artistic") : root.prepare-mode == 1 ? @tr("Hybrid") : @tr("Functional");
     in-out property <float> orient-convenience-weight: 25;
     in-out property <int> orient-zero-support-head-start: 10;
     in-out property <float> orient-support-weight: 25;
@@ -687,6 +828,12 @@ export component MainWindow inherits Window {
     in property <int> object-plate-number: 0;
     callback plate-selected(int);
     callback add-plate-requested();
+    // Each plate's resin (R337): its colour per plate (a dot on the tab),
+    // whether the plates' resins differ, and the sidebar's "Plate N".
+    in property <[color]> plate-resin-colors;
+    in property <bool> plate-resins-differ;
+    in property <string> resin-plate-label;
+    callback use-resin-for-all-plates();
     // Plate tabs viewer (thumbnail list of plates) shown / hidden by the
     // toggle at the top right of the viewport.
     in-out property <bool> plate-tabs-visible: true;
@@ -756,6 +903,48 @@ export component MainWindow inherits Window {
     in-out property <bool> drain-tool-active: false;
     in-out property <int> expanded-risk-kind: -1;
     in-out property <bool> hollow-tool-active: false;
+    // Variable layer height tool (R287): its panel, and whether the tool is
+    // on for the selected model.
+    in-out property <bool> variable-tool-active: false;
+    in property <bool> selected-variable-layers: false;
+    in-out property <float> vlh-quality: 0.5;
+    in-out property <int> vlh-radius: 5;
+    in-out property <bool> vlh-keep-min: false;
+    // The tool's graph (R355, as Orca's): the selected model's curve, bottom
+    // up, each row's layer height as a share of the print's own.
+    in property <[float]> vlh-rows;
+    in property <float> vlh-min-frac: 0.2;
+    in property <string> vlh-height-text;
+    in property <string> vlh-min-text;
+    in property <string> vlh-extent-text;
+    in property <string> vlh-layers-text;
+    in property <float> vlh-brush-frac: 0.08;
+    in property <bool> vlh-has-curve;
+    callback vlh-tool-opened();
+    // A stroke at a share of the model's height: 0 thicker, 1 thinner,
+    // 2 smooth, 3 back to the print's height.
+    callback vlh-paint(float, int);
+    callback vlh-paint-end();
+    callback vlh-hover(float);
+    callback vlh-brush(int);
+    callback vlh-adaptive(float);
+    callback vlh-smooth(int, bool);
+    callback vlh-reset();
+    changed section => { root.vlh-tool-opened(); }
+    // Stack tiers (Scaffolding, R362): the plate printed several times over,
+    // each copy on a tray of its own on short legs.
+    in-out property <bool> stack-tool-active: false;
+    changed stack-tool-active => { if root.stack-tool-active { root.supports-tool-active = false; root.model-tools-active = false; root.hollow-tool-active = false; root.variable-tool-active = false; } }
+    in-out property <int> stack-tiers: 0;
+    in property <int> stack-fit: 0;
+    in property <int> stack-parts-per-tier: 0;
+    in property <string> stack-summary;
+    in property <string> stack-error;
+    in property <bool> stack-busy;
+    in property <bool> stack-stacked;
+    callback stack-tool-opened();
+    callback stack-apply(int);
+    callback stack-unstack();
     in-out property <string> hollow-saved-text;
     in-out property <int> suction-cup-count: 0;
     callback hollow-requested(bool);
@@ -765,29 +954,41 @@ export component MainWindow inherits Window {
     in-out property <bool> motion-expanded: true;
     in-out property <bool> supports-expanded: true;
     // Raft type, one choice (R105; three separate checkboxes allowed
-    // contradictions): 0 none, 1 solid, 2 lattice (least peel), 3 skate pads.
+    // contradictions): 0 none, 1 solid, 2 lattice (least peel), 3 skate pads,
+    // 4 dimple (solid on top, square contacts between vented grooves, R282).
     // Kept in step both ways with the three settings Rust reads and presets set.
     in-out property <int> support-raft-kind: 1;
     changed support-raft-kind => {
         root.support-raft = root.support-raft-kind > 0;
         root.support-lattice-raft = root.support-raft-kind == 2;
         root.support-skate-raft = root.support-raft-kind == 3;
+        root.support-dimple-raft = root.support-raft-kind == 4;
     }
     function raft-kind-from-settings() {
-        root.support-raft-kind = !root.support-raft ? 0 : root.support-skate-raft ? 3 : root.support-lattice-raft ? 2 : 1;
+        root.support-raft-kind = !root.support-raft ? 0 : root.support-skate-raft ? 3 : root.support-lattice-raft ? 2 : root.support-dimple-raft ? 4 : 1;
     }
     changed support-raft => { root.raft-kind-from-settings(); }
     changed support-lattice-raft => { root.raft-kind-from-settings(); }
     changed support-skate-raft => { root.raft-kind-from-settings(); }
+    changed support-dimple-raft => { root.raft-kind-from-settings(); }
     // The sidebar tab: 0 Quality, 1 Exposure, 2 Lift, 3 Supports, 4 Others (R98).
     in-out property <int> settings-tab: 0;
-    // The selected resin's colour for its bottle picture, guessed from its
-    // name (profiles have no colour field); grey like most standard resins.
+    // The colour of the resin the user has; models and supports are drawn
+    // in it (R121).
     in property <color> resin-color: #9aa0a6;
-    // The resin colour palette beside the Resin dropdown (R121); the
-    // models are drawn in `resin-color`.
-    in property <[color]> resin-swatches: [];
-    in property <[string]> resin-swatch-names: [];
+    // The models are drawn in the resin's colour, so a new colour needs a
+    // new frame of the 3D view (R312: it waited for the next click).
+    callback viewport-look-changed();
+    changed resin-color => { root.viewport-look-changed(); }
+    // The resin the user has is translucent (R309): its parts get a soft
+    // bright rim.
+    in property <bool> resin-clear: false;
+    changed resin-clear => { root.viewport-look-changed(); }
+    // The colours the selected product is sold in, from the maker's store
+    // (R305, R310), the user's marked; and the product's name.
+    in property <[ResinColorRow]> resin-color-rows: [];
+    in property <string> resin-color-label: "";
+    // A colour of `resin-color-rows` was picked.
     callback resin-color-picked(int);
     // Each profile's own picture (R100); empty falls back to the drawing.
     in property <image> printer-picture;
@@ -799,11 +1000,27 @@ export component MainWindow inherits Window {
     // The brands to filter by, "All" first; the one shown.
     in property <[string]> chooser-brands: [];
     in-out property <int> chooser-brand: 0;
+    // The series (or resin kind) open in the chooser, "" for none (R293).
+    in property <string> chooser-group-name: "";
+    callback chooser-group-back();
     callback chooser-brand-picked(int);
     in-out property <string> chooser-search;
     callback chooser-search-edited(string);
     callback chooser-picked(int);
     callback chooser-star(int);
+    // A resin row's "..." menu (R338): tune its settings, or go back to the maker's.
+    callback chooser-tune(int);
+    callback chooser-reset(int);
+    // The resin tuning panel (R338).
+    in-out property <bool> tune-open: false;
+    in property <string> tune-title;
+    in property <string> tune-subtitle;
+    in property <[TuneRow]> tune-rows: [];
+    in property <string> tune-message;
+    in property <bool> tune-can-reset: false;
+    callback tune-edited(int, string);
+    callback tune-save();
+    callback tune-reset();
     callback chooser-open-requested(int);
     changed settings-tab => { root.sidebar-changed(); }
     in property <string> object-volume-text;
@@ -904,7 +1121,6 @@ export component MainWindow inherits Window {
     in-out property <bool> perspective-view: false;
     callback projection-toggled(bool);
     callback scale-to-fit-requested();
-    callback drop-to-plate-requested();
     // A file is being dragged over the window (Rust sets this between
     // winit's `HoveredFile` and `DroppedFile` or `HoveredFileCancelled`); it
     // shows the "Drop to open" overlay. Not on Wayland until winit can
@@ -936,12 +1152,16 @@ export component MainWindow inherits Window {
     in-out property <bool> parts-panel-shown: true;
     // The right-hand panel slides in and out (R109): its width, which the
     // 3D view and the overlays beside it follow.
-    out property <length> right-panel-w: root.parts-panel-shown ? 284px : 0px;
+    // R358: hiding it hides Prepare's object list only; Preview's panel (the
+    // print statistics) always shows, as its layer slider and view are laid
+    // out beside it (hidden, the slider landed in the wrong place).
+    out property <bool> right-panel-open: root.parts-panel-shown || root.section == WorkspaceSection.Slice;
+    out property <length> right-panel-w: root.right-panel-open ? 284px : 0px;
     animate right-panel-w { duration: 180ms; easing: ease-in-out; }
     // The space the right panel takes, without the slide (R113): the 3D
     // view and its overlays resize once. Following the animated width
     // resized the GPU surface every frame, which flashed the view.
-    out property <length> right-panel-space: root.parts-panel-shown ? 284px : 0px;
+    out property <length> right-panel-space: root.right-panel-open ? 284px : 0px;
     // Models on the plate, support rows not counted (R109).
     in property <int> object-model-count;
     // Where the object list floats, saved per window. It keeps to one
@@ -1023,6 +1243,7 @@ export component MainWindow inherits Window {
     in-out property <string> support-contact-depth-mm: "0.1";
     in-out property <bool> support-lattice-raft: false;
     in-out property <bool> support-skate-raft: false;
+    in-out property <bool> support-dimple-raft: false;
     in-out property <string> support-min-column-diameter-mm: "0.8";
     in-out property <string> support-max-column-diameter-mm: "2";
     in-out property <bool> support-tree: true;
@@ -1107,7 +1328,12 @@ export component MainWindow inherits Window {
     in property <float> slice-view-plate-w: 1;
     in property <float> slice-view-plate-h: 1;
 
+    // The accent follows the workspace (R293): Preview yellow, Device red,
+    // the rest blue.
+    property <int> accent-area: root.hub-page == 1 ? 4 : root.hub-page == 2 ? 2 : root.hub-page == 3 ? 3 : (root.hub-page == 0 && root.section == WorkspaceSection.Slice) ? 1 : 0;
+    changed accent-area => { ShellTheme.area = self.accent-area; }
     init => {
+        ShellTheme.area = root.accent-area;
         ShellTheme.light = root.theme == ThemePreference.Light;
         Palette.color-scheme = root.theme == ThemePreference.Light ? ColorScheme.light : ColorScheme.dark;
     }
@@ -1205,6 +1431,12 @@ export component MainWindow inherits Window {
     callback layer-view-moved(bool, bool, length, length, length, length, bool);
     // The layer slider moved: Rust redraws so the cut follows the layer.
     callback layer-picked();
+    callback simulation-opened();
+    callback simulation-toggled();
+    // Leaving the Simulation view stops its clock.
+    callback simulation-closed();
+    callback simulation-seeked(float);
+    callback simulation-speed-picked(int);
     callback view-size-changed <=> mv.view-size-changed;
     // The 3D view's size as laid out this frame, read before rendering
     // (R116): its `changed width` handler runs only after the frame, so
@@ -1509,7 +1741,6 @@ export component MainWindow inherits Window {
             if (action == 9) { root.duplicate-requested(); }
             if (action == 10) { root.copy-key(); }
             if (action == 11) { root.center-on-plate-requested(); }
-            if (action == 12) { root.drop-to-plate-requested(); }
             if (action >= 13 && action <= 15) { root.mirror-requested(action - 13); }
             if (action == 16) { root.auto-orient-requested(); }
             if (action == 17) { root.hollow-requested(false); }
@@ -1522,32 +1753,44 @@ export component MainWindow inherits Window {
             root.context-action(action);
         }
         if root.place-face-tool-active && root.place-face-path != "": Path {
-            width: parent.width; height: parent.height;
+            // Slint fits a stroked path into its size less the stroke (items/path.rs);
+            // one stroke larger keeps the screen points where they are.
+            x: -1px / 2; y: -1px / 2;
+            width: parent.width + 1px; height: parent.height + 1px;
             viewbox-x: 0; viewbox-y: 0;
-            viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+            viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
             commands: root.place-face-path;
             fill: ShellTheme.accent.with-alpha(0.16);
             stroke: ShellTheme.accent.with-alpha(0.55); stroke-width: 1px;
         }
         if root.place-face-tool-active && root.place-face-hover-path != "": Path {
-            width: parent.width; height: parent.height;
+            // Slint fits a stroked path into its size less the stroke (items/path.rs);
+            // one stroke larger keeps the screen points where they are.
+            x: -2px / 2; y: -2px / 2;
+            width: parent.width + 2px; height: parent.height + 2px;
             viewbox-x: 0; viewbox-y: 0;
-            viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+            viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
             commands: root.place-face-hover-path;
             fill: ShellTheme.accent.with-alpha(0.5);
             stroke: ShellTheme.accent; stroke-width: 2px;
         }
         if root.rotate-ticks-path != "": Path {
-            width: parent.width; height: parent.height;
+            // Slint fits a stroked path into its size less the stroke (items/path.rs);
+            // one stroke larger keeps the screen points where they are.
+            x: -1.5px / 2; y: -1.5px / 2;
+            width: parent.width + 1.5px; height: parent.height + 1.5px;
             viewbox-x: 0; viewbox-y: 0;
-            viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+            viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
             commands: root.rotate-ticks-path;
             stroke: ShellTheme.text.with-alpha(0.7); stroke-width: 1.5px;
         }
         if root.rotate-tick-hot-path != "": Path {
-            width: parent.width; height: parent.height;
+            // Slint fits a stroked path into its size less the stroke (items/path.rs);
+            // one stroke larger keeps the screen points where they are.
+            x: -3px / 2; y: -3px / 2;
+            width: parent.width + 3px; height: parent.height + 3px;
             viewbox-x: 0; viewbox-y: 0;
-            viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+            viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
             commands: root.rotate-tick-hot-path;
             stroke: ShellTheme.accent; stroke-width: 3px;
         }
@@ -1560,9 +1803,12 @@ export component MainWindow inherits Window {
                 horizontal-alignment: center; vertical-alignment: center; }
         }
         if root.measure-tool-active && root.measure-markers.length == 2: Path {
-            width: parent.width; height: parent.height;
+            // Slint fits a stroked path into its size less the stroke (items/path.rs);
+            // one stroke larger keeps the screen points where they are.
+            x: -2px / 2; y: -2px / 2;
+            width: parent.width + 2px; height: parent.height + 2px;
             viewbox-x: 0; viewbox-y: 0;
-            viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+            viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
             stroke: ShellTheme.accent; stroke-width: 2px;
             MoveTo { x: root.measure-markers[0].x; y: root.measure-markers[0].y; }
             LineTo { x: root.measure-markers[1].x; y: root.measure-markers[1].y; }
@@ -1576,8 +1822,11 @@ export component MainWindow inherits Window {
         if root.model-tools-active && root.section != WorkspaceSection.Slice && root.model-tool-mode == 0 && root.cut-plane-markers.length == 4: Rectangle {
             width: parent.width; height: parent.height;
             Path {
-                width: parent.width; height: parent.height;
-                viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                // Slint fits a stroked path into its size less the stroke (items/path.rs);
+                // one stroke larger keeps the screen points where they are.
+                x: -2px / 2; y: -2px / 2;
+                width: parent.width + 2px; height: parent.height + 2px;
+                viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
                 stroke: ShellTheme.cut-plane; stroke-width: 2px; fill: ShellTheme.cut-plane.with-alpha(0.12);
                 MoveTo { x: root.cut-plane-markers[0].x; y: root.cut-plane-markers[0].y; }
                 LineTo { x: root.cut-plane-markers[1].x; y: root.cut-plane-markers[1].y; }
@@ -1608,7 +1857,7 @@ export component MainWindow inherits Window {
         background: ShellTheme.preview;
         TouchArea { scroll-event(e) => { return accept; } }
     }
-    if root.section == WorkspaceSection.Slice && !root.preview-3d: Rectangle {
+    if root.section == WorkspaceSection.Slice && !root.preview-3d && !root.preview-sim: Rectangle {
         x: root.settings-width + 4px; y: 72px;
         width: root.width - root.settings-width - root.right-panel-space - 96px;
         height: root.height - 116px;
@@ -1623,14 +1872,30 @@ export component MainWindow inherits Window {
             // cured shape glowing UV violet with light bleeding past it.
             background: #07060c;
             property <color> cure: #4b0082.mix(#a259ff, root.layer-cure-shade);
-            for halo in [{ w: 14px, a: 0.10 }, { w: 8px, a: 0.16 }, { w: 4px, a: 0.28 }]: Path {
-                width: parent.width; height: parent.height;
+            // Slint fits a stroked path into its size less the stroke width
+            // (i-slint-core items/path.rs), which pulled each halo towards
+            // the plate's centre, more the farther a part stood from it.
+            // Each halo is larger by its stroke so the path keeps the fill's size.
+            // Half of each stroke lies under the fill, so the visible glow is
+            // half its width: about 6 px at the fitted view. It is set in
+            // screen pixels on purpose: zoomed in, the part grows and the glow
+            // does not, and it also fades, so edges read as plain colour and
+            // fine detail stays sharp. Zoomed out it narrows with the plate,
+            // so small parts never blur into one blob.
+            property <float> glow-width: Math.max(0.4, Math.min(1, root.preview-zoom));
+            property <float> glow-strength: Math.max(0.25, Math.min(1, 1.5 / root.preview-zoom));
+            for halo in [{ w: 12px, a: 0.08 }, { w: 7px, a: 0.12 }, { w: 3px, a: 0.20 }]: Path {
+                property <length> sw: halo.w * glow-width;
+                x: -self.sw / 2; y: -self.sw / 2;
+                width: parent.width + self.sw; height: parent.height + self.sw;
                 commands: root.slice-view-path;
                 viewbox-x: 0; viewbox-y: 0;
                 viewbox-width: root.slice-view-plate-w; viewbox-height: root.slice-view-plate-h;
                 fill: transparent;
-                stroke: #b07bff.with-alpha(halo.a);
-                stroke-width: halo.w;
+                stroke: #b07bff.with-alpha(halo.a * glow-strength);
+                stroke-width: self.sw;
+                // Round joins: a wide mitred stroke spiked out of every sharp corner.
+                stroke-line-join: round;
             }
             Path {
                 width: parent.width; height: parent.height;
@@ -1676,18 +1941,162 @@ export component MainWindow inherits Window {
             }
         }
         HorizontalLayout {
-            x: 16px; y: 12px; width: 300px; height: 32px;
-            Button { text: @tr("Preview" => "Fit"); clicked => { root.preview-zoom = 1; root.preview-pan-x = 0px; root.preview-pan-y = 0px; } }
+            x: 16px; y: 12px; width: 400px; height: 32px;
             // The active view is the accent button, not a disabled-looking one.
             PrimaryButton { icon: @image-url("icons/2d.svg"); text: @tr("Preview" => "2D layer"); clicked => { root.preview-3d = false; root.layer-picked(); } }
             Button { colorize-icon: true; icon: @image-url("icons/3d.svg"); text: @tr("Preview" => "3D view"); clicked => { root.preview-3d = true; root.layer-picked(); } }
+            Button { colorize-icon: true; icon: @image-url("icons/simulation.svg"); text: @tr("Preview" => "Simulation"); clicked => { root.preview-sim = true; root.layer-picked(); root.simulation-opened(); } }
         }
     }
 
+    // R357: the 2D layer view's Home, where Prepare's sits (bottom left, the
+    // same icon): back to the whole layer, unzoomed and centred. It replaced
+    // a Fit button among the view tabs.
+    if root.section == WorkspaceSection.Slice && !root.preview-3d && !root.preview-sim: Rectangle {
+        x: root.settings-width + 26px; y: root.height - 210px; width: 28px; height: 28px; border-radius: 4px;
+        accessible-role: button; accessible-label: @tr("Home view");
+        accessible-action-default => { root.preview-zoom = 1; root.preview-pan-x = 0px; root.preview-pan-y = 0px; }
+        background: preview-home-touch.has-hover ? ShellTheme.panel.transparentize(0.2) : transparent;
+        Path { x: 3px; y: 3px; width: 22px; height: 22px; viewbox-width: 22; viewbox-height: 22;
+            stroke: preview-home-touch.has-hover ? ShellTheme.accent : #9aa0a8; stroke-width: 1.6px;
+            commands: "M 2 10 L 11 2 L 20 10 M 4.5 8 L 4.5 20 L 17.5 20 L 17.5 8 M 9 20 L 9 14 L 13 14 L 13 20";
+        }
+        preview-home-touch := TouchArea { mouse-cursor: pointer; clicked => { root.preview-zoom = 1; root.preview-pan-x = 0px; root.preview-pan-y = 0px; } }
+        Tooltip { text: @markdown("\{@tr("Home view")}"); }
+    }
+
     if root.section == WorkspaceSection.Slice && root.preview-3d: HorizontalLayout {
-        x: root.settings-width + 16px; y: 80px; width: 264px; height: 32px;
-        Button { colorize-icon: true; icon: @image-url("icons/2d.svg"); text: @tr("2D layer"); clicked => { root.preview-3d = false; root.layer-picked(); } }
-        PrimaryButton { icon: @image-url("icons/3d.svg"); text: @tr("3D view"); clicked => { root.preview-3d = true; } }
+        x: root.settings-width + 16px; y: 80px; width: 400px; height: 32px;
+        Button { colorize-icon: true; icon: @image-url("icons/2d.svg"); text: @tr("2D layer"); clicked => { root.preview-3d = false; root.preview-sim = false; root.layer-picked(); } }
+        PrimaryButton { icon: @image-url("icons/3d.svg"); text: @tr("3D view"); clicked => { root.preview-3d = true; root.layer-picked(); } }
+        Button { colorize-icon: true; icon: @image-url("icons/simulation.svg"); text: @tr("Simulation"); clicked => { root.preview-3d = false; root.preview-sim = true; root.layer-picked(); root.simulation-opened(); } }
+    }
+
+    // Simulation (R282): the printer from the side (screen, film, resin,
+    // the plate lifting and lowering with the part growing under it), the
+    // image on the screen, and the print's clock.
+    if root.section == WorkspaceSection.Slice && !root.preview-3d && root.preview-sim: Rectangle {
+        x: root.settings-width + 4px; y: 72px;
+        width: root.width - root.settings-width - root.right-panel-space - 96px;
+        height: root.height - 116px;
+        background: ShellTheme.preview; clip: true;
+        property <length> bar-h: 64px;
+        property <length> side-w: (self.width - 48px) * 0.58;
+        HorizontalLayout {
+            x: 16px; y: 12px; width: 400px; height: 32px;
+            Button { colorize-icon: true; icon: @image-url("icons/2d.svg"); text: @tr("Simulation" => "2D layer"); clicked => { root.preview-sim = false; root.simulation-closed(); root.layer-picked(); } }
+            Button { colorize-icon: true; icon: @image-url("icons/3d.svg"); text: @tr("Simulation" => "3D view"); clicked => { root.preview-sim = false; root.simulation-closed(); root.preview-3d = true; root.layer-picked(); } }
+            PrimaryButton { icon: @image-url("icons/simulation.svg"); text: @tr("Simulation" => "Simulation"); }
+        }
+        // The side view: the film near the bottom, the plate above it.
+        sim-side := Rectangle {
+            x: 16px; y: 56px; width: parent.side-w; height: parent.height - 56px - parent.bar-h - 16px;
+            border-width: 1px; border-color: ShellTheme.muted; border-radius: 6px;
+            background: ShellTheme.panel;
+            clip: true;
+            property <float> span-mm: root.sim-part-h-mm + root.sim-lift-mm + 3;
+            property <length> ppm: Math.min((self.height - 96px) / self.span-mm, (self.width - 64px) / (root.sim-part-w-mm * 1.5));
+            property <length> film-y: self.height - 40px;
+            property <length> part-w: root.sim-part-w-mm * self.ppm;
+            property <length> plate-y: self.film-y - root.sim-plate-mm * self.ppm;
+            // The screen under the vat: dark, violet while it cures.
+            Rectangle {
+                x: 16px; y: parent.film-y + 14px; width: parent.width - 32px; height: 12px;
+                border-radius: 3px;
+                background: root.sim-uv ? #a259ff : #1b1a22;
+                drop-shadow-blur: root.sim-uv ? 14px : 0px;
+                drop-shadow-color: #a259ff;
+            }
+            // The vat: resin over the film.
+            Rectangle {
+                x: 24px; y: parent.film-y - Math.min(parent.height * 0.25, 10 * parent.ppm);
+                width: parent.width - 48px; height: parent.film-y - self.y + 4px;
+                background: #7a4bd6.with-alpha(0.22);
+                border-width: 2px; border-color: ShellTheme.muted;
+            }
+            // The film.
+            Rectangle { x: 24px; y: parent.film-y; width: parent.width - 48px; height: 2px; background: ShellTheme.text.with-alpha(0.55); }
+            // The Z rod and the plate.
+            Rectangle { x: (parent.width - 6px) / 2; y: 0px; width: 6px; height: Math.max(0px, parent.plate-y - 10px); background: ShellTheme.muted; }
+            Rectangle {
+                x: (parent.width - parent.part-w * 1.3 - 16px) / 2; y: parent.plate-y - 10px;
+                width: parent.part-w * 1.3 + 16px; height: 10px; border-radius: 2px;
+                background: #b9bcc6;
+            }
+            // The part so far, hanging from the plate: only the cured layers.
+            Rectangle {
+                x: (parent.width - parent.part-w) / 2; y: parent.plate-y;
+                width: parent.part-w; height: root.sim-printed-mm * parent.ppm;
+                clip: true;
+                Path {
+                    // One stroke larger: Slint fits a stroked path into its size less the stroke.
+                    x: -0.5px; y: -0.5px;
+                    width: parent.width + 1px; height: root.sim-part-h-mm * sim-side.ppm + 1px;
+                    commands: root.sim-outline;
+                    viewbox-x: root.sim-part-x0-mm; viewbox-y: 0;
+                    viewbox-width: root.sim-part-w-mm; viewbox-height: root.sim-part-h-mm;
+                    fill: #8f63e8;
+                    stroke: #c9a8ff; stroke-width: 1px;
+                }
+            }
+            // Over the rod, on a backing so the rod never runs through it.
+            Rectangle {
+                x: 8px; y: 8px; width: sim-labels.preferred-width + 16px; height: sim-labels.preferred-height + 12px;
+                border-radius: 4px; background: ShellTheme.panel.with-alpha(0.92);
+                sim-labels := VerticalLayout {
+                    x: 8px; y: 6px; spacing: 2px;
+                    Text { text: root.sim-phase-text; color: ShellTheme.text; font-size: 15px; font-weight: 700; }
+                    Text { text: root.sim-layer-text; color: ShellTheme.muted; font-size: 13px; }
+                }
+            }
+        }
+        // The image on the screen for the layer being printed.
+        Rectangle {
+            x: parent.side-w + 32px; y: 56px;
+            width: parent.width - parent.side-w - 48px;
+            height: parent.height - 56px - parent.bar-h - 16px;
+            Text { x: 0px; y: 0px; text: @tr("Simulation" => "Screen"); color: ShellTheme.muted; font-size: 13px; }
+            Rectangle {
+                y: 22px;
+                width: Math.min(parent.width, (parent.height - 22px) * root.preview-plate-aspect);
+                height: self.width / root.preview-plate-aspect;
+                x: (parent.width - self.width) / 2;
+                border-width: 1px; border-color: ShellTheme.muted;
+                background: #07060c;
+                Path {
+                    width: parent.width; height: parent.height;
+                    commands: root.slice-view-path;
+                    viewbox-x: 0; viewbox-y: 0;
+                    viewbox-width: root.slice-view-plate-w; viewbox-height: root.slice-view-plate-h;
+                    fill: root.sim-uv ? #a259ff : #3a2f52;
+                    fill-rule: nonzero;
+                    stroke-width: 0px;
+                }
+            }
+        }
+        // The clock.
+        HorizontalLayout {
+            x: 16px; y: parent.height - parent.bar-h; width: parent.width - 32px; height: 40px;
+            spacing: 10px;
+            PrimaryButton {
+                icon: root.sim-playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                text: root.sim-playing ? @tr("Simulation" => "Pause") : @tr("Simulation" => "Play");
+                clicked => { root.simulation-toggled(); }
+            }
+            Slider {
+                horizontal-stretch: 1;
+                minimum: 0; maximum: 1000;
+                value <=> root.sim-slider;
+                changed(v) => { root.simulation-seeked(v / 1000); }
+            }
+            Text { text: root.sim-time-text; color: ShellTheme.text; vertical-alignment: center; min-width: 150px; }
+            ComboBox {
+                width: 96px;
+                model: ["1x", "10x", "60x", "600x"];
+                current-index: root.sim-speed-index;
+                selected => { root.simulation-speed-picked(self.current-index); }
+            }
+        }
     }
     Rectangle {
         x: 0px; y: 0px; width: parent.width; height: 64px;
@@ -1695,13 +2104,13 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             padding: 12px; spacing: root.width < 1400px ? 6px : 12px;
             Image { source: @image-url("../assets/images/sleptic.svg"); width: 30px; height: 30px; }
-            IconTool { tint: 0; icon: @image-url("icons/gear.svg"); label: @tr("Preferences"); clicked => { root.show-preferences(); } }
+            IconTool { tint: -1; icon: @image-url("icons/gear.svg"); label: @tr("Preferences"); clicked => { root.show-preferences(); } }
             // Wordmark: the brand name bold, the product name in muted grey.
             // Packed left: a fixed-width box let both words stretch apart
             // ("Sleptic      Slicer").
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: 5px; alignment: start;
-                Text { text: "Sleptic"; horizontal-stretch: 0; color: ShellTheme.text; font-weight: 800; font-size: 16px; vertical-alignment: center; }
+                Text { text: root.brand; horizontal-stretch: 0; color: ShellTheme.text; font-weight: 800; font-size: 16px; vertical-alignment: center; }
                 Text { text: @tr("Slicer"); horizontal-stretch: 0; color: ShellTheme.muted; font-weight: 500; font-size: 16px; vertical-alignment: center; }
             }
             // Below 1400 px the free space goes to the profile pickers
@@ -1709,11 +2118,12 @@ export component MainWindow inherits Window {
             Rectangle { min-width: 8px; horizontal-stretch: root.width < 1400px ? 0 : 1; }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: 4px;
-                WorkTab { icon: @image-url("icons/home.svg"); name: @tr("Home"); current: root.hub-page == 1; chosen => { root.hub-page = 1; root.hub-page-opened(1); } }
+                WorkTab { icon: @image-url("icons/home.svg"); name: @tr("Home"); tint: ShellTheme.accent; current: root.hub-page == 1; chosen => { root.hub-page = 1; root.hub-page-opened(1); } }
                 WorkTab { icon: @image-url("icons/prepare.svg"); caption: @tr("Prepare"); current: root.hub-page == 0 && root.section != WorkspaceSection.Slice; chosen => { root.hub-page = 0; root.section-picked(WorkspaceSection.Transform); } }
                 // Preview without a current slice (never sliced, failed, or stale
                 // after an edit) starts slicing; a finished slice opens Preview.
                 WorkTab {
+                    tint: ShellTheme.icon-yellow;
                     icon: @image-url("icons/layers.svg");
                     caption: @tr("Preview");
                     current: root.hub-page == 0 && root.section == WorkspaceSection.Slice;
@@ -1726,8 +2136,8 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                WorkTab { icon: @image-url("icons/device.svg"); caption: @tr("Device"); current: root.hub-page == 2; chosen => { root.hub-page = 2; root.hub-page-opened(2); } }
-                WorkTab { icon: @image-url("icons/project.svg"); caption: @tr("Project"); current: root.hub-page == 3; chosen => { root.hub-page = 3; root.hub-page-opened(3); } }
+                WorkTab { icon: @image-url("icons/device.svg"); caption: @tr("Device"); tint: ShellTheme.icon-red; current: root.hub-page == 2; chosen => { root.hub-page = 2; root.hub-page-opened(2); } }
+                WorkTab { icon: @image-url("icons/project.svg"); caption: @tr("Project"); tint: ShellTheme.text; current: root.hub-page == 3; chosen => { root.hub-page = 3; root.hub-page-opened(3); } }
             }
             // Below 1400 px the free space goes to the profile pickers
             // (they truncated to "ELEGO..."), not to centring the tabs.
@@ -1793,7 +2203,7 @@ export component MainWindow inherits Window {
                 }
             }
             Text { text: root.printer-summary; color: ShellTheme.muted; wrap: word-wrap; font-size: 11px; }
-            SidebarBar { icon: @image-url("icons/droplet.svg"); title: @tr("Resin");
+            SidebarBar { icon: @image-url("icons/droplet.svg"); title: root.resin-plate-label == "" ? @tr("Resin") : @tr("Resin: {}", root.resin-plate-label);
                 IconTool { width: 30px; height: 30px; tint: -1; icon: @image-url("icons/gear.svg"); label: @tr("Edit resin profile"); clicked => { root.profile-edit-requested(false); } }
             }
             HorizontalLayout { spacing: 8px;
@@ -1806,31 +2216,54 @@ export component MainWindow inherits Window {
                 VerticalLayout { alignment: center; horizontal-stretch: 1;
                     ComboBox { min-width: 0px; accessible-label: @tr("Resin"); model: root.resin-choices; current-index <=> root.resin-choice; selected(i) => { root.resin-picked(self.current-index); } }
                 }
-                // The resin's colour, which the models are drawn in (R121).
+                // The resin's colour, which models and supports are drawn in
+                // (R121): only the colours the selected product is sold in
+                // (R310; the maintainer kept this round swatch over a list
+                // of every product's colours).
                 VerticalLayout { alignment: center;
                     resin-swatch := Rectangle { width: 26px; height: 26px; border-radius: 13px;
                         background: root.resin-color; border-width: 2px; border-color: swatch-touch.has-hover ? ShellTheme.accent : ShellTheme.border;
                         accessible-role: button; accessible-label: @tr("Resin colour");
                         accessible-action-default => { resin-colors.show(); }
                         swatch-touch := TouchArea { mouse-cursor: pointer; clicked => { resin-colors.show(); } }
-                        resin-colors := PopupWindow { x: -196px; y: 32px; width: 222px; height: colors-layout.preferred-height;
+                        resin-colors := PopupWindow { x: -226px; y: 32px; width: 252px; height: colors-layout.preferred-height;
                             MenuSurface { }
-                            colors-layout := VerticalLayout { padding: 10px; spacing: 8px;
+                            colors-layout := VerticalLayout { padding: 10px; spacing: 6px;
                                 Text { text: @tr("Colour of your resin"); color: ShellTheme.text; font-size: 12px; font-weight: 600; }
-                                for row in [0, 1]: HorizontalLayout { spacing: 6px;
-                                    for col in [0, 1, 2, 3, 4, 5, 6]: Rectangle { width: 24px; height: 24px; border-radius: 12px;
-                                        background: root.resin-swatches[row * 7 + col];
-                                        border-width: cell.has-hover ? 2px : 1px; border-color: cell.has-hover ? ShellTheme.accent : ShellTheme.border;
-                                        accessible-role: button; accessible-label: root.resin-swatch-names[row * 7 + col];
-                                        accessible-action-default => { root.resin-color-picked(row * 7 + col); }
-                                        cell := TouchArea { mouse-cursor: pointer; clicked => { root.resin-color-picked(row * 7 + col); resin-colors.close(); } }
+                                if root.resin-color-label != "": Text { text: root.resin-color-label; color: ShellTheme.muted; font-size: 11px; }
+                                ScrollView {
+                                    height: Math.min(root.resin-color-rows.length * 30px, 300px);
+                                    viewport-width: self.width;
+                                    VerticalLayout { spacing: 2px; alignment: start;
+                                        for row[i] in root.resin-color-rows: Rectangle { height: 28px; border-radius: 6px;
+                                            background: cell.has-hover ? ShellTheme.field : transparent;
+                                            accessible-role: button; accessible-label: row.name; accessible-item-selected: row.current;
+                                            accessible-action-default => { root.resin-color-picked(i); }
+                                            HorizontalLayout { padding-left: 6px; padding-right: 6px; spacing: 10px;
+                                                VerticalLayout { alignment: center;
+                                                    Rectangle { width: 20px; height: 20px; border-radius: 10px; background: row.swatch;
+                                                        border-width: row.current ? 2px : 1px;
+                                                        border-color: row.current ? ShellTheme.accent : ShellTheme.border; }
+                                                }
+                                                Text { text: row.clear ? @tr("{} (translucent)", row.name) : row.name; color: ShellTheme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+                                                    font-weight: row.current ? 700 : 400; }
+                                            }
+                                            cell := TouchArea { mouse-cursor: pointer; clicked => { root.resin-color-picked(i); resin-colors.close(); } }
+                                        }
                                     }
                                 }
-                                MenuRow { label: @tr("Use the colour in the resin's name"); clicked => { root.resin-color-picked(-1); resin-colors.close(); } }
                             }
                         }
                     }
                 }
+            }
+            // R337: with plates on different resins, one click puts this
+            // plate's resin on all of them.
+            if root.plate-resins-differ: HorizontalLayout { alignment: end;
+                Text { text: @tr("Use for all plates"); color: use-all-touch.has-hover ? ShellTheme.accent : ShellTheme.muted; font-size: 12px;
+                    accessible-role: button; accessible-label: @tr("Use this resin for all plates");
+                    accessible-action-default => { root.use-resin-for-all-plates(); }
+                    use-all-touch := TouchArea { mouse-cursor: pointer; clicked => { root.use-resin-for-all-plates(); } } }
             }
             SidebarBar { icon: @image-url("icons/gear.svg"); title: @tr("Process");
                 // Segmented control (one track, the active level filled).
@@ -1842,6 +2275,8 @@ export component MainWindow inherits Window {
                             for label[i] in [@tr("Simple"), @tr("Advanced"), @tr("Expert")]: LevelTab {
                                 horizontal-stretch: 1;
                                 label: label; active: root.settings-level == i;
+                                tint: i == 0 ? ShellTheme.icon-blue : i == 1 ? ShellTheme.icon-yellow : ShellTheme.icon-red;
+                                tint-text: i == 1 ? #1c1e21 : #ffffff;
                                 clicked => { root.settings-level = i; }
                             }
                         }
@@ -1858,7 +2293,7 @@ export component MainWindow inherits Window {
             // resin's own: a search shows matches from every tab.
             if root.settings-search == "": HorizontalLayout {
                 spacing: 0px; height: 30px;
-                for label[i] in [@tr("Quality"), @tr("Exposure"), @tr("Lift"), @tr("Supports"), @tr("Others")]: SettingsTab {
+                for label[i] in [@tr("Quality"), @tr("Exposure"), @tr("Lift"), @tr("Supports"), @tr("Hollow"), @tr("Others")]: SettingsTab {
                     label: label; active: root.settings-tab == i;
                     clicked => { root.settings-tab = i; }
                 }
@@ -1898,9 +2333,23 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+                        // Variable layer height (R293: every print setting is in the
+                        // sidebar too; the toolbar tool turns it on per model).
+                        if root.settings-search == "" && root.settings-level > 0: SettingsSection { icon: @image-url("icons/variable-layers.svg"); title: @tr("Variable layers"); }
+                        for row in root.process-settings: VerticalLayout {
+                            if (row.id >= 12 && row.id <= 14) && (root.settings-level > 0 || root.settings-search != "") && (root.settings-search == "" || root.settings-match(row.label, root.settings-search)): SettingField {
+                                setting: row;
+                                edited(id,t) => { root.process-setting-edited(id,t); }
+                            }
+                            if row.id == 15 && (root.settings-level > 0 || root.settings-search != "") && (root.settings-search == "" || root.settings-match(row.label, root.settings-search)): CheckBox {
+                                min-height: 32px; text: row.label; checked: row.value == "1";
+                                toggled => { root.process-setting-edited(15, self.checked ? "1" : "0"); }
+                            }
+                        }
+                        if root.settings-search == "" && root.settings-level > 0: Text { text: @tr("Turn it on for a model with the Variable layer height tool in the toolbar."); color: ShellTheme.muted; wrap: word-wrap; font-size: 12px; }
                         if root.settings-search == "" && root.settings-level > 0: SettingsSection { icon: @image-url("icons/gear.svg"); title: @tr("Accuracy"); }
                         for row in root.process-settings: VerticalLayout {
-                            if (row.id >= 9) && (row.level <= root.settings-level || root.settings-search != "") && (root.settings-search == "" || root.settings-match(row.label, root.settings-search)): SettingField {
+                            if (row.id >= 9 && row.id <= 11) && (row.level <= root.settings-level || root.settings-search != "") && (root.settings-search == "" || root.settings-match(row.label, root.settings-search)): SettingField {
                                 setting: row;
                                 edited(id,t) => { root.process-setting-edited(id,t); }
                             }
@@ -1974,11 +2423,11 @@ export component MainWindow inherits Window {
                         if root.support-tree && (root.settings-search == "" ? root.settings-level >= 1 : root.settings-match(@tr("Max column diameter"), root.settings-search)): CompactField { label: @tr("Max column diameter"); unit: "mm"; value <=> root.support-max-column-diameter-mm; }
                         if root.settings-search == "" ? root.settings-level >= 0 : root.settings-match(@tr("Lift") + " " + @tr("Raft") + " " + @tr("Lattice raft") + " " + @tr("Skate raft (pads under the columns)") + " " + @tr("Raft thickness") + " " + @tr("Raft margin") + " " + @tr("Base diameter") + " " + @tr("Base height"), root.settings-search): SettingsSection { icon: @image-url("icons/layers.svg"); title: @tr("Raft and base"); }
                         if (root.settings-search == "" ? root.settings-level >= 1 : root.settings-match(@tr("Lift"), root.settings-search)): CompactField { label: @tr("Lift"); unit: "mm"; value <=> root.support-lift-mm; }
-                        if (root.settings-search == "" || root.settings-match(@tr("Raft type") + " " + @tr("Lattice raft") + " " + @tr("Skate raft"), root.settings-search)): HorizontalLayout {
+                        if (root.settings-search == "" || root.settings-match(@tr("Raft type") + " " + @tr("Lattice raft") + " " + @tr("Skate raft") + " " + @tr("Dimple raft"), root.settings-search)): HorizontalLayout {
                             height: 32px; spacing: 6px;
                             Text { text: @tr("Raft type"); overflow: elide; color: ShellTheme.text; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; }
                             VerticalLayout { alignment: center;
-                                ComboBox { width: 150px; height: 28px; accessible-label: @tr("Raft type"); model: [@tr("No raft"), @tr("Solid raft"), @tr("Lattice raft (least peel)"), @tr("Skate pads (under each column)")]; current-index <=> root.support-raft-kind; }
+                                ComboBox { width: 150px; height: 28px; accessible-label: @tr("Raft type"); model: [@tr("Raft type" => "None"), @tr("Raft type" => "Solid"), @tr("Raft type" => "Lattice"), @tr("Raft type" => "Skate"), @tr("Raft type" => "Dimple")]; current-index <=> root.support-raft-kind; }
                             }
                             Rectangle { width: 22px; }
                         }
@@ -1988,7 +2437,41 @@ export component MainWindow inherits Window {
                         if (root.settings-search == "" ? root.settings-level >= 1 : root.settings-match(@tr("Base height"), root.settings-search)): CompactField { label: @tr("Base height"); unit: "mm"; value <=> root.support-base-height-mm; }
                         if root.settings-search == "": Button { text: root.making-supports ? @tr("Generating...") : @tr("Generate supports"); enabled: root.supports-enabled && root.scene-present && !root.making-supports && !root.slicing && !root.plate-locked; clicked => { root.auto-supports-requested(); } }
                     }
-                    if root.settings-search != "" ? root.others-matches : root.settings-tab == 4: VerticalLayout {
+                    if root.settings-search != "" ? root.hollow-matches : root.settings-tab == 4: VerticalLayout {
+                        spacing: 0px;
+                        // Hollowing (R293): the Hollow tool's settings, shared with its panel.
+                        if root.settings-search == "": SettingsSection { icon: @image-url("icons/hollow.svg"); title: @tr("Hollow"); }
+                        if root.settings-search == "" || root.settings-match(@tr("Wall thickness"), root.settings-search): CompactField { label: @tr("Wall thickness"); unit: "mm"; value <=> root.hollow-wall-mm; }
+                        if root.settings-search == "": SettingsSection { icon: @image-url("icons/drop.svg"); title: @tr("Drain holes"); }
+                        if root.settings-search == "" || root.settings-match(@tr("Drain diameter"), root.settings-search): CompactField { label: @tr("Drain diameter"); unit: "mm"; value <=> root.drain-diameter-mm; }
+                        if root.settings-search == "" || root.settings-match(@tr("Direction"), root.settings-search): HorizontalLayout { height: 32px; spacing: 6px;
+                            Text { text: @tr("Direction"); color: ShellTheme.text; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; overflow: elide; }
+                            VerticalLayout { alignment: center;
+                                ComboBox { width: 150px; height: 28px; accessible-label: @tr("Drain direction"); model: [@tr("Into the surface"), @tr("Along the view"), @tr("Straight down")]; current-index <=> root.drain-aim; }
+                            }
+                            Rectangle { width: 22px; }
+                        }
+                        if root.settings-search == "" || root.settings-match(@tr("Depth"), root.settings-search): HorizontalLayout { height: 32px; spacing: 6px;
+                            Text { text: @tr("Depth"); color: ShellTheme.text; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; overflow: elide; }
+                            VerticalLayout { alignment: center;
+                                ComboBox { width: 150px; height: 28px; accessible-label: @tr("Drain depth"); model: [@tr("Through the wall"), @tr("Custom length")]; current-index: root.drain-custom-depth ? 1 : 0; selected(v) => { root.drain-custom-depth = self.current-index == 1; } }
+                            }
+                            Rectangle { width: 22px; }
+                        }
+                        if root.drain-custom-depth && (root.settings-search == "" || root.settings-match(@tr("Hole length"), root.settings-search)): CompactField { label: @tr("Hole length"); unit: "mm"; value <=> root.drain-depth-mm; }
+                        if root.settings-search == "" || root.settings-match(@tr("Mirror"), root.settings-search): HorizontalLayout { height: 32px; spacing: 6px;
+                            Text { text: @tr("Mirror"); color: ShellTheme.text; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; overflow: elide; }
+                            VerticalLayout { alignment: center;
+                                ComboBox { width: 150px; height: 28px; accessible-label: @tr("Drain mirror"); model: [@tr("No mirror"), @tr("Left and right"), @tr("Front and back"), @tr("All four sides")]; current-index <=> root.drain-mirror; }
+                            }
+                            Rectangle { width: 22px; }
+                        }
+                        if root.settings-search == "": HorizontalLayout { spacing: 8px; padding-top: 6px;
+                            Button { horizontal-stretch: 1; text: @tr("Sidebar" => "Hollow model"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.hollow-requested(false); } }
+                            Button { horizontal-stretch: 1; text: @tr("Sidebar" => "Auto drain holes"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.hollow-requested(true); } }
+                        }
+                    }
+                    if root.settings-search != "" ? root.others-matches : root.settings-tab == 5: VerticalLayout {
                         spacing: 0px;
                         if root.settings-search == "": SettingsSection { icon: @image-url("icons/gear.svg"); title: @tr("Plate and models"); }
                         if (root.settings-search == "") || (root.settings-search != "" && root.settings-match(@tr("Arrange gap"), root.settings-search)): CompactField { label: @tr("Arrange gap"); unit: "mm"; value <=> root.arrange-gap-mm; }
@@ -2171,7 +2654,7 @@ export component MainWindow inherits Window {
         y: 78px; width: tools.preferred-width; height: 48px;
         background: ShellTheme.panel; border-radius: ShellTheme.radius;
         property <int> verification-popup: root.verification-popup;
-        changed verification-popup => {if self.verification-popup == 1 {mirror-menu.show();} if self.verification-popup == 2 {plate-menu.show();} if self.verification-popup == 6 {more-tools.show();}}
+        changed verification-popup => {if self.verification-popup == 1 {mirror-menu.show();} if self.verification-popup == 2 {plate-menu.show();} if self.verification-popup == 6 {more-tools.show();} if self.verification-popup == 7 {prepare-menu.show();}}
         mirror-menu := PopupWindow { x: mirror-btn.x; y: parent.height + 4px; width: 180px; height: mirror-layout.preferred-height;
             MenuSurface {}
             mirror-layout := VerticalLayout { padding: 4px;
@@ -2189,19 +2672,39 @@ export component MainWindow inherits Window {
                 Button { text: @tr("Orient selected model"); enabled: root.chosen-part-row >= 0; clicked => {root.auto-orient-requested(); orient-menu.close();} }
             }
         }
+        // Auto prepare's modes (docs/AUTO_PREPARE_MODES.md), under the
+        // button's arrow; the one in use is ticked and named on the button.
+        prepare-menu := PopupWindow { x: prepare-btn.x; y: parent.height + 4px; width: 340px; height: prepare-layout.preferred-height;
+            MenuSurface {}
+            prepare-layout := VerticalLayout { padding: 6px; spacing: 2px;
+                HorizontalLayout { padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 2px;
+                    Text { text: @tr("Auto prepare for"); color: ShellTheme.muted; font-size: 12px; }
+                }
+                ModeRow { title: @tr("Functional"); detail: @tr("The fastest print, on only the supports it needs. Jigs, brackets, enclosures and parts that are fitted, not looked at."); chosen: root.prepare-mode == 0; clicked => { root.prepare-mode = 0; prepare-menu.close(); } }
+                ModeRow { title: @tr("Hybrid"); detail: @tr("Print time and surface balanced. Most everyday prints."); chosen: root.prepare-mode == 1; clicked => { root.prepare-mode = 1; prepare-menu.close(); } }
+                ModeRow { title: @tr("Artistic"); detail: @tr("The best surface and detail, fully supported, with marks where they show least. Prints slower. Miniatures, busts and display pieces."); chosen: root.prepare-mode == 2; clicked => { root.prepare-mode = 2; prepare-menu.close(); } }
+            }
+        }
         // Overflow menu, right-aligned under its button: only what the bar
-        // does not already show (Undo/Redo and orient options when narrow).
+        // does not already show (Undo/Redo, orient options and Auto
+        // prepare's mode when narrow).
         // Each row acts first and closes the menu last: closing first tore
         // the row down and dropped the action (the UI audit caught Undo).
         more-tools := PopupWindow { x: more-btn.x + more-btn.width - self.width; y: parent.height + 4px; width: 240px; height: more-layout.preferred-height;
             MenuSurface {}
             more-layout := VerticalLayout { padding: 4px;
+                // The mode part of Auto prepare needs a 1700 px window.
+                if root.width < 1700px: MenuRow { icon: @image-url("icons/auto-prepare.svg"); label: @tr("Auto prepare mode: {}", root.prepare-mode-name); clicked => { prepare-menu.show(); more-tools.close(); } }
                 if root.width < 1600px: MenuRow { icon: @image-url("icons/undo.svg"); label: @tr("Undo"); shortcut: "Ctrl+Z"; enabled: root.undo-available && !root.busy-opening; clicked => { root.undo(); more-tools.close(); } }
                 if root.width < 1600px: MenuRow { icon: @image-url("icons/redo.svg"); label: @tr("Redo"); shortcut: "Ctrl+Y"; enabled: root.redo-available && !root.busy-opening; clicked => { root.redo(); more-tools.close(); } }
                 if root.width < 1600px: MenuRow { icon: @image-url("icons/gear.svg"); label: @tr("Auto orient options"); enabled: root.scene-present && !root.plate-locked; clicked => { orient-menu.show(); more-tools.close(); } }
-                if root.width < 1600px: MenuSeparator {}
+                if root.width < 1700px: MenuSeparator {}
+                // Under 1280 px the toolbar has no room for these (R347).
+                if root.width < 1280px: MenuRow { icon: @image-url("icons/lay-flat.svg"); label: @tr("Place on face"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = !root.place-face-tool-active; root.place-face-tool-changed(); more-tools.close(); } }
+                if root.width < 1280px: MenuRow { icon: @image-url("icons/hollow.svg"); label: @tr("Hollow / Drain holes"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.model-tools-active = false; root.hollow-tool-active = !root.hollow-tool-active; root.supports-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; if !root.hollow-tool-active { root.drain-tool-active = false; } more-tools.close(); } }
+                if root.width < 1280px: MenuRow { icon: @image-url("icons/variable-layers.svg"); label: @tr("Variable layer height"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.variable-tool-active = !root.variable-tool-active; root.vlh-tool-opened(); more-tools.close(); } }
+                if root.width < 1280px: MenuSeparator {}
                 MenuRow { icon: @image-url("icons/center.svg"); label: @tr("Center"); enabled: root.scene-present && !root.plate-locked; clicked => { root.center-on-plate-requested(); more-tools.close(); } }
-                MenuRow { icon: @image-url("icons/drop.svg"); label: @tr("Drop to plate"); enabled: root.scene-present && !root.plate-locked; clicked => { root.drop-to-plate-requested(); more-tools.close(); } }
                 MenuRow { icon: @image-url("icons/delete.svg"); label: @tr("Delete all"); enabled: root.scene-present && !root.plate-locked; clicked => { root.context-action(6); more-tools.close(); } }
                 MenuSeparator {}
                 MenuRow { icon: @image-url("icons/cut.svg"); label: @tr("Cut"); enabled: root.scene-present && !root.plate-locked; clicked => { root.model-tool-mode = 0; root.model-tools-active = true; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.supports-tool-active = false; more-tools.close(); } }
@@ -2210,11 +2713,12 @@ export component MainWindow inherits Window {
                 MenuRow { icon: @image-url("icons/label.svg"); label: @tr("Label (text)"); enabled: root.scene-present && !root.plate-locked; clicked => { root.model-tool-mode = 1; root.model-tools-active = true; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.supports-tool-active = false; more-tools.close(); } }
                 MenuRow { icon: @image-url("icons/simplify.svg"); label: @tr("Simplify"); enabled: root.scene-present && !root.plate-locked; clicked => { root.model-tool-mode = 3; root.model-tools-active = true; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.supports-tool-active = false; more-tools.close(); } }
                 if root.width < 1400px || root.simple-tools: MenuSeparator {}
-                if root.simple-tools: MenuRow { icon: @image-url("icons/fill.svg"); label: @tr("Fill plate"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.fill-plate-requested(); more-tools.close(); } }
+                if root.simple-tools || root.width < 1280px: MenuRow { icon: @image-url("icons/fill.svg"); label: @tr("Fill plate"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.fill-plate-requested(); more-tools.close(); } }
                 if root.width < 1400px || root.simple-tools: MenuRow { icon: @image-url("icons/copy-add.svg"); label: @tr("Add copy (Ctrl+D)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.duplicate-requested(); more-tools.close(); } }
+                MenuRow { icon: @image-url("icons/stack.svg"); label: @tr("Stack tiers"); enabled: root.scene-present && !root.plate-locked; clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.variable-tool-active = false; root.stack-tool-active = true; root.stack-tool-opened(); more-tools.close(); } }
                 if root.width < 1400px || root.simple-tools: MenuRow { icon: @image-url("icons/copy-remove.svg"); label: @tr("Remove copy (Delete)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; clicked => { root.delete-key(); more-tools.close(); } }
                 MenuSeparator {}
-                if root.simple-tools: MenuRow { icon: @image-url("icons/measure.svg"); label: @tr("Measure"); enabled: root.scene-present; clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.measure-tool-active = true; more-tools.close(); } }
+                if root.simple-tools || root.width < 1280px: MenuRow { icon: @image-url("icons/measure.svg"); label: @tr("Measure"); enabled: root.scene-present; clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.measure-tool-active = true; more-tools.close(); } }
                 MenuRow { icon: @image-url("icons/risks.svg"); label: @tr("Islands & risks check"); enabled: root.scene-present && !root.plate-locked; clicked => { root.start-slice(); more-tools.close(); } }
             }
         }
@@ -2226,13 +2730,13 @@ export component MainWindow inherits Window {
             if root.width >= 1600px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/undo.svg"); label: @tr("Undo (Ctrl+Z)"); enabled: root.undo-available && !root.busy-opening; disabled-reason: @tr("No changes to undo."); clicked => { root.undo(); } }
             if root.width >= 1600px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/redo.svg"); label: @tr("Redo (Ctrl+Y)"); enabled: root.redo-available && !root.busy-opening; disabled-reason: @tr("No changes to redo."); clicked => { root.redo(); } }
             if root.width >= 1600px: Rectangle { width: 1px; background: ShellTheme.border; }
-            AutoPrepareTool { enabled: root.scene-present && !root.plate-locked && !root.making-supports; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Add a model first."); clicked => { root.auto-prepare-requested(); } }
+            prepare-btn := AutoPrepareTool { enabled: root.scene-present && !root.plate-locked && !root.making-supports; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Add a model first."); mode: root.prepare-mode-name; split: root.width >= 1700px; clicked => { root.auto-prepare-requested(); } choose-mode => { prepare-menu.show(); } }
             Rectangle { width: 1px; background: ShellTheme.border; }
 
             orient-btn := IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/auto-orient.svg"); label: @tr("Auto orient (turns the part; adds no supports)"); enabled: root.scene-present && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Add a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.auto-orient-requested(); } }
             if root.width >= 1600px: IconTool { width: 32px; tint: -1; icon: @image-url("icons/gear.svg"); label: @tr("Auto orient options"); enabled: root.scene-present && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Add a model first."); clicked => { orient-menu.show(); } }
             IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/arrange.svg"); label: @tr("Arrange (A)"); enabled: root.scene-present && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Add a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.arrange-requested(); } }
-            if !root.simple-tools: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/fill.svg"); label: @tr("Fill plate"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.fill-plate-requested(); } }
+            if !root.simple-tools && root.width >= 1280px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/fill.svg"); label: @tr("Fill plate"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.fill-plate-requested(); } }
             Rectangle { width: 1px; background: ShellTheme.border; }
             if root.width >= 1400px && !root.simple-tools: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/copy-add.svg"); label: @tr("Add copy (Ctrl+D)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.duplicate-requested(); } }
             if root.width >= 1400px && !root.simple-tools: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/copy-remove.svg"); label: @tr("Remove copy (Delete)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.delete-key(); } }
@@ -2240,14 +2744,15 @@ export component MainWindow inherits Window {
             IconTool { width: root.tool-w; active: root.chosen-part-row >= 0 && root.active-tool == 0 && !root.supports-tool-active && !root.hollow-tool-active && !root.measure-tool-active && !root.place-face-tool-active && !root.model-tools-active; tint: -1; icon: @image-url("icons/move.svg"); label: @tr("Move (T)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.gizmo-toolbar(0); } }
             IconTool { width: root.tool-w; active: root.chosen-part-row >= 0 && root.active-tool == 1 && !root.supports-tool-active && !root.hollow-tool-active && !root.measure-tool-active && !root.place-face-tool-active && !root.model-tools-active; tint: -1; icon: @image-url("icons/rotate.svg"); label: @tr("Rotate (R)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.gizmo-toolbar(1); } }
             IconTool { width: root.tool-w; active: root.chosen-part-row >= 0 && root.active-tool == 2 && !root.supports-tool-active && !root.hollow-tool-active && !root.measure-tool-active && !root.place-face-tool-active && !root.model-tools-active; tint: -1; icon: @image-url("icons/scale.svg"); label: @tr("Scale (S)"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.gizmo-toolbar(2); } }
-            IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/lay-flat.svg"); label: @tr("Place on face"); active: root.place-face-tool-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = !root.place-face-tool-active; root.place-face-tool-changed(); } }
+            if root.width >= 1280px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/lay-flat.svg"); label: @tr("Place on face"); active: root.place-face-tool-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = !root.place-face-tool-active; root.place-face-tool-changed(); } }
             mirror-btn := IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/mirror.svg"); label: @tr("Mirror"); enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { mirror-menu.show(); } }
             Rectangle { width: 1px; background: ShellTheme.border; }
             IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/supports.svg"); label: @tr("Supports (generate and edit)"); active: root.supports-tool-active; enabled: root.scene-present; disabled-reason: @tr("Add a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = !root.supports-tool-active; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.supports-enabled = true; } }
-            IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/hollow.svg"); label: @tr("Hollow / Drain holes"); active: root.hollow-tool-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.hollow-tool-active = !root.hollow-tool-active; root.supports-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; if !root.hollow-tool-active { root.drain-tool-active = false; } } }
-            if !root.simple-tools: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/cut.svg"); label: @tr("Model tools (cut, split, boolean, label)"); active: root.model-tools-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = !root.model-tools-active; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; } }
+            if root.width >= 1280px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/hollow.svg"); label: @tr("Hollow / Drain holes"); active: root.hollow-tool-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.hollow-tool-active = !root.hollow-tool-active; root.supports-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; if !root.hollow-tool-active { root.drain-tool-active = false; } } }
+            if root.width >= 1280px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/variable-layers.svg"); label: @tr("Variable layer height"); active: root.variable-tool-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = false; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; root.variable-tool-active = !root.variable-tool-active; root.vlh-tool-opened(); } }
+            if !root.simple-tools && root.width >= 1280px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/cut.svg"); label: @tr("Model tools (cut, split, boolean, label)"); active: root.model-tools-active; enabled: root.chosen-part-row >= 0 && !root.plate-locked; disabled-reason: root.plate-locked ? @tr("Unlock the plate to edit models.") : @tr("Select a model first."); clicked => { root.model-tools-active = !root.model-tools-active; root.supports-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.measure-tool-active = false; root.place-face-tool-active = false; } }
             Rectangle { width: 1px; background: ShellTheme.border; }
-            if !root.simple-tools: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/measure.svg"); label: @tr("Measure"); active: root.measure-tool-active; enabled: root.scene-present; disabled-reason: @tr("Add a model first."); clicked => { root.model-tools-active = false; root.measure-tool-active = !root.measure-tool-active; root.place-face-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.supports-tool-active = false; } }
+            if !root.simple-tools && root.width >= 1280px: IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/measure.svg"); label: @tr("Measure"); active: root.measure-tool-active; enabled: root.scene-present; disabled-reason: @tr("Add a model first."); clicked => { root.model-tools-active = false; root.measure-tool-active = !root.measure-tool-active; root.place-face-tool-active = false; root.hollow-tool-active = false; root.drain-tool-active = false; root.supports-tool-active = false; } }
             more-btn := IconTool { width: root.tool-w; tint: -1; icon: @image-url("icons/more.svg"); label: @tr("More tools"); clicked => { more-tools.show(); } }
         }
     }
@@ -2255,7 +2760,7 @@ export component MainWindow inherits Window {
     // back (R109).
     // R113: it sits in the same column as the plate tabs button, the same
     // size and card (a half-hidden edge tab overlapped that button).
-    if !root.parts-panel-shown: Rectangle {
+    if !root.right-panel-open: Rectangle {
         x: root.width - 44px; y: 134px; width: 32px; height: 32px;
         border-radius: ShellTheme.radius; background: show-tab.has-hover ? ShellTheme.field : ShellTheme.panel;
         border-width: 1px; border-color: ShellTheme.border;
@@ -2298,7 +2803,11 @@ export component MainWindow inherits Window {
                         background: id == root.active-plate-id ? ShellTheme.accent : ShellTheme.panel;
                         VerticalLayout {
                             padding: 2px; spacing: 2px;
-                            Image { source: root.plate-thumbnails[index]; width: 64px; height: 48px; image-fit: contain; }
+                            Image { source: root.plate-thumbnails[index]; width: 64px; height: 48px; image-fit: contain;
+                                // The plate's resin colour (R337).
+                                if index < root.plate-resin-colors.length: Rectangle { x: parent.width - 12px; y: 2px; width: 10px; height: 10px; border-radius: 5px;
+                                    background: root.plate-resin-colors[index]; border-width: 1px; border-color: ShellTheme.border; }
+                            }
                             Text { text: root.plate-names[index] == "" ? @tr("Plate {}", index + 1) : root.plate-names[index]; overflow: elide; color: id == root.active-plate-id ? ShellTheme.accent-text : ShellTheme.text; vertical-alignment: center; }
                         }
                         TouchArea { clicked => { if !root.slicing { root.plate-selected(id); } } }
@@ -2308,20 +2817,31 @@ export component MainWindow inherits Window {
             Button { accessible-label: @tr("Plate operations"); colorize-icon: true; height: 32px; horizontal-stretch: 0; icon: @image-url("icons/gear.svg"); clicked => { plate-menu.show(); } }
         }
     }
-    // Show / hide the plate tabs viewer (Sleptic: this used to add a plate;
-    // the plate's own + tile and the plate menu do that). In Preview this
-    // corner holds the layer slider's top label.
-    // Below the toolbar's row (R94: at 1280 px the wider toolbar ran under it).
-    if root.section != WorkspaceSection.Slice: Rectangle { x: root.width - root.right-panel-space - 44px; y: root.parts-panel-shown ? 134px : 174px; width: 32px; height: 32px;
+    // Plate buttons, below the toolbar's row (R94: at 1280 px the wider
+    // toolbar ran under it). Add plate is always there; with two plates or
+    // more, the plate tabs toggle takes the top spot and Add plate moves
+    // down under it (R334). In Preview this corner holds the layer slider's
+    // top label.
+    if root.section != WorkspaceSection.Slice && root.plate-ids.length > 1: Rectangle { x: root.width - root.right-panel-space - 44px; y: root.parts-panel-shown ? 134px : 174px; width: 32px; height: 32px;
         background: ShellTheme.panel; border-radius: ShellTheme.radius; border-width: 1px; border-color: ShellTheme.border;
         IconTool { width: 32px; height: 32px; tint: 0; icon: @image-url("icons/plate-tabs.svg");
             label: root.plate-tabs-visible ? @tr("Hide plate tabs") : @tr("Show plate tabs");
             active: root.plate-tabs-visible;
             clicked => { root.plate-tabs-visible = !root.plate-tabs-visible; } }
     }
+    if root.section != WorkspaceSection.Slice: Rectangle { x: root.width - root.right-panel-space - 44px; y: (root.parts-panel-shown ? 134px : 174px) + (root.plate-ids.length > 1 ? 40px : 0px); width: 32px; height: 32px;
+        background: ShellTheme.panel; border-radius: ShellTheme.radius; border-width: 1px; border-color: ShellTheme.border;
+        IconTool { width: 32px; height: 32px; tint: 0; icon: @image-url("icons/plate-add.svg");
+            label: @tr("Add plate");
+            clicked => {
+                // The first extra plate shows its tabs, so the new plate is in view.
+                if root.plate-ids.length <= 1 { root.plate-tabs-visible = true; }
+                root.add-plate-requested();
+            } }
+    }
     // Plate tool glyphs, one per tile of the plate mesh (slot 0 = plate
-    // number, 1..5 = clear / orient / arrange / lock / settings, 6 = add
-    // plate). x/y/w/h
+    // number, 1..5 = clear / orient / arrange / lock / add a plate, 6 = the
+    // plate's resin). x/y/w/h
     // are the tile's projected bounds, so the glyph stays on its tile.
     // The tiles are drawings only, with no TouchArea: the viewport gets
     // every pointer event, so a right- or left-drag that starts on a tile
@@ -2358,8 +2878,8 @@ export component MainWindow inherits Window {
                     : tile.slot == 2 ? @tr("Auto orient plate {}", tile.index)
                     : tile.slot == 3 ? @tr("Arrange plate {}", tile.index)
                     : tile.slot == 4 ? (tile.locked ? @tr("Unlock plate {}", tile.index) : @tr("Lock plate {}", tile.index))
-                    : tile.slot == 5 ? @tr("Plate {} settings", tile.index)
-                    : @tr("Add plate");
+                    : tile.slot == 5 ? @tr("Add plate")
+                    : @tr("Plate {} resin", tile.index);
             }
         }
     }
@@ -2488,9 +3008,6 @@ export component MainWindow inherits Window {
         center-on-plate-requested => {
             root.center-on-plate-requested();
         }
-        drop-to-plate-requested => {
-            root.drop-to-plate-requested();
-        }
     }
                 if root.active-tool != 0: VerticalLayout {
                     spacing: 8px;
@@ -2516,9 +3033,8 @@ export component MainWindow inherits Window {
                                 enabled: root.object-rotation[i] != "" && !root.plate-locked && !root.busy-opening;
                                 accepted(t) => {
                                     if (0 == 1 && root.scale-uniform) {
-                                        root.object-transform-committed(true, 0, t);
-                                        root.object-transform-committed(true, 1, t);
-                                        root.object-transform-committed(true, 2, t);
+                                        // All three in one edit: one undo step.
+                                        root.object-transform-committed(true, 3, t);
                                     } else {
                                         root.object-transform-committed(0 == 1, i, t);
                                     }
@@ -2546,9 +3062,8 @@ export component MainWindow inherits Window {
                                 enabled: root.object-scale[i] != "" && !root.plate-locked && !root.busy-opening;
                                 accepted(t) => {
                                     if (1 == 1 && root.scale-uniform) {
-                                        root.object-transform-committed(true, 0, t);
-                                        root.object-transform-committed(true, 1, t);
-                                        root.object-transform-committed(true, 2, t);
+                                        // All three in one edit: one undo step.
+                                        root.object-transform-committed(true, 3, t);
                                     } else {
                                         root.object-transform-committed(1 == 1, i, t);
                                     }
@@ -2605,7 +3120,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout { height: 34px; spacing: 6px;
                     Text { text: @tr("Raft type"); color: ShellTheme.text; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; overflow: elide; }
                     VerticalLayout { alignment: center;
-                        ComboBox { width: 170px; accessible-label: @tr("Raft type (Supports panel)"); model: [@tr("No raft"), @tr("Solid raft"), @tr("Lattice raft (least peel)"), @tr("Skate pads (under each column)")]; current-index <=> root.support-raft-kind; }
+                        ComboBox { width: 170px; accessible-label: @tr("Raft type (Supports panel)"); model: [@tr("Raft type" => "None"), @tr("Raft type" => "Solid"), @tr("Raft type" => "Lattice"), @tr("Raft type" => "Skate"), @tr("Raft type" => "Dimple")]; current-index <=> root.support-raft-kind; }
                     }
                 }
                 if root.settings-level > 0: PanelField { label: @tr("Raft thickness"); unit: "mm"; value <=> root.support-raft-thickness-mm; }
@@ -2667,6 +3182,153 @@ export component MainWindow inherits Window {
             if root.drain-hole-rows.length > 1: Button { text: @tr("Remove all holes"); clicked => { root.drain-holes-clear(); } }
             if root.suction-cup-count > 0: Text { text: @tr("{n} suction cup: add drain holes to vent it." | "{n} suction cups: add drain holes to vent them." % root.suction-cup-count); color: ShellTheme.warning; wrap: word-wrap; font-size: 12px; }
         }
+        }
+    }
+    // Variable layer height (R291): laid out as Orca's (Adaptive with a
+    // Quality / Speed slider, Smooth with a radius, Keep min, Reset, Done) so
+    // FDM users know it. Quality maps to the surface error a slope may show
+    // (R354, PrusaSlicer's measure): 0 the finest (0.0068 mm: flat faces get
+    // 0.01 mm layers), 0.5 balanced (0.02 mm: 0.03 mm), 1 the fastest
+    // (0.0332 mm: about 0.05 mm, flat faces barely thinned).
+    if root.variable-tool-active && root.chosen-part-row >= 0 && root.section != WorkspaceSection.Slice: vlh-panel := ToolPanel {
+        x: root.settings-width + 14px;
+        y: 138px; width: 360px; height: variable-layout.preferred-height + 56px;
+        title: @tr("Variable layer height");
+        close => { root.variable-tool-active = false; }
+        property <float> step-mm: Math.round((0.0068 + 0.0264 * root.vlh-quality) * 10000) / 10000;
+        variable-layout := VerticalLayout { x: 0px; y: 48px; width: parent.width; padding: 12px; padding-top: 0px; spacing: 8px; alignment: start;
+            Text {
+                text: root.selected-variable-layers ? @tr("On for this model.") : @tr("Off for this model: press Adaptive or draw on the graph to turn it on.");
+                color: root.selected-variable-layers ? ShellTheme.text : ShellTheme.muted; font-size: 13px; wrap: word-wrap;
+            }
+            HorizontalLayout { height: 30px; spacing: 8px;
+                Button { width: 84px; text: @tr("Adaptive"); clicked => { root.vlh-adaptive(vlh-panel.step-mm); } }
+                Text { text: @tr("Quality / Speed"); color: ShellTheme.text; vertical-alignment: center; width: 96px; font-size: 13px; }
+                Slider { horizontal-stretch: 1; minimum: 0; maximum: 1; step: 0.05; value <=> root.vlh-quality; }
+                Text { width: 36px; text: "\{Math.round(root.vlh-quality * 100) / 100}"; color: ShellTheme.text; vertical-alignment: center; horizontal-alignment: right; font-size: 13px; }
+            }
+            HorizontalLayout { height: 30px; spacing: 8px;
+                Button { width: 84px; text: @tr("Smooth"); enabled: root.selected-variable-layers; clicked => { root.vlh-smooth(root.vlh-radius, root.vlh-keep-min); } }
+                Text { text: @tr("Radius"); color: ShellTheme.text; vertical-alignment: center; width: 96px; font-size: 13px; }
+                Slider { horizontal-stretch: 1; minimum: 1; maximum: 10; step: 1; value: root.vlh-radius; changed(v) => { root.vlh-radius = Math.round(v); } }
+                Text { width: 36px; text: "\{root.vlh-radius}"; color: ShellTheme.text; vertical-alignment: center; horizontal-alignment: right; font-size: 13px; }
+            }
+            CheckBox { text: @tr("Keep min"); checked <=> root.vlh-keep-min; }
+            Text {
+                text: @tr("Thin layers where this model's surfaces are nearly flat, the normal height on steep walls: smoother curves without printing it all fine. Toward Speed, layers stay thicker. The whole plate prints on one set of layers, so other models share them.");
+                color: ShellTheme.muted; wrap: word-wrap; font-size: 12px;
+            }
+            Text {
+                text: @tr("On the graph: left drag for thicker layers, right drag for thinner, Shift + left to smooth, Shift + right to go back to the normal height; the mouse wheel sizes the brush. On the model, tan is the normal layer height and blue the thinnest.");
+                color: ShellTheme.muted; wrap: word-wrap; font-size: 12px;
+            }
+            if root.vlh-layers-text != "": Text { text: root.vlh-layers-text; color: ShellTheme.text; font-size: 12px; wrap: word-wrap; }
+            Rectangle { height: 1px; background: ShellTheme.border; }
+            HorizontalLayout { height: 30px; spacing: 8px;
+                Button { width: 84px; text: @tr("Reset"); enabled: root.selected-variable-layers; clicked => { root.vlh-reset(); } }
+                Rectangle { horizontal-stretch: 1; }
+                PrimaryButton { width: 84px; text: @tr("Done"); clicked => { root.variable-tool-active = false; } }
+            }
+        }
+    }
+    // The tool's layer height graph (R355, as Orca's), beside the view: the
+    // selected model's curve, bottom to top, layer height across. Dragging
+    // paints the curve; the tan band is the brush, the tan line on the
+    // model follows the pointer.
+    if root.variable-tool-active && root.chosen-part-row >= 0 && root.section != WorkspaceSection.Slice: Rectangle {
+        x: parent.width - root.right-panel-space - (root.plate-tabs-visible && root.plate-ids.length > 1 ? 262px : 162px);
+        y: 134px; width: 148px; height: Math.max(240px, parent.height - 360px);
+        background: ShellTheme.panel; border-radius: ShellTheme.radius;
+        border-color: ShellTheme.border; border-width: 1px;
+        drop-shadow-color: ShellTheme.shadow; drop-shadow-blur: 8px;
+        accessible-role: groupbox; accessible-label: @tr("Layer height graph");
+        Text { x: 10px; y: 6px; text: @tr("Layer height"); color: ShellTheme.text; font-size: 12px; font-weight: 700; }
+        Text { x: 10px; y: 22px; text: root.vlh-extent-text; color: ShellTheme.muted; font-size: 11px; }
+        plot := Rectangle {
+            x: 10px; y: 40px; width: parent.width - 20px; height: parent.height - 76px;
+            background: ShellTheme.field; border-radius: 4px; clip: true;
+            // One bar per row, filled to its layer height, with the curve as
+            // its right edge.
+            property <length> row-height: self.height / Math.max(1, root.vlh-rows.length);
+            for share[row] in root.vlh-rows: Rectangle {
+                x: 0px; y: parent.height - (row + 1) * parent.row-height;
+                width: parent.width * share; height: parent.row-height + 0.5px;
+                background: ShellTheme.icon-blue.transparentize(0.72);
+                Rectangle { x: parent.width - 1.5px; width: 1.5px; height: parent.height; background: ShellTheme.icon-blue; }
+            }
+            // The thinnest layer allowed.
+            Rectangle { x: parent.width * root.vlh-min-frac; width: 1px; height: parent.height; background: ShellTheme.muted.transparentize(0.5); }
+            if graph-touch.has-hover: Rectangle {
+                y: graph-touch.mouse-y - parent.height * root.vlh-brush-frac;
+                width: parent.width; height: 2 * parent.height * root.vlh-brush-frac;
+                background: ShellTheme.accent.transparentize(0.8);
+            }
+            if graph-touch.has-hover: Rectangle { y: graph-touch.mouse-y; width: parent.width; height: 1px; background: ShellTheme.accent; }
+            graph-touch := TouchArea {
+                mouse-cursor: crosshair;
+                property <int> mode: 0;
+                property <bool> painting: false;
+                property <float> at: Math.max(0, Math.min(1, 1 - self.mouse-y / self.height));
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && (e.button == PointerEventButton.left || e.button == PointerEventButton.right) {
+                        self.mode = e.button == PointerEventButton.right ? (e.modifiers.shift ? 3 : 1) : (e.modifiers.shift ? 2 : 0);
+                        self.painting = true;
+                        root.vlh-paint(self.at, self.mode);
+                    }
+                    if e.kind == PointerEventKind.up && self.painting {
+                        self.painting = false;
+                        root.vlh-paint-end();
+                    }
+                }
+                moved => {
+                    root.vlh-hover(self.at);
+                    if self.painting { root.vlh-paint(self.at, self.mode); }
+                }
+                changed has-hover => { if !self.has-hover { root.vlh-hover(-1); } }
+                scroll-event(e) => {
+                    if e.delta-y == 0 { return reject; }
+                    root.vlh-brush(e.delta-y > 0 ? 1 : -1);
+                    accept
+                }
+            }
+        }
+        Text { x: 10px; y: parent.height - 32px; text: "0"; color: ShellTheme.muted; font-size: 11px; }
+        Text { x: 10px + plot.width * root.vlh-min-frac - 6px; y: parent.height - 32px; text: root.vlh-min-text; color: ShellTheme.muted; font-size: 10px; visible: root.vlh-min-frac > 0.12; }
+        Text { x: parent.width - 10px - self.preferred-width; y: parent.height - 32px; text: root.vlh-height-text; color: ShellTheme.muted; font-size: 11px; }
+        Text { x: 10px; y: parent.height - 18px; text: root.vlh-has-curve ? @tr("Drawn curve") : @tr("Normal height"); color: root.vlh-has-curve ? ShellTheme.icon-blue : ShellTheme.muted; font-size: 11px; }
+    }
+    if root.stack-tool-active && root.section != WorkspaceSection.Slice: ToolPanel {
+        x: root.settings-width + 14px;
+        y: 138px; width: 360px; height: stack-layout.preferred-height + 56px;
+        title: @tr("Stack tiers");
+        close => { root.stack-tool-active = false; }
+        stack-layout := VerticalLayout { x: 0px; y: 48px; width: parent.width; padding: 12px; padding-top: 0px; spacing: 8px; alignment: start;
+            Text {
+                text: @tr("Prints this plate several times over: each copy on a tray of its own, standing on short legs between the parts below. Prepare the plate first (Fill plate with an Arrange gap of 8 mm or more, then Auto prepare): the trays' legs stand in the aisles.");
+                color: ShellTheme.muted; wrap: word-wrap; font-size: 12px;
+            }
+            HorizontalLayout { height: 30px; spacing: 8px;
+                Text { text: @tr("Tiers"); color: ShellTheme.text; vertical-alignment: center; width: 60px; font-size: 13px; }
+                Button { width: 30px; text: "-"; enabled: root.stack-tiers > 2 && !root.stack-busy; clicked => { root.stack-tiers -= 1; } }
+                Text { width: 36px; text: root.stack-fit >= 2 ? "\{root.stack-tiers}" : "-"; color: ShellTheme.text; vertical-alignment: center; horizontal-alignment: center; font-size: 14px; font-weight: 700; }
+                Button { width: 30px; text: "+"; enabled: root.stack-tiers < root.stack-fit && !root.stack-busy; clicked => { root.stack-tiers += 1; } }
+                Text {
+                    horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; color: ShellTheme.text;
+                    text: root.stack-fit >= 2 ? @tr("{} parts in one print", root.stack-tiers * root.stack-parts-per-tier) : "";
+                }
+            }
+            Text { text: root.stack-busy ? @tr("Working out the stack...") : root.stack-summary; color: ShellTheme.text; wrap: word-wrap; font-size: 12px; }
+            if root.stack-error != "": Text { text: root.stack-error; color: ShellTheme.error; wrap: word-wrap; font-size: 12px; }
+            Text {
+                text: @tr("To take it apart: snap the top tray's legs at their necks, lift the tray off, take its parts off it, then the next tray.");
+                color: ShellTheme.muted; wrap: word-wrap; font-size: 12px;
+            }
+            Rectangle { height: 1px; background: ShellTheme.border; }
+            HorizontalLayout { height: 30px; spacing: 8px;
+                Button { width: 96px; text: @tr("Unstack"); enabled: root.stack-stacked && !root.stack-busy; clicked => { root.stack-unstack(); } }
+                Rectangle { horizontal-stretch: 1; }
+                PrimaryButton { width: 96px; text: @tr("Stack"); enabled: root.stack-fit >= 2 && !root.stack-busy; clicked => { root.stack-apply(root.stack-tiers); } }
+            }
         }
     }
     if root.simplify-busy: Rectangle {
@@ -2773,16 +3435,29 @@ export component MainWindow inherits Window {
         height: parent.height - 210px;
 
         property <length> track-height: self.height - 24px;
-        Rectangle { x: 18px; y: 12px; width: 4px; height: parent.track-height; background: ShellTheme.border; border-radius: 2px; }
+        property <length> layer-step: self.track-height / Math.max(1, root.layer-total - 1);
+        // Peel force, read as each layer's lit area against the largest:
+        // the app's light tan where nothing peels, shading darker the more
+        // a layer peels.
+        property <color> peel-light: ShellTheme.accent.brighter(0.3);
+        property <color> peel-dark: ShellTheme.accent.darker(0.55);
+        pure function peel-color(area: float) -> color {
+            self.peel-dark.mix(self.peel-light, Math.max(0, Math.min(1, area)))
+        }
+        Rectangle { x: 17px; y: 12px; width: 6px; height: parent.track-height; background: parent.peel-light; border-radius: 3px; }
+        // The track itself carries the peel force (R352; it was a bar graph
+        // beside the slider): one piece per pair of layers, blending from
+        // the lower layer's colour to the upper one's.
         for area[index] in root.layer-areas: Rectangle {
-            x: -24px;
-            y: 12px + (1 - index / Math.max(1, root.layer-total - 1)) * parent.track-height;
-            width: 22px * area;
-            height: Math.max(1px, parent.track-height / Math.max(1, root.layer-total - 1));
-            background: ShellTheme.accent.transparentize(0.35);
+            visible: index + 1 < root.layer-areas.length;
+            x: 17px;
+            y: 12px + (1 - (index + 1) / Math.max(1, root.layer-total - 1)) * parent.track-height;
+            width: 6px;
+            height: Math.max(1px, parent.layer-step);
+            background: @linear-gradient(0deg, parent.peel-color(area) 0%, parent.peel-color(root.layer-areas[index + 1]) 100%);
         }
         // Island markers: a short red tick across the track at each layer
-        // with an unsupported island, on the same scale as the area graph.
+        // with an unsupported island, on the same scale as the peel colours.
         for layer in root.island-layers: Rectangle {
             x: 12px;
             width: 16px;
@@ -3441,6 +4116,18 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                VerticalLayout { horizontal-stretch: 1; spacing: 6px;
+                if root.chooser-group-name != "": Rectangle {
+                    height: 30px; border-radius: 6px;
+                    accessible-role: button; accessible-label: @tr("Back to the series");
+                    accessible-action-default => { root.chooser-group-back(); }
+                    background: back-touch.has-hover ? ShellTheme.field : transparent;
+                    back-touch := TouchArea { mouse-cursor: pointer; clicked => { root.chooser-group-back(); } }
+                    HorizontalLayout { padding-left: 6px; spacing: 6px;
+                        Text { text: "\u{2039}"; color: ShellTheme.accent; font-size: 18px; vertical-alignment: center; }
+                        Text { text: root.chooser-group-name; color: ShellTheme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-alignment: left; horizontal-stretch: 1; overflow: elide; }
+                    }
+                }
                 ScrollView {
                     horizontal-stretch: 1;
                     viewport-width: self.width;
@@ -3461,9 +4148,15 @@ export component MainWindow inherits Window {
                                 }
                                 VerticalLayout { alignment: center; horizontal-stretch: 1;
                                     Text { text: row.label; color: ShellTheme.text; font-size: 14px; font-weight: row.current ? 700 : 400; overflow: elide; }
-                                    if row.current || row.in-list: Text { text: row.current ? @tr("In use") : @tr("In your dropdown"); color: ShellTheme.muted; font-size: 11px; }
+                                    if row.group: Text { text: row.detail; color: ShellTheme.muted; font-size: 11px; }
+                                    if !row.group && (row.current || row.in-list || row.tuned): Text {
+                                        text: (row.current ? @tr("In use") : row.in-list ? @tr("In your dropdown") : "")
+                                            + (row.tuned ? ((row.current || row.in-list) ? " \u{b7} " : "") + @tr("Tuned by you") : "");
+                                        color: ShellTheme.muted; font-size: 11px;
+                                    }
                                 }
-                                VerticalLayout { alignment: center;
+                                if row.group: Text { text: "\u{203a}"; color: ShellTheme.muted; font-size: 22px; vertical-alignment: center; }
+                                if !row.group: VerticalLayout { alignment: center;
                                     Rectangle { width: 32px; height: 32px; border-radius: 6px;
                                         accessible-role: checkbox; accessible-checked: row.in-list;
                                         accessible-label: row.in-list ? @tr("Remove {} from the dropdown", row.label) : @tr("Add {} to the dropdown", row.label);
@@ -3473,15 +4166,84 @@ export component MainWindow inherits Window {
                                         star-touch := TouchArea { mouse-cursor: pointer; clicked => { root.chooser-star(i); } }
                                     }
                                 }
+                                // R338: a resin's settings menu, beside its star.
+                                if !row.group && root.chooser-kind == 2: VerticalLayout { alignment: center;
+                                    Rectangle { width: 32px; height: 32px; border-radius: 6px;
+                                        accessible-role: button;
+                                        accessible-label: @tr("Settings for {}", row.label);
+                                        accessible-action-default => { root.chooser-tune(i); }
+                                        background: more-touch.has-hover ? ShellTheme.field : transparent;
+                                        more-menu := ContextMenuArea {
+                                            Menu {
+                                                MenuItem { title: @tr("Tune settings..."); activated => { root.chooser-tune(i); } }
+                                                if row.tuned: MenuItem { title: @tr("Reset to manufacturer settings"); activated => { root.chooser-reset(i); } }
+                                            }
+                                            more-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { more-menu.show({ x: 0px, y: self.height }); }
+                                            }
+                                        }
+                                        Text { text: "\u{22ef}"; font-size: 20px; color: ShellTheme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
                             }
                             }
                         }
-                        if root.chooser-rows.length == 0: Text { text: @tr("Nothing matches."); color: ShellTheme.muted; }
+                        if root.chooser-rows.length == 0: Text {
+                            text: root.chooser-brand == 0 ? @tr("Nothing chosen yet: pick a brand to find yours.") : @tr("Nothing matches.");
+                            color: ShellTheme.muted; wrap: word-wrap;
+                        }
                     }
+                }
                 }
                 }
             }
         }
     }
 
+
+    // Resin tuning (R338): the settings one resin prints with on the printer
+    // in use, opened from a resin's "..." menu in the chooser.
+    if root.tune-open: Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000080;
+        TouchArea { clicked => { root.tune-open = false; } }
+        Rectangle {
+            width: Math.min(440px, root.width - 48px); height: tune-layout.preferred-height;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: ShellTheme.panel; border-radius: 10px; border-width: 1px; border-color: ShellTheme.border;
+            drop-shadow-blur: 24px; drop-shadow-color: #00000060;
+            TouchArea { }
+            tune-layout := VerticalLayout {
+                padding: 16px; spacing: 10px;
+                HorizontalLayout { spacing: 8px;
+                    Text { text: root.tune-title; font-size: 16px; font-weight: 700; color: ShellTheme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    IconTool { width: 30px; height: 30px; tint: -1; icon: @image-url("icons/close.svg"); label: @tr("Close"); clicked => { root.tune-open = false; } }
+                }
+                Text { text: root.tune-subtitle; color: ShellTheme.muted; font-size: 12px; wrap: word-wrap; }
+                for row[i] in root.tune-rows: HorizontalLayout { spacing: 8px; height: 36px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 1;
+                        Text { text: row.label; color: ShellTheme.text; font-size: 13px; }
+                        if row.original != "": Text { text: @tr("Manufacturer: {}", row.original + (row.unit != "" ? " " + row.unit : "")); color: ShellTheme.muted; font-size: 11px; }
+                    }
+                    LineEdit {
+                        width: 96px;
+                        accessible-label: row.label;
+                        text: row.value;
+                        input-type: decimal;
+                        horizontal-alignment: right;
+                        edited(t) => { root.tune-edited(i, t); }
+                    }
+                    Text { width: 52px; text: row.unit; color: ShellTheme.muted; font-size: 12px; vertical-alignment: center; }
+                }
+                if root.tune-message != "": Text { text: root.tune-message; color: ShellTheme.icon-red; font-size: 12px; wrap: word-wrap; }
+                HorizontalLayout { spacing: 8px;
+                    if root.tune-can-reset: Button { text: @tr("Reset to manufacturer"); clicked => { root.tune-reset(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: @tr("Cancel"); clicked => { root.tune-open = false; } }
+                    PrimaryButton { text: @tr("Save"); clicked => { root.tune-save(); } }
+                }
+            }
+        }
+    }
 }

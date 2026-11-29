@@ -90,6 +90,7 @@ impl PreferencesSession {
         publish_gallery(
             ui,
             &self.cards.borrow(),
+            self.tab.get() == 0,
             brand_at(&self.manufacturers.borrow(), self.tab.get()),
             &self.query.borrow(),
         );
@@ -752,8 +753,11 @@ fn fetch_gallery_images(
         }
     });
 }
+/// The tabs: "Your printers" (the starred ones, R293), "All", then each
+/// maker.
 fn brand_labels(catalog: &InstalledProfiles) -> Vec<String> {
-    std::iter::once(ctr!("PreferencesPage", "All").to_string())
+    [ctr!("PreferencesPage", "Your printers").to_string(), ctr!("PreferencesPage", "All").to_string()]
+        .into_iter()
         .chain(catalog.maker_names())
         .collect()
 }
@@ -765,15 +769,15 @@ fn preferred_brand(catalog: &InstalledProfiles, state: &UserPreferences) -> Opti
         .map(|printer| printer.printer_maker.clone())
 }
 fn brand_position(tabs: &[String], selected: Option<&str>) -> i32 {
-    for (index, label) in tabs.iter().enumerate().skip(1) {
+    for (index, label) in tabs.iter().enumerate().skip(2) {
         if Some(label.as_str()) == selected {
             return index as i32;
         }
     }
-    0
+    1
 }
 fn brand_at(tabs: &[String], index: i32) -> Option<&str> {
-    (index > 0)
+    (index > 1)
         .then(|| tabs.get(index as usize))
         .flatten()
         .map(String::as_str)
@@ -810,12 +814,13 @@ fn publish_images(visible: &ModelRc<PrinterEntry>, cache: &[GalleryEntry], chang
 fn publish_gallery(
     ui: &PreferencesWindow,
     cache: &[GalleryEntry],
+    starred_only: bool,
     brand: Option<&str>,
     query: &str,
 ) {
     let mut shown = Vec::new();
     for data in cache {
-        if matches_filter(&data.brand_key, &data.search_name, brand, query) {
+        if (!starred_only || data.tile.starred) && matches_filter(&data.brand_key, &data.search_name, brand, query) {
             shown.push(data.tile.clone());
         }
     }
@@ -864,7 +869,8 @@ fn material_rows(
     layout: &TagSizing,
 ) -> Vec<ResinProfileEntry> {
     let mut tiers: [Vec<ResinProfileEntry>; 3] = Default::default();
-    for (index, resin) in materials.iter().enumerate() {
+    // R314: the built-in resins are not listed (their catalog index stays).
+    for (index, resin) in materials.iter().enumerate().filter(|(_, r)| !r.is_builtin()) {
         let extension = extensions.iter().find(|extra| extra.id == resin.id);
         let tier = if has_calibration_for(resin, extension, selected) {
             0

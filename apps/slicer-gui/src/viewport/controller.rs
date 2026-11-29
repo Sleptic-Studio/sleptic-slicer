@@ -120,6 +120,25 @@ struct PlaceFaces {
     faces: Vec<crate::place_on_face::Face>,
 }
 
+/// The orient search's inputs for Auto prepare and Fill plate
+/// ([`ViewController::prepare_orient`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrepareOrient {
+    pub(crate) volume: sc_print_primitives::BuildVolume,
+    pub(crate) angle: f64,
+    pub(crate) weights: [f64; 4],
+    pub(crate) context: sc_print_glue::orient::Context,
+}
+
+/// One 2D layer view request for the worker: the layer, its request number,
+/// the window to show it in and the request number now wanted.
+type LayerJob = (
+    crate::layer_view::LayerViewJob,
+    u64,
+    slint::Weak<MainWindow>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+);
+
 pub(crate) struct ViewController {
     window: slint::Weak<MainWindow>,
     state: ViewSession,
@@ -129,7 +148,13 @@ pub(crate) struct ViewController {
     /// The layer key the slice-view panel's image was last made for (the
     /// 3D cut's keys, so both change together); `None` while it is blank.
     /// A frame with the same key leaves the image alone.
-    layer_image_key: Cell<Option<u64>>,
+    /// The layer image shown: cut key, zoom step and window width.
+    layer_image_key: Cell<Option<(u64, u32, u32)>>,
+    /// The layer view request now wanted; a worker's result for an older
+    /// one is dropped.
+    layer_wanted: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Makes the 2D layer view's path and overlay off the window thread.
+    layer_worker: std::cell::RefCell<Option<crate::layer_view::LatestWorker<LayerJob>>>,
     measure: std::cell::RefCell<crate::measure::Measure>,
     /// Place on face: the selected model's flat sides, cached for its
     /// current pose, and the one under the cursor.
@@ -152,7 +177,14 @@ pub(crate) struct ViewController {
     /// Polls auto prepare's background orient (R92).
     prepare_timer: slint::Timer,
     thumbnail_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The resin colour the plate tabs' previews were last drawn in.
+    thumbnail_rgb: Cell<Option<[u8; 3]>>,
+    /// The variable layer height tool's graph, stroke and shading (R355).
+    vlh: std::cell::RefCell<variable_layers::VariableLayers>,
 }
+
+#[path = "variable_layers.rs"]
+mod variable_layers;
 
 impl ViewController {
     pub(crate) fn new(window: &MainWindow, scene: Rc<SceneDocument>, waiting_file: Rc<WaitingFile>, gpu_loss: DeviceLoss) -> Self {
@@ -184,6 +216,8 @@ impl ViewController {
             renderer: render,
             pointer: ViewportInputRouter::new(),
             layer_image_key: Cell::new(None),
+            layer_wanted: Default::default(),
+            layer_worker: std::cell::RefCell::new(None),
             measure: Default::default(),
             place_faces: Default::default(),
             place_hover: Cell::new(None),
@@ -198,6 +232,8 @@ impl ViewController {
             thumbnail_timer: slint::Timer::default(),
             prepare_timer: slint::Timer::default(),
             thumbnail_generation: Default::default(),
+            thumbnail_rgb: Cell::new(None),
+            vlh: Default::default(),
         }
     }
 
@@ -249,6 +285,18 @@ impl ViewController {
     #[cfg(test)]
     pub(crate) fn camera_ready_for_test(&self) -> bool {
         self.orbit.has_view()
+    }
+
+    /// Puts a camera looking at `look_at` from `distance` (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_camera_for_test(&self, look_at: glam::Vec3, distance: f32) {
+        *self.orbit.view_cell().borrow_mut() = Some(crate::camera::ViewCamera::new(look_at, distance));
+    }
+
+    /// Where the camera looks and from how far (tests only).
+    #[cfg(test)]
+    pub(crate) fn camera_for_test(&self) -> Option<(glam::Vec3, f32)> {
+        self.orbit.view_cell().borrow().as_ref().map(|c| (c.look_at, c.eye_distance))
     }
 
     #[cfg(test)]
@@ -336,6 +384,10 @@ impl ViewController {
         } else {
             [38, 38, 38]
         };
+        // The parts in their plate's resin colour, as in the 3D view (R336,
+        // R337).
+        self.thumbnail_rgb.set(Some(self.resin_rgb()));
+        let colours = self.plate_resin_rgbs();
         let weak = self.window.clone();
         let doc = self.scene_doc().clone();
         let generation = self.thumbnail_generation.clone();
@@ -349,22 +401,22 @@ impl ViewController {
                 };
                 let weak = weak.clone();
                 let generation = generation.clone();
+                let colours = colours.clone();
                 std::thread::spawn(move || {
                     let images: Vec<_> = scene
                         .plates()
                         .order
                         .iter()
-                        .map(|plate| {
-                            let mesh = scene
+                        .enumerate()
+                        .map(|(index, plate)| {
+                            let rgb = colours.get(index).copied().unwrap_or(sc_mesh_formats::preview::MODEL_RGB.map(|c| c as u8));
+                            // Drawn part by part, not merged (a 306-part
+                            // stack: 69 million triangles per thumbnail).
+                            scene
                                 .plate_scene(plate.id)
                                 .ok()
-                                .and_then(|s| s.merge_meshes().ok().flatten());
-                            mesh.map_or_else(
-                                || background.repeat(64 * 48),
-                                |mesh| {
-                                    sc_mesh_formats::preview::render_mesh(&mesh, 64, 48, background)
-                                },
-                            )
+                                .and_then(|s| sc_mesh_formats::preview::render_scene_in(&s, 64, 48, background, rgb).ok().flatten())
+                                .unwrap_or_else(|| background.repeat(64 * 48))
                         })
                         .collect();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -397,7 +449,7 @@ impl ViewController {
             && let Some(path) = doc.file_path()
             && let Some(scene) = doc.read_scene(|s| s.graph().clone())
         {
-            crate::thumbnails::write_in_background(path, scene);
+            crate::thumbnails::write_in_background(path, scene, self.resin_rgb());
         }
         if position_refreshes_on(change) {
             self.mirror_position_to_ui();
@@ -416,9 +468,8 @@ impl ViewController {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_else(|| vec![1]);
-            if slint::Model::row_count(&ui.get_plate_ids()) != ids.len() {
-                self.orbit.forget_view();
-            }
+            // R356: adding or deleting a plate keeps the camera where the
+            // user has it (it used to be dropped, so the view jumped home).
             let names = doc
                 .read_scene(|s| {
                     s.graph()
@@ -438,6 +489,25 @@ impl ViewController {
                         .collect::<Vec<SharedString>>()
                 })
                 .unwrap_or_default();
+            // Each plate's resin (R337): a dot on its tab, the sidebar's
+            // "Resin: Plate N" and "Use for all plates" when they differ.
+            let resins = doc.plate_resins();
+            let colours: Vec<slint::Color> = self
+                .plate_resin_rgbs()
+                .into_iter()
+                .map(|[r, g, b]| slint::Color::from_rgb_u8(r, g, b))
+                .collect();
+            ui.set_plate_resin_colors(Rc::new(slint::VecModel::from(colours)).into());
+            ui.set_plate_resins_differ(resins.windows(2).any(|w| w[0] != w[1]));
+            let active_index = ids.iter().position(|&id| id == doc.active_plate() as i32);
+            let label: SharedString = match active_index {
+                Some(i) if ids.len() > 1 => match names.get(i).filter(|n| !n.is_empty()) {
+                    Some(name) => name.clone(),
+                    None => crate::i18n::tr!("Plate {}", i + 1).into(),
+                },
+                _ => SharedString::default(),
+            };
+            ui.set_resin_plate_label(label);
             ui.set_plate_names(Rc::new(slint::VecModel::from(names)).into());
             ui.set_plate_ids(Rc::new(slint::VecModel::from(ids)).into());
             ui.set_active_plate_id(doc.active_plate() as i32);
@@ -541,6 +611,11 @@ impl ViewController {
                 self.note_unsaved();
             }
             DocumentEvent::HistoryChanged => self.show_undo_redo_state(),
+            DocumentEvent::StackedRefused => {
+                if let Some(ui) = self.window.upgrade() {
+                    ui.set_plate_action_message(crate::auto_support_run::stacked_text());
+                }
+            }
             DocumentEvent::UnsavedChanged | DocumentEvent::SettingsChanged => {
                 self.show_unsaved_state();
                 if let Some(id) = self.state.document.chosen_printer()
@@ -1069,6 +1144,8 @@ impl ViewController {
                         .collect(),
                 )),
                 18 => crate::hollow_tools::remove(s.graph(), doc.main_chosen_node()?),
+                // Variable layer height tool on / off for the model (R287).
+                27 | 28 => crate::variable_layers_tool::set(s.graph(), doc.main_chosen_node()?, action == 27),
                 20 => {
                     let id = doc.main_chosen_node()?;
                     Some(SceneEdit::SetLocalTransform {
@@ -1117,17 +1194,11 @@ impl ViewController {
         context
     }
 
-    /// Auto prepare (Sleptic: one button that does everything, the separate
-    /// tools kept, all working toward the same result): orient every part
-    /// on the plate for printing (the Auto orient search, which already
-    /// weighs supports, their reach and copies per plate), arrange them with
-    /// room for the supports they will need, then generate the supports.
-    /// Parts that already have supports keep their pose.
-    pub(crate) fn auto_prepare_action(&self) {
-        if self.plate_locked() || !self.layout_tools_allowed() {
-            return;
-        }
-        let document = &self.state.document;
+    /// How Auto prepare orients, and Fill plate too (Sleptic: Fill plate
+    /// works the way Auto prepare does, without the supports, in the mode
+    /// toggled): the mode's poses, weighed with the support planner's
+    /// contacts (R347). Auto orient alone stays Functional.
+    pub(crate) fn prepare_orient(&self) -> Option<PrepareOrient> {
         let ui = self.window.upgrade();
         let angle = ui
             .as_ref()
@@ -1139,14 +1210,87 @@ impl ViewController {
             .filter(|w| w.iter().sum::<f64>() > 0.0)
             .unwrap_or(sc_print_profiles::orient::Preset::default().weights());
         let volume = self.printer_volume();
-        let Ok(volume) = sc_print_primitives::BuildVolume::new(
+        let volume = sc_print_primitives::BuildVolume::new(
             f64::from(volume.width_mm()),
             f64::from(volume.depth_mm()),
             f64::from(volume.height_mm()),
-        ) else {
+        )
+        .ok()?;
+        let mut context = self.orient_context();
+        if let Some(ui) = &ui {
+            context.mode = crate::layout_tools::prepare_mode(ui);
+        }
+        context.support.planned = Some(context.mode);
+        Some(PrepareOrient { volume, angle, weights, context })
+    }
+
+    /// Auto prepare (Sleptic: one button that does everything, the separate
+    /// tools kept, all working toward the same result): orient every part
+    /// on the plate for printing (the Auto orient search, which already
+    /// weighs supports, their reach and copies per plate), arrange them with
+    /// room for the supports they will need, then generate the supports.
+    /// Parts that already have supports keep their pose.
+    /// R362: a stacked plate's copies and trays follow tier 1 as it was;
+    /// preparing, arranging or filling it again would treat every copy as a
+    /// new part, so those wait until the plate is unstacked.
+    fn refused_while_stacked(&self) -> bool {
+        if self.state.document.stacked_tiers() <= 1 {
+            return false;
+        }
+        if let Some(ui) = self.window.upgrade() {
+            ui.set_plate_action_message(crate::auto_support_run::stacked_text());
+        }
+        true
+    }
+
+    pub(crate) fn auto_prepare_action(&self) {
+        if self.plate_locked() || !self.layout_tools_allowed() || self.refused_while_stacked() {
+            return;
+        }
+        let document = &self.state.document;
+        let ui = self.window.upgrade();
+        // Fill plate is still working out its copies' room.
+        if ui.as_ref().is_some_and(|ui| ui.get_making_supports()) {
+            return;
+        }
+        // Everything Auto prepare does from here undoes as one step.
+        document.prepare_mark.set(Some(document.history_mark()));
+        // The plate as Fill plate left it, oriented and laid out for this
+        // mode and these settings: only the supports are left to make (it
+        // was oriented and laid out again, which changed how many copies
+        // there were; Sleptic: Fill plate works the way Auto prepare does).
+        if let Some(ui) = &ui {
+            let fingerprint = crate::auto_support_run::prepare_fingerprint(document, ui.get_prepare_mode());
+            let filled = document
+                .filled
+                .borrow()
+                .as_ref()
+                .is_some_and(|(at, made_for)| *at == document.revision() && *made_for == fingerprint);
+            if filled {
+                self.pick_support_settings(ui);
+                ui.set_supports_enabled(true);
+                ui.invoke_auto_supports_requested();
+                self.note_unsaved();
+                return;
+            }
+        }
+        // The plate as the last Auto prepare left it, prepared for the same:
+        // kept as it is, its summary shown again (made again from the part
+        // where the layout moved it, the supports came out slightly
+        // different; the maintainer: the same structure every time).
+        if let Some(ui) = &ui {
+            let fingerprint = crate::auto_support_run::prepare_fingerprint(document, ui.get_prepare_mode());
+            let prepared = document.prepared.borrow();
+            if crate::auto_support_run::already_prepared(prepared.as_ref(), document.revision(), &fingerprint) {
+                if let Some((_, _, summary)) = prepared.as_ref() {
+                    ui.set_plate_action_message(summary.clone());
+                }
+                return;
+            }
+        }
+        let Some(PrepareOrient { volume, angle, weights, context }) = self.prepare_orient() else {
             return;
         };
-        let context = self.orient_context();
         let active = document.active_plate();
         // The parts to orient, on a snapshot of the scene the worker can own.
         // A part too big for the printer whichever way it is turned is left as
@@ -1200,7 +1344,9 @@ impl ViewController {
         let weak = self.self_weak.borrow().clone();
         self.prepare_timer.start(
             slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(30),
+            // Checked often, so the supports start as soon as the poses are
+            // ready (the maintainer: Auto prepare as fast as PreForm).
+            std::time::Duration::from_millis(5),
             move || {
                 let Some(deltas) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
                     return;
@@ -1214,7 +1360,12 @@ impl ViewController {
     }
 
     /// Auto prepare after orient: apply the poses (unless the scene changed
-    /// meanwhile), lay the plate out and generate supports.
+    /// meanwhile), lay the plate out and generate supports; when they are
+    /// made the support run arranges the plate again, round each part with
+    /// its real supports (the maintainer: orient, supports, then arrange).
+    /// This first layout only parts the turned copies, with room guessed for
+    /// their supports: supports made with parts overlapping would stand on
+    /// or dodge a neighbour that is about to move away.
     fn finish_auto_prepare(
         &self,
         deltas: Vec<(sc_scene::NodeId, Transform3D)>,
@@ -1245,17 +1396,68 @@ impl ViewController {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if !edits.is_empty() {
-            let edit = SceneEdit::Compound(edits);
-            if document.commit_edit(edit.clone()).is_ok() {
-                document.record_edit(edit);
+        // The turns and the layout go in as one step, and only turns that
+        // still let every part fit are kept: supports are never generated on
+        // parts the layout could not place apart.
+        let gap = ui
+            .as_ref()
+            .and_then(|ui| ui.get_arrange_gap_mm().parse::<f64>().ok())
+            .unwrap_or(3.0);
+        let volume = self.printer_volume();
+        let refill = document.plan_prepared_refill(&edits, volume, gap);
+        let laid_out = if let Some(edit) = refill {
+            Some(Ok((edit, 0)))
+        } else { document.read_scene(|spatial| {
+            let graph = spatial.graph();
+            let plate = graph
+                .plate_scene(document.active_plate())
+                .map_err(|_| Vec::new())?;
+            crate::layout_tools::orient_and_arrange(&plate, edits, volume, gap)
+                .map_err(|ids| part_names(graph, &ids))
+        }) };
+        let dropped = match laid_out {
+            Some(Ok((edit, dropped))) => {
+                if document.commit_edit(edit.clone()).is_ok() {
+                    document.record_edit(edit);
+                }
+                dropped
             }
-        }
-        self.layout_action(true);
+            Some(Err(names)) => {
+                self.state.messages.show_failure(
+                    &crate::i18n::tr!("Placement"),
+                    None,
+                    crate::i18n::tr!("Objects that do not fit:").to_string(),
+                    names.join(", "),
+                );
+                if let Some(ui) = &ui {
+                    ui.set_plate_action_message(
+                        crate::i18n::tr!(
+                            "The parts do not all fit on this plate: move some to another plate, then run Auto prepare again."
+                        )
+                        .into(),
+                    );
+                }
+                return;
+            }
+            None => 0,
+        };
         if let Some(ui) = ui {
             self.pick_support_settings(&ui);
+            if dropped > 0 {
+                let note = crate::i18n::tr!(
+                    "{} parts kept their pose so that every part fits on the plate.",
+                    dropped
+                );
+                let shown = ui.get_plate_action_message();
+                ui.set_plate_action_message(if shown.is_empty() {
+                    note.into()
+                } else {
+                    format!("{shown} {note}").into()
+                });
+            }
             ui.set_supports_enabled(true);
-            ui.set_supports_tool_active(true);
+            // The supports are made without opening the Supports panel
+            // (the maintainer: Auto prepare should not pop it up).
             ui.invoke_auto_supports_requested();
         }
         self.note_unsaved();
@@ -1267,7 +1469,8 @@ impl ViewController {
     fn pick_support_settings(&self, ui: &MainWindow) {
         let document = &self.state.document;
         let active = document.active_plate();
-        let parts: Vec<sc_mesh_core::IndexedMesh> = document
+        // R343: each part by its node, so its supports are sized to it.
+        let parts: Vec<(sc_scene::NodeId, sc_mesh_core::IndexedMesh)> = document
             .read_scene(|spatial| {
                 let graph = spatial.graph();
                 let supports = crate::auto_support_run::support_ids(graph);
@@ -1279,7 +1482,7 @@ impl ViewController {
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|&id| graph.plate_of(id) == active && !supports.contains(&id))
-                    .filter_map(|id| sc_scene::bake_leaf_to_world(graph, id).ok())
+                    .filter_map(|id| sc_scene::bake_leaf_to_world(graph, id).ok().map(|m| (id, m)))
                     .collect()
             })
             .unwrap_or_default();
@@ -1289,15 +1492,16 @@ impl ViewController {
         let volume = self.printer_volume();
         let plate = f64::from(volume.width_mm()) * f64::from(volume.depth_mm());
         let user = crate::auto_support_run::settings(ui).unwrap_or_default();
-        let choice = sc_print_glue::supports::choose_supports(&parts, plate, &user);
+        let mode = crate::layout_tools::prepare_mode(ui);
+        let (choice, own) = sc_print_glue::supports::choose_supports_for_parts_mode(&parts, plate, &user, mode);
         document
             .auto_support_settings
-            .replace(Some(choice.settings));
+            .replace(Some((choice.settings, own)));
         ui.set_plate_action_message(support_choice_text(&choice).into());
     }
 
     pub(crate) fn auto_orient_action(&self) {
-        if self.plate_locked() {
+        if self.plate_locked() || self.refused_while_stacked() {
             return;
         }
         if !self.layout_tools_allowed() {
@@ -1567,7 +1771,7 @@ impl ViewController {
 
     /// Remove the active plate (not the last one), deleting its objects or
     /// moving them to the next plate; one undo step.
-    fn remove_active_plate(&self, delete_objects: bool) {
+    pub(crate) fn remove_active_plate(&self, delete_objects: bool) {
         let doc = self.scene_doc();
         let active = doc.active_plate();
         let Some(mut trial) = doc.read_scene(|s| s.graph().clone()) else {
@@ -1620,7 +1824,7 @@ impl ViewController {
     }
 
     pub(crate) fn layout_action(&self, arrange: bool) {
-        if self.plate_locked() {
+        if self.plate_locked() || self.refused_while_stacked() {
             return;
         }
         if !self.layout_tools_allowed() {
@@ -1633,29 +1837,68 @@ impl ViewController {
                 .upgrade()
                 .and_then(|ui| ui.get_arrange_gap_mm().parse::<f64>().ok())
                 .unwrap_or(3.0);
-            match document.read_scene(|spatial| {
-                crate::layout_tools::arrange_with_gap(
-                    &spatial
-                        .graph()
-                        .plate_scene(document.active_plate())
-                        .map_err(|_| Vec::new())?,
-                    self.printer_volume(),
-                    gap,
-                )
-                .map_err(|ids| {
-                    ids.iter()
-                        .map(|&id| {
-                            spatial
-                                .graph()
-                                .node(id)
-                                .and_then(|n| n.meta.as_ref())
-                                .and_then(|m| m.name.clone())
-                                .unwrap_or_else(|| format!("{}", id.get()))
+            let prepare = document.prepare_layout.get();
+            // Auto prepare's last layout keeps a Fill plate grid that still
+            // fits with the supports made: packed again, the copies came out
+            // uneven, and fewer than the grid held.
+            if prepare
+                && document
+                    .read_scene(|spatial| {
+                        spatial.graph().plate_scene(document.active_plate()).ok().is_some_and(|plate| {
+                            crate::layout_tools::fill_layout_fits(&plate, self.printer_volume(), gap)
                         })
-                        .collect::<Vec<_>>()
-                })
-            }) {
-                Some(Ok(edit)) => Some(edit),
+                    })
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            let packed = document.read_scene(|spatial| {
+                let plate = spatial.graph().plate_scene(document.active_plate()).map_err(|_| Vec::new())?;
+                if prepare {
+                    crate::layout_tools::arrange_dropping_copies(&plate, self.printer_volume(), gap)
+                } else {
+                    crate::layout_tools::arrange_with_gap(&plate, self.printer_volume(), gap).map(|edit| (edit, 0))
+                }
+                .map_err(|ids| part_names(spatial.graph(), &ids))
+            });
+            // A filled plate whose copies no longer fit with their supports:
+            // whichever layout keeps the most parts, the packer's or Fill
+            // plate's grid sized by the part with its real supports (Sleptic:
+            // Auto prepare keeps the most printable parts; the packer alone
+            // left them uneven, and fewer than fitted).
+            let packed = if prepare
+                && let Some(Ok((_, dropped))) = &packed
+                && *dropped > 0
+                && let Some((edit, kept)) = document.plan_support_refill(self.printer_volume(), gap)
+            {
+                let parts = document
+                    .read_scene(|spatial| {
+                        let graph = spatial.graph();
+                        let supports = crate::auto_support_run::support_ids(graph);
+                        graph
+                            .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+                            .map_or(0, |all| {
+                                all.into_iter()
+                                    .filter(|&id| graph.plate_of(id) == document.active_plate() && !supports.contains(&id))
+                                    .count()
+                            })
+                    })
+                    .unwrap_or(0);
+                if kept > parts.saturating_sub(*dropped) { Some(Ok((edit, parts.saturating_sub(kept)))) } else { packed }
+            } else {
+                packed
+            };
+            match packed {
+                Some(Ok((edit, dropped))) => {
+                    if dropped > 0
+                        && let Some(ui) = self.window.upgrade()
+                    {
+                        let note = crate::i18n::tr!("{} copies were left out so that the rest fit with their supports.", dropped);
+                        let shown = ui.get_plate_action_message();
+                        ui.set_plate_action_message(if shown.is_empty() { note.into() } else { format!("{shown} {note}").into() });
+                    }
+                    Some(edit)
+                }
                 Some(Err(names)) => {
                     self.state.messages.show_failure(
                         &crate::i18n::tr!("Placement"),
@@ -1712,27 +1955,130 @@ impl ViewController {
     }
 
     pub(crate) fn fill_plate_action(&self) {
-        if self.plate_locked() {
+        if self.plate_locked() || self.refused_while_stacked() {
             return;
         }
         if !self.layout_tools_allowed() {
             return;
         }
-        let gap = self
-            .window
-            .upgrade()
+        let ui = self.window.upgrade();
+        if ui.as_ref().is_some_and(|ui| ui.get_making_supports()) {
+            return;
+        }
+        let gap = ui
+            .as_ref()
             .and_then(|ui| ui.get_arrange_gap_mm().parse().ok())
             .unwrap_or(3.0);
-        let orient = self.fill_plate_orientation();
+        let Some(ui) = ui else {
+            let orient = self.fill_plate_orientation();
+            self.finish_fill_plate(orient, &[], gap);
+            return;
+        };
+        // The turn (the Auto orient search) and the room round each copy (the
+        // supports Auto prepare would give the part, turned as Fill plate
+        // turns it, never added: Sleptic, Fill plate makes as many copies as
+        // Auto prepare keeps) are both worked out on a worker; the turn was
+        // worked out on this thread, a pause of the window. A part that
+        // already has supports (copied with it) needs no room.
+        let document = &self.state.document;
+        let selected = document.main_chosen_node();
+        let orient_inputs = selected.zip(self.prepare_orient());
+        let graph = document.read_scene(|spatial| spatial.graph().clone());
+        let room = self.fill_room_inputs(&ui);
+        let revision = document.revision();
+        type Outcome = (Option<(SceneEdit, bool)>, Vec<glam::DVec3>);
+        let slot: std::sync::Arc<std::sync::Mutex<Option<Outcome>>> = Default::default();
+        let worker = slot.clone();
+        ui.set_making_supports(true);
+        if room.is_some() {
+            ui.set_plate_action_message(crate::i18n::tr!("Working out the room supports need…").into());
+        }
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let orient = graph
+                    .as_ref()
+                    .zip(orient_inputs)
+                    .and_then(|(graph, (selected, inputs))| fill_orientation_in(graph, selected, inputs));
+                let points = room
+                    .and_then(|(mut plate, part, plate_mm2, inputs)| {
+                        if let Some((edit, _)) = &orient {
+                            edit.apply_to_scene(&mut plate).ok()?;
+                        }
+                        inputs.job(&plate, part, plate_mm2)?.run().ok()
+                    })
+                    .unwrap_or_default();
+                (orient, points)
+            }))
+            .unwrap_or((None, Vec::new()));
+            *worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        });
+        let weak = self.self_weak.borrow().clone();
+        self.prepare_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(5), move || {
+            let Some((orient, points)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            controller.prepare_timer.stop();
+            if let Some(ui) = controller.window.upgrade() {
+                ui.set_making_supports(false);
+                ui.set_plate_action_message("".into());
+                if controller.state.document.revision() != revision {
+                    ui.set_plate_action_message(
+                        crate::i18n::tr!("The scene changed while filling the plate. Run Fill plate again.").into(),
+                    );
+                    return;
+                }
+            }
+            controller.finish_fill_plate(orient, &points, gap);
+        });
+    }
+
+    /// Auto prepare's supports for the part Fill plate copies, as it will
+    /// stand once `orient` is applied: only for a part alone on its plate with
+    /// no supports yet (a shared plate keeps the general packer; supports the
+    /// part has are copied with it).
+    /// What the room job needs from this thread: the plate (before the
+    /// turn), the part, the plate's area and the settings. None when the
+    /// plate holds other parts too, or nothing is chosen.
+    fn fill_room_inputs(
+        &self,
+        ui: &MainWindow,
+    ) -> Option<(sc_scene::Scene, sc_scene::NodeId, f64, crate::auto_support_run::SupportRoomInputs)> {
+        let document = &self.state.document;
+        let selected = document.main_chosen_node()?;
+        let volume = self.printer_volume();
+        let plate_mm2 = f64::from(volume.width_mm()) * f64::from(volume.depth_mm());
+        let plate = document
+            .read_scene(|spatial| {
+                let graph = spatial.graph();
+                let leaves = graph
+                    .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+                    .ok()?;
+                let on_plate: Vec<_> =
+                    leaves.into_iter().filter(|&id| graph.plate_of(id) == document.active_plate()).collect();
+                (on_plate == [selected]).then(|| graph.plate_scene(document.active_plate()).ok()).flatten()
+            })
+            .flatten()?;
+        let inputs = crate::auto_support_run::SupportRoomInputs::read(document, ui)?;
+        Some((plate, selected, plate_mm2, inputs))
+    }
+
+    /// Fill plate's turn and copies as one step, and its message.
+    fn finish_fill_plate(&self, orient: Option<(SceneEdit, bool)>, room: &[glam::DVec3], gap: f64) {
         let reoriented = orient.is_some();
         let direct = orient.as_ref().is_some_and(|(_, direct)| *direct);
         let orient = orient.map(|(edit, _)| edit);
-        if let Some(count) =
-            self.state
-                .document
-                .fill_plate_after(orient, self.printer_volume(), gap)
+        let document = &self.state.document;
+        if let Some(count) = document.fill_plate_after(orient, self.printer_volume(), gap, room)
             && let Some(ui) = self.window.upgrade()
         {
+            // Laid out as Auto prepare would: it adds only the supports.
+            document.filled.replace(Some((
+                document.revision(),
+                crate::auto_support_run::prepare_fingerprint(document, ui.get_prepare_mode()),
+            )));
             ui.set_plate_action_message(if direct {
                 crate::i18n::tr!(
                     "Re-oriented to print without supports and added {} copies.",
@@ -1763,43 +2109,8 @@ impl ViewController {
     fn fill_plate_orientation(&self) -> Option<(SceneEdit, bool)> {
         let document = &self.state.document;
         let selected = document.main_chosen_node()?;
-        let volume = self.printer_volume();
-        let volume = sc_print_primitives::BuildVolume::new(
-            f64::from(volume.width_mm()),
-            f64::from(volume.depth_mm()),
-            f64::from(volume.height_mm()),
-        )
-        .ok()?;
-        let angle = self
-            .window
-            .upgrade()
-            .and_then(|ui| ui.get_support_overhang_angle_deg().parse::<f64>().ok())
-            .unwrap_or(45.0);
-        let context = self.orient_context();
-        let weights = self
-            .window
-            .upgrade()
-            .map(|ui| crate::layout_tools::orient_weights(&ui))
-            .filter(|w| w.iter().sum::<f64>() > 0.0)
-            .unwrap_or(sc_print_profiles::orient::FILL_PLATE_WEIGHTS);
-        document
-            .read_scene(|spatial| {
-                let graph = spatial.graph();
-                if crate::auto_support_run::support_ids(graph).contains(&selected)
-                    || !crate::scene_document::owned_support_ids(graph, selected).is_empty()
-                {
-                    return None;
-                }
-                let proposal = sc_print_glue::orient::search_with_context(
-                    graph, selected, volume, angle, weights, context,
-                )?;
-                if proposal.retained {
-                    return None;
-                }
-                crate::layout_tools::world_edit(graph, selected, proposal.delta)
-                    .map(|edit| (edit, proposal.chosen.zero_support))
-            })
-            .flatten()
+        let inputs = self.prepare_orient()?;
+        document.read_scene(|spatial| fill_orientation_in(spatial.graph(), selected, inputs)).flatten()
     }
 
     /// The Hollow button (`auto` false) or Auto drain holes (true).
@@ -1817,7 +2128,8 @@ impl ViewController {
     }
 
     pub(crate) fn hollow_action(&self, change: crate::hollow_tools::HoleChange) {
-        if !self.layout_tools_allowed() {
+        // Checked before the hollow is worked out: the edit would be refused.
+        if !self.layout_tools_allowed() || self.refused_while_stacked() {
             return;
         }
         let Some(ui) = self.window.upgrade() else {
@@ -3375,6 +3687,54 @@ impl ViewController {
     /// The pointer left the 3D view: forget where it hovered, so a paste
     /// now goes to the view's centre and not to a point it is no longer
     /// over.
+    /// Something the 3D view is drawn with changed (the resin's colour,
+    /// R312): draw a new frame now, not at the next click.
+    pub(crate) fn look_changed(&self) {
+        self.renderer.flag_dirty();
+        // A new resin colour redraws the plate tabs' previews too (R336).
+        if self.window.upgrade().is_some_and(|ui| {
+            let c = ui.get_resin_color();
+            self.thumbnail_rgb.get() != Some([c.red(), c.green(), c.blue()])
+        }) {
+            self.refresh_plate_thumbnails();
+        }
+    }
+
+    /// The colour the plate tabs' previews were last drawn in.
+    #[cfg(test)]
+    pub(crate) fn plate_thumbnail_rgb(&self) -> Option<[u8; 3]> {
+        self.thumbnail_rgb.get()
+    }
+
+    /// Each plate's resin colour, in plate order: the active plate's as the
+    /// window shows it, the others' from their resin (R337).
+    pub(crate) fn plate_resin_rgbs(&self) -> Vec<[u8; 3]> {
+        let doc = self.scene_doc();
+        let active = doc.active_plate();
+        let ids = doc
+            .read_scene(|s| s.graph().plates().order.iter().map(|p| p.id).collect::<Vec<_>>())
+            .unwrap_or_default();
+        ids.iter()
+            .zip(doc.plate_resins())
+            .map(|(&id, resin)| match resin {
+                Some(resin) if id != active => {
+                    let c = crate::resin_colors::body_color(resin.as_str(), resin.as_str());
+                    [c.red(), c.green(), c.blue()]
+                }
+                _ => self.resin_rgb(),
+            })
+            .collect()
+    }
+
+    /// The selected resin's colour, the parts' colour in the 3D view and
+    /// in previews (the sand of the logo without a window).
+    pub(crate) fn resin_rgb(&self) -> [u8; 3] {
+        self.window.upgrade().map_or(sc_mesh_formats::preview::MODEL_RGB.map(|c| c as u8), |ui| {
+            let c = ui.get_resin_color();
+            [c.red(), c.green(), c.blue()]
+        })
+    }
+
     pub(crate) fn pointer_left(&self) {
         self.paint_drag.set(false);
         self.pointer.leave_viewport_pointer();
@@ -3435,7 +3795,19 @@ impl ViewController {
             // The trash tile deletes the plate (Sleptic): at once when it is
             // empty, after an "are you sure" when it holds objects.
             1 if !tile.locked => self.delete_plate_from_tile(tile.id as u32),
-            6 => ui.invoke_add_plate_requested(),
+            // Add a plate (R344), as the Add plate button beside the view:
+            // the first extra plate shows the plate tabs.
+            5 => {
+                if ui.get_plate_ids().row_count() <= 1 {
+                    ui.set_plate_tabs_visible(true);
+                }
+                ui.invoke_add_plate_requested();
+            }
+            // The plate's resin (R337): that plate, then the resin chooser.
+            6 => {
+                ui.invoke_plate_selected(tile.id);
+                ui.invoke_chooser_open_requested(2);
+            }
             slot if usable => ui.invoke_plate_action(
                 tile.id,
                 match slot {
@@ -3739,7 +4111,7 @@ impl ViewController {
             }
         }
         self.on_center_on_plate_requested();
-        self.on_drop_to_plate_requested();
+        self.rest_on_plate();
         if let Some(ui) = self.window.upgrade() {
             ui.set_units_hint_visible(false);
         }
@@ -3750,7 +4122,14 @@ impl ViewController {
         let Some(ui) = self.window.upgrade() else {
             return;
         };
+        self.vlh_refresh();
         let document = &self.state.document;
+        ui.set_selected_variable_layers(
+            document
+                .main_chosen_node()
+                .and_then(|id| document.read_scene(|s| crate::variable_layers_tool::is_on(s.graph(), id)))
+                .unwrap_or(false),
+        );
         ui.set_selected_is_hollow(
             document
                 .main_chosen_node()
@@ -4012,10 +4391,13 @@ impl ViewController {
         });
     }
 
-    /// "Drop to plate": moves the selected object so its world-space
-    /// AABB's lowest point rests exactly on Z=0, leaving X/Y
-    /// untouched. Same commit shape as [`Self::on_center_on_plate_requested`].
-    pub(crate) fn on_drop_to_plate_requested(&self) {
+    /// Moves the selected object so its world-space AABB's lowest point
+    /// rests exactly on Z=0, leaving X/Y untouched (after a units rescale).
+    /// No button runs it: moves, turns and scales already settle a part on
+    /// the plate, so the old "Drop to plate" button did nothing and was
+    /// removed (the maintainer). Same commit shape as
+    /// [`Self::on_center_on_plate_requested`].
+    pub(crate) fn rest_on_plate(&self) {
         self.apply_plate_alignment(|aabb| [0.0, 0.0, -f64::from(aabb.min().coords()[2])]);
     }
 
@@ -4043,7 +4425,7 @@ impl ViewController {
                 let world = query.parent_world().compose(&before);
                 let mut aabb = query.transformed_aabb(world)?;
                 // Supports move with their model, so align the model and
-                // its supports as one unit (Drop to plate rests the raft,
+                // its supports as one unit (resting on the plate rests the raft,
                 // not the model, on the plate).
                 for id in crate::scene_document::owned_support_ids(spatial.graph(), node_id) {
                     if let Some(support) = spatial.leaf(id)
@@ -4274,91 +4656,106 @@ impl ViewController {
         self.layer_changed();
     }
 
-    /// Keeps the slice-view panel's image on the layer shown. `cap_key` is
+    /// Keeps the slice-view panel's image on the layer shown. `cut_key` is
     /// set exactly while the 3D cut is on (Slice section, slices held, a
     /// layer with a top). A new key makes the cross-section again, no key
-    /// blanks it, the same key does nothing. It follows the layer whenever
-    /// slices are held, so opening the panel shows it at once.
+    /// blanks it, the same key (and zoom step and window width) does
+    /// nothing. The path and island overlay are made on a worker for the
+    /// newest layer asked for and shown when they arrive if that layer is
+    /// still the one wanted; with a risk selected on the layer (rare) the
+    /// overlay is made here as before.
     fn refresh_layer_image(&self, window: &MainWindow, cut_key: Option<u64>, layer_no: u32, volume: &BuildVolume) {
-        if self.layer_image_key.get() == cut_key {
-            return;
-        }
-        let document = &self.state.document;
-        let (accurate, fine) = document.slice_accuracy();
-        let cap_of = |index: u32| {
-            let draw = |layer: &_| crate::slice_cap::build_cap_accurate(layer, volume, accurate, fine, index as usize);
-            document.read_layer(index, draw).unwrap_or(None)
-        };
         let lo = volume.envelope_min_mm();
         let hi = volume.envelope_max_mm();
         let (plate_w, plate_h) = (f64::from(hi.x - lo.x), f64::from(hi.y - lo.y));
-        // The layer itself is drawn as a vector Path (crisp at any zoom);
-        // the image only carries the red island overlay on top of it.
-        let (path, overlay) = match cut_key {
-            Some(_) => {
-                let path = document
-                    .read_layer(layer_no, |l| {
-                        crate::slice_cap::layer_path_commands(l, plate_w, plate_h)
-                    })
-                    .unwrap_or_default();
-                let overlay = cap_of(layer_no)
-                    .map(|raster| {
-                        // Islands are found at the printer's resolution and
-                        // scaled onto the display cap.
-                        let islands = document
-                            .slice_island_spans(layer_no)
-                            .map(|(spans, w, h)| {
-                                crate::slice_cap::scale_spans(
-                                    &spans,
-                                    (w, h),
-                                    (raster.width, raster.height),
-                                )
-                            })
-                            .unwrap_or_default();
-                        use slint::Model;
-                        let selected = usize::try_from(window.get_selected_risk())
-                            .ok()
-                            .and_then(|i| window.get_print_risks().row_data(i));
-                        if let Some(risk) =
-                            selected.filter(|r| layer_no as i32 >= r.layer && layer_no as i32 <= r.last)
-                        {
-                            let spans = if risk.kind == sc_print_job::RiskKind::ThinWall as i32 {
-                                document
-                                    .slice_thin_spans(
-                                        layer_no,
-                                        window.get_minimum_feature_mm().parse().unwrap_or(0.3),
-                                    )
-                                    .map(|(spans, w, h)| {
-                                        crate::slice_cap::scale_spans(
-                                            &spans,
-                                            (w, h),
-                                            (raster.width, raster.height),
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                islands.clone()
-                            };
-                            slint::Image::from_rgba8(crate::slice_cap::risk_overlay_rgba(
-                                &raster, &risk, &spans,
-                            ))
-                        } else {
-                            slint::Image::from_rgba8(crate::slice_cap::island_overlay_rgba(
-                                &raster, &islands,
-                            ))
-                        }
-                    })
-                    .unwrap_or_default();
-                (path, overlay)
-            }
-            None => (String::new(), slint::Image::default()),
-        };
+        let bucket = crate::layer_view::zoom_bucket(window.get_preview_zoom());
+        let window_px = window.window().size().width.max(1);
+        let image_key = cut_key.map(|key| (key, bucket, window_px));
+        if self.layer_image_key.get() == image_key {
+            return;
+        }
         window.set_preview_plate_aspect((hi.x - lo.x) / (hi.y - lo.y));
-        window.set_slice_view_path(path.into());
         window.set_slice_view_plate_w(plate_w as f32);
         window.set_slice_view_plate_h(plate_h as f32);
-        window.set_layer_image(overlay);
-        self.layer_image_key.set(cut_key);
+        self.layer_image_key.set(image_key);
+        // Whatever a worker still has in hand is no longer wanted.
+        let generation = self.layer_wanted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let document = &self.state.document;
+        let Some(_) = cut_key else {
+            window.set_slice_view_path(Default::default());
+            window.set_layer_image(slint::Image::default());
+            return;
+        };
+        let tolerance = crate::layer_view::display_tolerance_mm(plate_w.max(plate_h), window_px, bucket);
+        use slint::Model;
+        let selected = usize::try_from(window.get_selected_risk())
+            .ok()
+            .and_then(|i| window.get_print_risks().row_data(i))
+            .filter(|r| layer_no as i32 >= r.layer && layer_no as i32 <= r.last);
+        if let Some(risk) = selected {
+            let path = document
+                .read_layer(layer_no, |l| crate::layer_view::simplified_path_commands(l, plate_w, plate_h, tolerance))
+                .unwrap_or_default();
+            let (accurate, fine) = document.slice_accuracy();
+            let raster = document
+                .read_layer(layer_no, |layer| crate::slice_cap::build_cap_accurate(layer, volume, accurate, fine, layer_no as usize))
+                .flatten();
+            let overlay = raster
+                .map(|raster| {
+                    // Islands are found at the printer's resolution and
+                    // scaled onto the display cap.
+                    let scaled = |found: Option<crate::scene_document::IslandSpans>| {
+                        found
+                            .map(|(spans, w, h)| crate::slice_cap::scale_spans(&spans, (w, h), (raster.width, raster.height)))
+                            .unwrap_or_default()
+                    };
+                    let spans = if risk.kind == sc_print_job::RiskKind::ThinWall as i32 {
+                        scaled(document.slice_thin_spans(layer_no, window.get_minimum_feature_mm().parse().unwrap_or(0.3)))
+                    } else {
+                        scaled(document.slice_island_spans(layer_no))
+                    };
+                    slint::Image::from_rgba8(crate::slice_cap::risk_overlay_rgba(&raster, &risk, &spans))
+                })
+                .unwrap_or_default();
+            window.set_slice_view_path(path.into());
+            window.set_layer_image(overlay);
+            return;
+        }
+        let Some((stack, profile)) = document.slice_export_data() else {
+            return;
+        };
+        let job = crate::layer_view::LayerViewJob {
+            stack,
+            profile,
+            layer: layer_no,
+            plate_w,
+            plate_h,
+            tolerance,
+            cap: crate::slice_cap::cap_size(volume),
+        };
+        let wanted = self.layer_wanted.clone();
+        let weak = window.as_weak();
+        let mut worker = self.layer_worker.borrow_mut();
+        let worker = worker.get_or_insert_with(|| {
+            crate::layer_view::LatestWorker::new("layer view", |(job, generation, weak, wanted): LayerJob| {
+                let view = crate::layer_view::layer_view(&job);
+                drop(job);
+                let current = move || wanted.load(std::sync::atomic::Ordering::SeqCst) == generation;
+                if !current() {
+                    return;
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if !current() {
+                        return;
+                    }
+                    if let Some(window) = weak.upgrade() {
+                        window.set_slice_view_path(view.path.into());
+                        window.set_layer_image(view.overlay.map(slint::Image::from_rgba8).unwrap_or_default());
+                    }
+                });
+            })
+        });
+        worker.submit((job, generation, weak, wanted));
     }
 
     /// World-space bounds of the active plate's leaves (models and
@@ -4788,6 +5185,7 @@ impl ViewController {
             look.only_active_plate = only_active_plate;
             look.layer_band = layer_band;
             look.hidden_objects = hidden_objects;
+            look.layer_shading = self.vlh.borrow().shading.clone().map(Box::new);
             // The colours follow the window's theme and resin; without a
             // window they stay as they were.
             if let Some(ui) = self.window.upgrade() {
@@ -4795,6 +5193,7 @@ impl ViewController {
                 look.cure_shade = ui.get_layer_cure_shade();
                 let resin = ui.get_resin_color();
                 look.model_color = crate::mesh_render::model_shade([resin.red(), resin.green(), resin.blue()]);
+                look.model_clear = ui.get_resin_clear();
                 let warning = ui.get_support_warning_color();
                 look.support_warning_rgb = [warning.red(), warning.green(), warning.blue()].map(u32::from);
             }
@@ -4983,13 +5382,21 @@ impl ViewController {
                 })
                 .flatten()
         };
-        match renderer.refresh_cut_face(key, &mut fill) {
-            Ok(()) | Err(FrameRefusal::Lost) => {}
-            Err(err) => self.state.loader.record_render_failure(&err),
+        // Only the cut image on screen follows the layer (`shown_cut`); the
+        // hidden one keeps its key and is rebuilt when its view comes back
+        // (every view button asks for the layer again, which repaints).
+        let shown = crate::workspace_section::shown_cut(self.state.place.section(), ui.get_preview_3d());
+        if shown.face {
+            match renderer.refresh_cut_face(key, &mut fill) {
+                Ok(()) | Err(FrameRefusal::Lost) => {}
+                Err(err) => self.state.loader.record_render_failure(&err),
+            }
         }
         // Rebuilt only when the key changes; every repaint (slider, section,
         // scene, a finished slice) brings it up to date.
-        self.refresh_layer_image(ui, key, layer, build_volume);
+        if shown.layer_image {
+            self.refresh_layer_image(ui, key, layer, build_volume);
+        }
         (clip_z, layer)
     }
 
@@ -5284,6 +5691,22 @@ pub(crate) fn support_choice_text(choice: &sc_print_glue::supports::SupportChoic
     } else {
         crate::i18n::tr!("solid raft").to_string()
     };
+    // The support planner sizes tips and places contacts part by part as it
+    // supports them, so only what the plate shares is known here.
+    if let Some(mode) = s.planned {
+        let mode = match mode {
+            sc_print_profiles::orient::PrepareMode::Functional => crate::i18n::tr!("Functional"),
+            sc_print_profiles::orient::PrepareMode::Hybrid => crate::i18n::tr!("Hybrid"),
+            sc_print_profiles::orient::PrepareMode::Artistic => crate::i18n::tr!("Artistic"),
+        };
+        return crate::i18n::tr!(
+            "Auto prepare plans these parts' supports ({}): every island held, contacts where the overhangs and each layer's pull need them, {} mm shafts, {}.",
+            mode,
+            n(s.shaft_diameter_mm),
+            raft
+        )
+        .to_string();
+    }
     crate::i18n::tr!(
         "Auto prepare tuned the supports to these parts: {} mm tips, {} mm shafts, {} mm apart, {}.",
         n(s.tip_contact_diameter_mm),
@@ -5316,4 +5739,34 @@ fn drain_request(
             .then(|| ui.get_drain_depth_mm().parse().unwrap_or(f64::NAN)),
         mirror: [mirror == 1 || mirror == 3, mirror == 2 || mirror == 3],
     }
+}
+
+/// Parts' names for a message (their node number when unnamed).
+fn part_names(graph: &sc_scene::Scene, ids: &[sc_scene::NodeId]) -> Vec<String> {
+    ids.iter()
+        .map(|&id| {
+            graph
+                .node(id)
+                .and_then(|n| n.meta.as_ref())
+                .and_then(|m| m.name.clone())
+                .unwrap_or_else(|| format!("{}", id.get()))
+        })
+        .collect()
+}
+
+/// Fill plate's turn of `selected` in `graph`: the Auto orient search, or
+/// none when the part keeps its pose or has supports (they are copied with
+/// it). Whether it prints without supports comes with the edit.
+fn fill_orientation_in(graph: &sc_scene::Scene, selected: sc_scene::NodeId, inputs: PrepareOrient) -> Option<(SceneEdit, bool)> {
+    let PrepareOrient { volume, angle, weights, context } = inputs;
+    if crate::auto_support_run::support_ids(graph).contains(&selected)
+        || !crate::scene_document::owned_support_ids(graph, selected).is_empty()
+    {
+        return None;
+    }
+    let proposal = sc_print_glue::orient::search_with_context(graph, selected, volume, angle, weights, context)?;
+    if proposal.retained {
+        return None;
+    }
+    crate::layout_tools::world_edit(graph, selected, proposal.delta).map(|edit| (edit, proposal.chosen.zero_support))
 }

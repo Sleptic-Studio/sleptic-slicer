@@ -67,6 +67,9 @@ pub(crate) enum DocumentEvent {
     UnsavedChanged,
     /// Printer, material or scene process inputs changed.
     SettingsChanged,
+    /// An edit was refused: it would change a stacked plate's parts, which
+    /// the copies and trays above would not follow.
+    StackedRefused,
 }
 
 type Observer = Rc<dyn Fn(DocumentEvent)>;
@@ -107,8 +110,31 @@ pub(crate) struct SceneDocument {
     pub(crate) plate_width: Cell<f32>,
     /// Support settings Auto prepare tuned for the parts, used once by the
     /// support run it starts and never shown in the user's settings (R106).
-    pub(crate) auto_support_settings:
-        RefCell<Option<sc_print_profiles::support_settings::SupportSettings>>,
+    pub(crate) auto_support_settings: RefCell<
+        Option<(sc_print_profiles::support_settings::SupportSettings, sc_print_glue::supports::PartSettings)>,
+    >,
+    /// The plate as Auto prepare last left it: its revision after the final
+    /// layout, what it was prepared for ([`crate::auto_support_run::prepare_fingerprint`])
+    /// and the summary it showed. Auto prepare again on that plate, unchanged,
+    /// keeps it (the maintainer: pressed again, Auto prepare gave a slightly
+    /// different support structure; made again from the part where the
+    /// layout had moved it, its coordinates rounded differently).
+    pub(crate) prepared: RefCell<Option<(Revision, String, slint::SharedString)>>,
+    /// The plate as Fill plate left it, oriented and laid out for Auto
+    /// prepare's mode and settings (`prepare_fingerprint`): Auto prepare then
+    /// only adds the supports (Sleptic: Fill plate works the way Auto prepare
+    /// does; re-orienting and re-laying the copies changed their count).
+    pub(crate) filled: RefCell<Option<(Revision, String)>>,
+    /// Where history stood when Auto prepare began ([`Self::history_mark`]):
+    /// its steps (turns and layout, supports, last layout) undo as one once
+    /// it is done ([`Self::merge_history_since`]).
+    pub(crate) prepare_mark: Cell<Option<u64>>,
+    /// The user's preferences (the default printer, resin and AA the support
+    /// run falls back to), for work done outside it ([`crate::auto_support_run::SupportRoomJob`]).
+    pub(crate) preferences: RefCell<Option<Rc<crate::preferences_bus::PreferenceHub>>>,
+    /// Set by Auto prepare just before its final arrange: Fill plate copies that
+    /// no longer fit beside their supports are left out instead of refusing.
+    pub(crate) prepare_layout: Cell<bool>,
     /// The printer the plate's supports were generated for (R108): their
     /// island check holds on that printer's pixels and layers only.
     pub(crate) supports_printer: RefCell<Option<PrinterId>>,
@@ -205,7 +231,7 @@ impl SceneDocument {
             source.borrow_mut().push_back(entry);
             return match failure {
                 EditRefused::Refused(error) => Err(error),
-                EditRefused::Empty => Ok(false),
+                EditRefused::Empty | EditRefused::Stacked => Ok(false),
             };
         }
         self.append_history(destination, entry, forward);
@@ -216,7 +242,7 @@ impl SceneDocument {
     fn commit_scene_edit(&self, edit: SceneEdit) -> Result<bool, SceneError> {
         match self.commit_edit(edit.clone()) {
             Err(EditRefused::Refused(error)) => Err(error),
-            Err(EditRefused::Empty) => Ok(false),
+            Err(EditRefused::Empty | EditRefused::Stacked) => Ok(false),
             Ok(()) => {
                 self.record_edit(edit);
                 Ok(true)
@@ -368,6 +394,7 @@ impl SceneDocument {
             process: overrides,
             aa,
             first_layer_height: self.chosen_first_layer(),
+            resin: self.chosen_resin(),
         };
         self.tell(DocumentEvent::SettingsChanged);
     }
@@ -414,7 +441,13 @@ impl SceneDocument {
             .unwrap_or_else(|| self.base_process.borrow().clone());
         *self.process_overrides.borrow_mut() = settings.process;
         self.scene_aa.set(settings.aa);
-        self.choices.borrow_mut().first_layer = settings.first_layer_height;
+        let mut choices = self.choices.borrow_mut();
+        choices.first_layer = settings.first_layer_height;
+        // The plate's own resin (R337); a plate saved before plates had one
+        // prints the project's.
+        if let Some(resin) = settings.resin.or_else(|| self.base_process.borrow().resin.clone()) {
+            choices.material = Some(resin);
+        }
     }
 
     pub(crate) fn set_active_plate(&self, plate: u32) {
@@ -519,6 +552,7 @@ impl SceneDocument {
                 process: *self.process_overrides.borrow(),
                 aa: self.scene_aa.get(),
                 first_layer_height: self.chosen_first_layer(),
+                resin: self.chosen_resin(),
             });
         settings.name = (!name.is_empty()).then(|| name.to_string());
         let Ok(serialized) = settings.serialize() else {
@@ -539,6 +573,7 @@ impl SceneDocument {
             process: *self.process_overrides.borrow(),
             aa: self.scene_aa.get(),
             first_layer_height: self.chosen_first_layer(),
+            resin: self.chosen_resin(),
         }
         .serialize()
         .ok();
@@ -618,6 +653,11 @@ impl SceneDocument {
             base_process: RefCell::default(),
             plate_width: Cell::new(192.0),
             auto_support_settings: RefCell::default(),
+            prepared: RefCell::default(),
+            filled: RefCell::default(),
+            prepare_mark: Cell::new(None),
+            preferences: RefCell::default(),
+            prepare_layout: Cell::new(false),
             supports_printer: RefCell::default(),
             plate_depth: Cell::new(120.0),
             plate_results: RefCell::default(),
@@ -704,6 +744,7 @@ impl SceneDocument {
                 process: overrides,
                 aa,
                 first_layer_height: self.chosen_first_layer(),
+                resin: self.chosen_resin(),
             });
         self.restore_active_settings();
         self.tell(DocumentEvent::Opened);
@@ -842,6 +883,7 @@ impl SceneDocument {
             process: *self.process_overrides.borrow(),
             aa: self.scene_aa.get(),
             first_layer_height: self.chosen_first_layer(),
+            resin: self.chosen_resin(),
         }
         .serialize()
         .ok();
@@ -875,8 +917,89 @@ impl SceneDocument {
             && self.update_choice(|selection| &mut selection.material, resin, false)
     }
 
+    /// Chooses the active plate's resin (R337: each plate keeps its own).
     pub(crate) fn choose_resin(&self, resin: Option<MaterialId>) -> bool {
-        self.update_choice(|selection| &mut selection.material, resin, true)
+        let changed = self.update_choice(|selection| &mut selection.material, resin.clone(), true);
+        if changed {
+            let active = self.active_plate();
+            self.set_plate_resins(|id| id == active, resin);
+        }
+        changed
+    }
+
+    /// A resin profile was tuned or reset (R338): a held slice no longer
+    /// matches what slicing would print, and the sidebar reads the values
+    /// again. The project itself is unchanged (it names the resin, not its
+    /// values), so nothing needs saving.
+    pub(crate) fn resin_profile_changed(&self) {
+        self.slice_state.borrow_mut().changed();
+        self.tell(DocumentEvent::SettingsChanged);
+    }
+
+    /// Gives every plate the active plate's resin.
+    pub(crate) fn use_resin_for_all_plates(&self) {
+        self.set_plate_resins(|_| true, self.chosen_resin());
+        self.slice_state.borrow_mut().changed();
+        self.tell(DocumentEvent::SettingsChanged);
+    }
+
+    /// Each plate's resin, in plate order (the project's where a plate
+    /// names none).
+    pub(crate) fn plate_resins(&self) -> Vec<Option<MaterialId>> {
+        let base = self.base_process.borrow().resin.clone();
+        let active = self.active_plate();
+        let chosen = self.chosen_resin();
+        self.read_scene(|s| {
+            s.graph()
+                .plates()
+                .order
+                .iter()
+                .map(|p| {
+                    if p.id == active {
+                        return chosen.clone();
+                    }
+                    p.settings
+                        .as_deref()
+                        .and_then(|s| sc_print_profiles::scene_overrides::PlateSettings::parse(s).ok())
+                        .and_then(|s| s.resin)
+                        .or_else(|| base.clone())
+                        .or_else(|| chosen.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Sets the resin stored with the plates `which` picks.
+    fn set_plate_resins(&self, which: impl Fn(u32) -> bool, resin: Option<MaterialId>) {
+        let fresh = sc_print_profiles::scene_overrides::PlateSettings {
+            name: None,
+            process: *self.process_overrides.borrow(),
+            aa: self.scene_aa.get(),
+            first_layer_height: self.chosen_first_layer(),
+            resin: None,
+        };
+        let base = self.base_process.borrow().clone();
+        let active = self.active_plate();
+        self.edit_plates(|p| {
+            for plate in p.order.iter_mut().filter(|p| which(p.id)) {
+                let mut settings = plate
+                    .settings
+                    .as_deref()
+                    .and_then(|s| sc_print_profiles::scene_overrides::PlateSettings::parse(s).ok())
+                    .unwrap_or_else(|| if plate.id == active { fresh.clone() } else { base.clone() });
+                // Values typed for the old resin do not carry over to the
+                // new one: the plate prints the new resin's own settings.
+                let before = settings.resin.clone().or_else(|| base.resin.clone());
+                if before != resin {
+                    settings.process = settings.process.without_resin_values();
+                }
+                settings.resin = resin.clone();
+                if let Ok(serialized) = settings.serialize() {
+                    plate.settings = Some(serialized);
+                }
+            }
+        });
     }
 
     pub(crate) fn choose_first_layer(&self, height: Option<PositiveFiniteMm>) -> bool {
@@ -932,7 +1055,7 @@ impl SceneDocument {
 
     /// The layer grid of the held slice.
     pub(crate) fn slice_layer_schedule(&self) -> Option<LayerSchedule> {
-        self.read_slice(|result| result.schedule)
+        self.read_slice(|result| result.schedule.clone())
     }
 
     pub(crate) fn slicing_inputs(&self) -> Option<SliceParams> {
@@ -965,13 +1088,11 @@ impl SceneDocument {
             .flatten()
     }
 
-    /// Returns the held slice's merged contours and the slicer-side
-    /// profile they were produced under, for an "Export Sliced File"
-    /// flow to snapshot off the event loop. `None` when no slice is
-    /// held. The clone is cheap relative to a write: `ContourStack`
-    /// holds its own owned geometry, so this is one allocation, not a
-    /// deep per-vertex copy of shared mesh buffers.
-    pub(crate) fn slice_export_data(&self) -> Option<(ContourStack, SliceProfile)> {
+    /// Returns the held slice's merged contours (shared, not copied) and
+    /// the slicer-side profile they were produced under, for an "Export
+    /// Sliced File" flow to snapshot off the event loop. `None` when no
+    /// slice is held.
+    pub(crate) fn slice_export_data(&self) -> Option<(Arc<ContourStack>, SliceProfile)> {
         self.read_slice(|result| (result.merged.clone(), result.profile.clone()))
     }
 
@@ -1036,43 +1157,9 @@ impl SceneDocument {
     /// spans in bottom-to-top row order plus the resolution they are in.
     /// `None` for layer 0 (it sits on the plate) or with no slice held.
     pub(crate) fn slice_island_spans(&self, index: u32) -> Option<IslandSpans> {
-        if index == 0 {
-            return None;
-        }
-        let index = usize::try_from(index).ok()?;
         let held = self.held_slice.borrow();
         let result = held.as_ref()?;
-        let layers = result.merged.layers();
-        let (layer, below) = (layers.get(index)?, layers.get(index - 1)?);
-        let build = result.profile.build_volume();
-        let resolution = *result.profile.pixel_resolution();
-        let map = sc_sl1cer::raster::pixel_map::PixelMap::new(
-            build.x(),
-            build.y(),
-            resolution,
-            sc_print_primitives::Mirror { x: false, y: false },
-        );
-        let spans = sc_print_job::island_spans(
-            &sc_sl1cer::raster::accuracy::rasterize_accurate(
-                layer,
-                &map,
-                result.profile.aa_level(),
-                0.0,
-                result.profile.accuracy(),
-                index,
-            ),
-            &sc_sl1cer::raster::accuracy::rasterize_accurate(
-                below,
-                &map,
-                result.profile.aa_level(),
-                0.0,
-                result.profile.accuracy(),
-                index - 1,
-            ),
-            sc_print_job::self_supporting_reach_px(&result.profile),
-            sc_print_job::cure_bleed_px(&result.profile),
-        );
-        Some((spans, resolution.x(), resolution.y()))
+        island_spans_of(&result.merged, &result.profile, index)
     }
 
     pub(crate) fn slices_to_save(
@@ -1177,6 +1264,11 @@ impl SceneDocument {
         let (event, removed_selection, changed_plates) = {
             let mut storage = self.model.borrow_mut();
             let scene = storage.as_mut().ok_or(EditRefused::Empty)?;
+            if breaks_a_stack(scene.graph(), &edit) {
+                drop(storage);
+                self.tell(DocumentEvent::StackedRefused);
+                return Err(EditRefused::Stacked);
+            }
             let prepared = with_following_supports(scene.graph(), edit);
             let event = if prepared.is_structural() {
                 DocumentEvent::Regrouped
@@ -1194,7 +1286,13 @@ impl SceneDocument {
             (event, removed, plates)
         };
         if changed_plates {
+            // An undone resin choice (R337) puts the plate's resin back:
+            // the sidebar shows it again.
+            let resin = self.chosen_resin();
             self.restore_active_settings();
+            if self.chosen_resin() != resin {
+                self.tell(DocumentEvent::ChoiceChanged);
+            }
         }
         if removed_selection {
             let remaining = self
@@ -1367,6 +1465,158 @@ impl SceneDocument {
         self.commit_edit(edits.clone())?;
         self.record_edit(edits);
         Ok(())
+    }
+
+    /// The leaves of a stack on the active plate (Scaffolding, R362): the
+    /// copies on tiers above the first and the trays' scaffold.
+    fn stack_leaves(&self, graph: &Scene) -> Vec<NodeId> {
+        graph
+            .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&id| graph.plate_of(id) == self.active_plate.get())
+            .filter(|&id| {
+                sc_print_glue::scaffold::tier_of(graph, id) > 1
+                    || node_comment(graph, id).is_some_and(|c| c.starts_with(sc_print_glue::scaffold::SCAFFOLD_TAG))
+            })
+            .collect()
+    }
+
+    /// How many tiers the active plate is stacked to; 1 when it is not.
+    pub(crate) fn stacked_tiers(&self) -> u32 {
+        self.read_scene(|s| {
+            let graph = s.graph();
+            self.stack_leaves(graph).into_iter().map(|id| sc_print_glue::scaffold::tier_of(graph, id)).max().unwrap_or(1)
+        })
+        .unwrap_or(1)
+    }
+
+    /// The edits that take the active plate's stack away.
+    fn unstack_edits(&self, graph: &Scene) -> Vec<SceneEdit> {
+        let mut edits = Vec::new();
+        for id in self.stack_leaves(graph).into_iter().rev() {
+            let (Some(node), Some(attachment)) = (graph.node(id), graph.attachment_of(id)) else {
+                continue;
+            };
+            let NodeKind::Leaf(payload) = &node.kind else {
+                continue;
+            };
+            edits.push(SceneEdit::RemoveLeaf(sc_scene_edit::LeafRecord {
+                node_id: id,
+                attachment,
+                payload: payload.clone(),
+                local_transform: node.local_transform,
+                meta: node.meta.clone(),
+            }));
+        }
+        edits
+    }
+
+    /// Stacks the active plate (Scaffolding, R362) as `plan` says, in one
+    /// edit: an earlier stack on it is taken away; each copy is added at its
+    /// tier with a `sleptic:tier N` line (a copied support owned by its
+    /// tier's copy of the part, so the supports follow their part); each
+    /// tray's scaffold is one leaf.
+    pub(crate) fn apply_stack(&self, plan: &sc_print_glue::scaffold::StackPlan) -> Result<(), EditRefused> {
+        let edits = {
+            let mut slot = self.model.borrow_mut();
+            let spatial = slot.as_mut().ok_or(EditRefused::Empty)?;
+            let mut edits = self.unstack_edits(spatial.graph());
+            let removed: Vec<NodeId> = edits
+                .iter()
+                .filter_map(|e| match e {
+                    SceneEdit::RemoveLeaf(r) => Some(r.node_id),
+                    _ => None,
+                })
+                .collect();
+            let graph = spatial.graph();
+            let mut position = graph.roots().len() - removed.iter().filter(|id| graph.roots().contains(id)).count();
+            let mut ids = HashMap::new();
+            for &(source, tier, _) in &plan.copies {
+                ids.insert((source.get(), tier), spatial.allocate_unbound_node_id());
+            }
+            let graph = spatial.graph();
+            let plate_before = graph.plates().clone();
+            let mut plate_after = plate_before.clone();
+            for &(source, tier, dz) in &plan.copies {
+                let node = graph.node(source).ok_or(EditRefused::Empty)?;
+                let NodeKind::Leaf(payload) = &node.kind else {
+                    continue;
+                };
+                let world = graph.world_transform_of(source).map_err(EditRefused::Refused)?;
+                let local_transform =
+                    Transform3D::Affine(AffineTransform3D::from_translation([0.0, 0.0, dz])).compose(&world);
+                let mut meta = sc_print_glue::scaffold::with_tier(node.meta.as_ref(), tier);
+                if let Some(comment) = meta.as_mut().and_then(|m| m.comment.as_mut()) {
+                    *comment = comment
+                        .lines()
+                        .map(|l| match l.strip_prefix("owner = ").and_then(|o| o.parse::<u32>().ok()) {
+                            Some(owner) => ids
+                                .get(&(owner, tier))
+                                .map_or_else(|| l.to_string(), |copy| format!("owner = {}", copy.get())),
+                            None => l.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    comment.push('\n');
+                }
+                let id = ids[&(source.get(), tier)];
+                plate_after.assignments.insert(id, self.active_plate.get());
+                edits.push(SceneEdit::AddLeaf(sc_scene_edit::LeafRecord {
+                    node_id: id,
+                    attachment: LeafAttachment::Root { position },
+                    payload: payload.clone(),
+                    local_transform,
+                    meta,
+                }));
+                position += 1;
+            }
+            for (tier, mesh) in &plan.trays {
+                let id = spatial.allocate_unbound_node_id();
+                plate_after.assignments.insert(id, self.active_plate.get());
+                let meta = sc_print_glue::scaffold::with_tier(
+                    Some(&sc_scene::node::SceneMetadata {
+                        name: Some(format!("Tray {tier}")),
+                        comment: Some(sc_print_glue::scaffold::SCAFFOLD_TAG.to_string()),
+                    }),
+                    *tier,
+                );
+                edits.push(SceneEdit::AddLeaf(sc_scene_edit::LeafRecord {
+                    node_id: id,
+                    attachment: LeafAttachment::Root { position },
+                    payload: LeafPayload::Mesh(Arc::new(mesh.clone())),
+                    local_transform: Transform3D::Identity,
+                    meta,
+                }));
+                position += 1;
+            }
+            edits.push(SceneEdit::SetPlates { before: plate_before, after: plate_after });
+            SceneEdit::Compound(edits)
+        };
+        let began = std::time::Instant::now();
+        self.commit_edit(edits.clone())?;
+        let committed = began.elapsed();
+        self.record_edit(edits);
+        if std::env::var_os("SLEPTIC_PROFILE_ANALYSIS").is_some() {
+            eprintln!("apply stack: commit {:.3} s, record {:.3} s", committed.as_secs_f64(), (began.elapsed() - committed).as_secs_f64());
+        }
+        Ok(())
+    }
+
+    /// Takes the active plate's stack away (R362); false when there is none.
+    pub(crate) fn unstack(&self) -> Result<bool, EditRefused> {
+        let edits = {
+            let slot = self.model.borrow();
+            let spatial = slot.as_ref().ok_or(EditRefused::Empty)?;
+            self.unstack_edits(spatial.graph())
+        };
+        if edits.is_empty() {
+            return Ok(false);
+        }
+        let edit = SceneEdit::Compound(edits);
+        self.commit_edit(edit.clone())?;
+        self.record_edit(edit);
+        Ok(true)
     }
 
     #[allow(dead_code)]
@@ -1549,6 +1799,33 @@ impl SceneDocument {
         Some((pack_edits(transaction)?, primary?))
     }
 
+    /// The serial the next recorded step gets: steps from here on can be
+    /// undone as one ([`Self::merge_history_since`]).
+    pub(crate) fn history_mark(&self) -> u64 {
+        self.edit_serial.get()
+    }
+
+    /// Every step recorded since `mark` becomes one undo step (Sleptic: one
+    /// Undo after Auto prepare showed its supports as made before its last
+    /// layout, a plate that was never meant to be seen).
+    pub(crate) fn merge_history_since(&self, mark: u64) {
+        let mut past = self.past.borrow_mut();
+        let run = past.iter().rev().take_while(|entry| entry.serial >= mark).count();
+        if run < 2 {
+            return;
+        }
+        let start = past.len() - run;
+        let steps: Vec<PastEdit> = past.drain(start..).collect();
+        // The newest serial stays the head, so what was saved stays saved.
+        let serial = steps.last().map_or(mark, |entry| entry.serial);
+        past.push_back(PastEdit {
+            serial,
+            change: SceneEdit::Compound(steps.into_iter().map(|entry| entry.change).collect()),
+        });
+        drop(past);
+        self.tell(DocumentEvent::HistoryChanged);
+    }
+
     pub(crate) fn has_past(&self) -> bool {
         !self.past.borrow().is_empty()
     }
@@ -1648,21 +1925,24 @@ impl SceneDocument {
         volume: crate::build_volume::BuildVolume,
         gap: f64,
     ) -> Option<usize> {
-        self.fill_plate_after(None, volume, gap)
+        self.fill_plate_after(None, volume, gap, &[])
     }
 
     /// Fill plate preceded by `first` (Fill plate's re-orientation), recorded
     /// as one undo step. `first` is rolled back if no fill can be planned.
+    /// `room`: the part's supports as Auto prepare would make them, worked
+    /// out but not added (see [`crate::layout_tools::fill_plate`]).
     pub(crate) fn fill_plate_after(
         &self,
         first: Option<SceneEdit>,
         volume: crate::build_volume::BuildVolume,
         gap: f64,
+        room: &[glam::DVec3],
     ) -> Option<usize> {
         if let Some(edit) = &first {
             self.commit_edit(edit.clone()).ok()?;
         }
-        let planned = self.plan_fill_plate(volume, gap);
+        let planned = self.plan_fill_plate(volume, gap, room);
         let applied = planned.and_then(|(edit, count)| {
             self.commit_edit(edit.clone()).ok()?;
             Some((edit, count))
@@ -1680,10 +1960,64 @@ impl SceneDocument {
         Some(count)
     }
 
+    /// [`crate::layout_tools::refill_with_supports`] on the active plate, its
+    /// copies' ids allocated and assigned to the plate: the edit and how many
+    /// parts it holds.
+    pub(crate) fn plan_support_refill(
+        &self, volume: crate::build_volume::BuildVolume, gap: f64,
+    ) -> Option<(SceneEdit, usize)> {
+        let mut slot = self.model.borrow_mut();
+        let spatial = slot.as_mut()?;
+        let active = self.active_plate.get();
+        let plate = spatial.graph().plate_scene(active).ok()?;
+        let (edit, kept) = crate::layout_tools::refill_with_supports(&plate, volume, gap)?;
+        let before = spatial.graph().plates().clone();
+        let mut after = before.clone();
+        fn assign(spatial: &mut SceneSpatial, edit: &SceneEdit, plates: &mut sc_scene::plates::Plates, active: u32) {
+            match edit {
+                SceneEdit::AddLeaf(record) => {
+                    assert_eq!(spatial.allocate_unbound_node_id(), record.node_id);
+                    plates.assignments.insert(record.node_id, active);
+                }
+                SceneEdit::RemoveLeaf(record) => { plates.assignments.remove(&record.node_id); }
+                SceneEdit::Compound(edits) => for edit in edits { assign(spatial, edit, plates, active); },
+                _ => {}
+            }
+        }
+        assign(spatial, &edit, &mut after, active);
+        Some((SceneEdit::Compound(vec![edit, SceneEdit::SetPlates { before, after }]), kept))
+    }
+
+    pub(crate) fn plan_prepared_refill(
+        &self, turns: &[SceneEdit], volume: crate::build_volume::BuildVolume, gap: f64,
+    ) -> Option<SceneEdit> {
+        let mut slot = self.model.borrow_mut();
+        let spatial = slot.as_mut()?;
+        let active = self.active_plate.get();
+        let plate = spatial.graph().plate_scene(active).ok()?;
+        let edit = crate::layout_tools::refill_prepared_copies(&plate, turns, volume, gap)?;
+        let before = spatial.graph().plates().clone();
+        let mut after = before.clone();
+        fn assign(spatial: &mut SceneSpatial, edit: &SceneEdit, plates: &mut sc_scene::plates::Plates, active: u32) {
+            match edit {
+                SceneEdit::AddLeaf(record) => {
+                    assert_eq!(spatial.allocate_unbound_node_id(), record.node_id);
+                    plates.assignments.insert(record.node_id, active);
+                }
+                SceneEdit::RemoveLeaf(record) => { plates.assignments.remove(&record.node_id); }
+                SceneEdit::Compound(edits) => for edit in edits { assign(spatial, edit, plates, active); },
+                _ => {}
+            }
+        }
+        assign(spatial, &edit, &mut after, active);
+        Some(SceneEdit::Compound(vec![edit, SceneEdit::SetPlates { before, after }]))
+    }
+
     fn plan_fill_plate(
         &self,
         volume: crate::build_volume::BuildVolume,
         gap: f64,
+        room: &[glam::DVec3],
     ) -> Option<(SceneEdit, usize)> {
         let selected = self.main_chosen_node()?;
         let (edit, count) = {
@@ -1700,7 +2034,7 @@ impl SceneDocument {
             let active = self.active_plate.get();
             let mut planning = spatial.graph().plate_scene(active).ok()?;
             let (mut edit, count) =
-                crate::layout_tools::fill_plate(&mut planning, selected, volume, gap)?;
+                crate::layout_tools::fill_plate(&mut planning, selected, volume, gap, room)?;
             fn allocate(spatial: &mut SceneSpatial, edit: &SceneEdit) {
                 match edit {
                     SceneEdit::AddLeaf(sc_scene_edit::LeafRecord { node_id, .. }) => {
@@ -1807,40 +2141,98 @@ pub(crate) fn support_is_stale(graph: &Scene, support: NodeId) -> bool {
     let Some(owner) = support_owner(graph, support) else {
         return false;
     };
+    stale_against(graph, support, owner)
+}
+
+/// The generated supports [`support_is_stale`] holds stale, worked out in
+/// one pass: the viewer asks every frame, and asking support by support
+/// walked the whole scene per support and parsed each one's baseline again
+/// (a 306-part stack's 2,142 supports, every frame).
+pub(crate) fn stale_supports(graph: &Scene) -> std::collections::HashSet<NodeId> {
+    let mut stale = std::collections::HashSet::new();
+    let Ok(leaves) = graph.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip) else {
+        return stale;
+    };
+    let is_support = |id: NodeId| node_comment(graph, id).is_some_and(|c| c.starts_with("sc-generated-support"));
+    let models: HashMap<u32, NodeId> = leaves.iter().filter(|&&id| !is_support(id)).map(|&id| (id.get(), id)).collect();
+    for &support in leaves.iter().filter(|&&id| is_support(id)) {
+        let comment = node_comment(graph, support).unwrap_or_default();
+        let owner = comment.lines().find_map(|l| l.strip_prefix("owner = ")?.parse::<u32>().ok());
+        let is_stale = match owner {
+            Some(owner) => models.get(&owner).is_some_and(|&owner| stale_against(graph, support, owner)),
+            // Legacy geometry without an owner: the nearest model, as before.
+            None => support_is_stale(graph, support),
+        };
+        if is_stale {
+            stale.insert(support);
+        }
+    }
+    stale
+}
+
+/// A support's `owner_linear` baseline, parsed once per distinct text.
+fn owner_linear_baseline(text: &str) -> Option<[[f64; 3]; 3]> {
+    thread_local! {
+        static PARSED: RefCell<HashMap<String, Option<[[f64; 3]; 3]>>> = RefCell::new(HashMap::new());
+    }
+    if let Some(known) = PARSED.with(|parsed| parsed.borrow().get(text).copied()) {
+        return known;
+    }
+    let rows = toml::from_str::<toml::Value>(&format!("value = {text}")).ok().and_then(|value| {
+        value
+            .get("value")?
+            .as_array()?
+            .iter()
+            .map(|row| {
+                row.as_array()?
+                    .iter()
+                    .map(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let baseline = rows
+        .filter(|rows| rows.len() == 3 && rows.iter().all(|r| r.len() == 3))
+        .map(|rows| [0, 1, 2].map(|r| [rows[r][0], rows[r][1], rows[r][2]]));
+    PARSED.with(|parsed| {
+        let mut parsed = parsed.borrow_mut();
+        if parsed.len() > 100_000 {
+            parsed.clear();
+        }
+        parsed.insert(text.to_string(), baseline);
+    });
+    baseline
+}
+
+/// [`support_is_stale`] for a support whose owner is known.
+fn stale_against(graph: &Scene, support: NodeId, owner: NodeId) -> bool {
     let Some(comment) = node_comment(graph, support) else {
         return false;
     };
     if comment.lines().any(|l| l == "geometry_stale = true") {
         return true;
     }
-    let baseline = comment
-        .lines()
-        .find_map(|l| l.strip_prefix("owner_linear = "))
-        .and_then(|text| toml::from_str::<toml::Value>(&format!("value = {text}")).ok())
-        .and_then(|value| {
-            value
-                .get("value")?
-                .as_array()?
-                .iter()
-                .map(|row| {
-                    row.as_array()?
-                        .iter()
-                        .map(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .collect::<Option<Vec<_>>>()
-        });
-    let Some(baseline) =
-        baseline.filter(|rows| rows.len() == 3 && rows.iter().all(|r| r.len() == 3))
-    else {
+    let Some(baseline) = comment.lines().find_map(|l| l.strip_prefix("owner_linear = ")).and_then(owner_linear_baseline) else {
         return false;
     };
-    let linear = match graph.world_transform_of(owner) {
-        Ok(Transform3D::Identity) => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        Ok(Transform3D::Affine(a)) => *a.linear(),
-        Err(_) => return false,
+    let linear_of = |id: NodeId| match graph.world_transform_of(id) {
+        Ok(Transform3D::Identity) => Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        Ok(Transform3D::Affine(a)) => Some(*a.linear()),
+        Err(_) => None,
     };
-    (0..3).any(|r| (0..3).any(|c| (linear[r][c] - baseline[r][c]).abs() > 1e-8))
+    let (Some(linear), Some(own)) = (linear_of(owner), linear_of(support)) else {
+        return false;
+    };
+    // Held as made: the part as the baseline says (a Fill copy's supports
+    // record their copy's turn), or as the baseline turned the way the
+    // support itself has turned since. Fill turning the original part's
+    // whole group into a quarter-turned row turns its supports with it but
+    // keeps their baseline; checked against the baseline alone, they showed
+    // yellow although they still held the part exactly.
+    let differs = |m: &[[f64; 3]; 3]| (0..3).any(|r| (0..3).any(|c| (linear[r][c] - m[r][c]).abs() > 1e-8));
+    let turned: [[f64; 3]; 3] =
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| own[r][k] * baseline[k][c]).sum()));
+    differs(&baseline) && differs(&turned)
 }
 
 /// Generated supports are separate root leaves with world-space meshes, so
@@ -1967,6 +2359,50 @@ fn with_following_supports(graph: &Scene, edit: SceneEdit) -> SceneEdit {
     }
 }
 
+/// Whether `edit` changes a part on a stacked plate (its tier-1 parts and
+/// their supports, the copies above or the trays) without taking the whole
+/// stack away: the copies and trays copy tier 1 as it was, so a turned,
+/// hollowed, moved or deleted part would leave them wrong. Stacking,
+/// unstacking and their undo take every stack leaf of the plate away, so
+/// they pass (Sleptic scan: Auto orient and Hollow ran on a stacked plate).
+fn breaks_a_stack(graph: &Scene, edit: &SceneEdit) -> bool {
+    let mut touched = Vec::new();
+    let mut removed = Vec::new();
+    visit_edits(edit, &mut |item| match item {
+        SceneEdit::SetLocalTransform { node_id, .. } | SceneEdit::ReplaceLeafMesh { node_id, .. } => {
+            touched.push(*node_id)
+        }
+        SceneEdit::RemoveLeaf(sc_scene_edit::LeafRecord { node_id, .. }) => {
+            touched.push(*node_id);
+            removed.push(*node_id);
+        }
+        _ => {}
+    });
+    if touched.is_empty() {
+        return false;
+    }
+    let leaves = graph
+        .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+        .unwrap_or_default();
+    let is_stack_leaf = |id: NodeId| {
+        sc_print_glue::scaffold::tier_of(graph, id) > 1
+            || node_comment(graph, id).is_some_and(|c| c.starts_with(sc_print_glue::scaffold::SCAFFOLD_TAG))
+    };
+    let mut plates: Vec<_> = touched.iter().filter(|id| graph.node(**id).is_some()).map(|&id| graph.plate_of(id)).collect();
+    plates.sort_unstable();
+    plates.dedup();
+    plates.into_iter().any(|plate| {
+        let stack: Vec<NodeId> = leaves
+            .iter()
+            .copied()
+            .filter(|&id| graph.plate_of(id) == plate && is_stack_leaf(id))
+            .collect();
+        !stack.is_empty()
+            && touched.iter().any(|&id| graph.node(id).is_some() && graph.plate_of(id) == plate)
+            && !stack.iter().all(|id| removed.contains(id))
+    })
+}
+
 fn reanchor(xform: Transform3D, translation: [f64; 3]) -> Transform3D {
     let linear = match xform {
         Transform3D::Affine(matrix) => *matrix.linear(),
@@ -1984,6 +2420,9 @@ fn reanchor(xform: Transform3D, translation: [f64; 3]) -> Transform3D {
 pub(crate) enum EditRefused {
     Empty,
     Refused(SceneError),
+    /// The edit would change a stacked plate's parts (R362 stack tiers):
+    /// unstack the plate first.
+    Stacked,
 }
 
 fn removes_selection(edit: &SceneEdit, selection: &SelectionState) -> bool {
@@ -2041,3 +2480,44 @@ fn pack_edits(mut edits: Vec<SceneEdit>) -> Option<SceneEdit> {
 #[cfg(test)]
 #[path = "tests_scene_document.rs"]
 mod tests;
+
+/// Unsupported-island spans of layer `index` of `stack` (sliced with
+/// `profile`), as [`SceneDocument::slice_island_spans`] gives them for the
+/// held slice; usable off the window thread.
+pub(crate) fn island_spans_of(stack: &ContourStack, profile: &SliceProfile, index: u32) -> Option<IslandSpans> {
+    if index == 0 {
+        return None;
+    }
+    let index = usize::try_from(index).ok()?;
+    let layers = stack.layers();
+    let (layer, below) = (layers.get(index)?, layers.get(index - 1)?);
+    let build = profile.build_volume();
+    let resolution = *profile.pixel_resolution();
+    let map = sc_sl1cer::raster::pixel_map::PixelMap::new(
+        build.x(),
+        build.y(),
+        resolution,
+        sc_print_primitives::Mirror { x: false, y: false },
+    );
+    let spans = sc_print_job::island_spans(
+        &sc_sl1cer::raster::accuracy::rasterize_accurate(
+            layer,
+            &map,
+            profile.aa_level(),
+            0.0,
+            profile.accuracy(),
+            index,
+        ),
+        &sc_sl1cer::raster::accuracy::rasterize_accurate(
+            below,
+            &map,
+            profile.aa_level(),
+            0.0,
+            profile.accuracy(),
+            index - 1,
+        ),
+        sc_print_job::self_supporting_reach_px(profile),
+        sc_print_job::cure_bleed_px(profile),
+    );
+    Some((spans, resolution.x(), resolution.y()))
+}

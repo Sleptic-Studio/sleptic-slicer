@@ -353,3 +353,80 @@ fn automatic_supports_slice_with_islands_and_report_count() {
     .clone();
     assert!(String::from_utf8(output).unwrap().contains("Supports:"));
 }
+
+/// A closed UV sphere of `radius` with its bottom at z = 0.
+fn sphere_mesh(radius: f32) -> IndexedMesh {
+    use sc_mesh_core::{IndexedTriangle, Normal, Vertex};
+    let (rings, sides) = (40u32, 40u32);
+    let mut vertices = vec![Vertex::new([0.0, 0.0, 0.0])];
+    for i in 1..rings {
+        let theta = std::f32::consts::PI * i as f32 / rings as f32;
+        for j in 0..sides {
+            let phi = std::f32::consts::TAU * j as f32 / sides as f32;
+            vertices.push(Vertex::new([
+                radius * theta.sin() * phi.cos(),
+                radius * theta.sin() * phi.sin(),
+                radius - radius * theta.cos(),
+            ]));
+        }
+    }
+    vertices.push(Vertex::new([0.0, 0.0, 2.0 * radius]));
+    let top = vertices.len() as u32 - 1;
+    let at = |i: u32, j: u32| 1 + (i - 1) * sides + j % sides;
+    let mut faces = Vec::new();
+    let mut add = |f: [u32; 3]| faces.push(f);
+    for j in 0..sides {
+        add([0, at(1, j + 1), at(1, j)]);
+        add([top, at(rings - 1, j), at(rings - 1, j + 1)]);
+        for i in 1..rings - 1 {
+            add([at(i, j), at(i, j + 1), at(i + 1, j + 1)]);
+            add([at(i, j), at(i + 1, j + 1), at(i + 1, j)]);
+        }
+    }
+    let faces = faces
+        .into_iter()
+        .map(|f| {
+            let [a, b, c] = f.map(|i| vertices[i as usize].to_f64());
+            let n = b.diff(&a).cross_product(&c.diff(&a));
+            let len = n.norm();
+            IndexedTriangle::from_raw_indices(Normal::new(n.coords().map(|v| (v / len) as f32)), f)
+        })
+        .collect();
+    IndexedMesh { meta: None, vertices, faces }
+}
+
+/// R282: `--variable-layers` thins the layers where the sphere is nearly
+/// flat (its top; the bottom is bottom layers) and thickens them at its middle;
+/// the job file is written on the same layers.
+#[test]
+fn variable_layers_are_thin_at_a_spheres_poles() {
+    let dir = TempDir::new().unwrap();
+    let source = part(dir.path(), "sphere", &sphere_mesh(2.0));
+    let plain_svg = dir.path().join("plain.svg");
+    let out = slice(&source, &plain_svg, &[]).assert().success();
+    let plain = sliced_layers(&out.get_output().stdout);
+    assert_eq!(plain, 20);
+    let varied_svg = dir.path().join("varied.svg");
+    let out = slice(&source, &varied_svg, &["--variable-layers", "0.03"]).assert().success();
+    let varied = sliced_layers(&out.get_output().stdout);
+    assert!(varied > plain, "{varied} layers");
+    let zs: Vec<f64> = svg_layers(&fs::read_to_string(&varied_svg).unwrap()).iter().map(|l| l.0).collect();
+    assert_eq!(zs.len(), varied);
+    let gaps: Vec<f64> = zs.windows(2).map(|w| w[1] - w[0]).collect();
+    // The resin's bottom layers keep 0.2 mm; the nearly flat top goes down
+    // to about 0.03 / (0.184 + 0.5) = 0.044 mm (R354's measure; the least is
+    // a fifth of 0.2 mm); the steep equator (z = 2) grows back towards the
+    // full height.
+    assert!(gaps[..4].iter().all(|g| (g - 0.2).abs() < 1e-6), "{gaps:?}");
+    assert!((0.04..0.047).contains(&gaps[gaps.len() - 2]), "{gaps:?}");
+    let equator = zs.iter().position(|z| *z > 2.0).unwrap();
+    assert!(gaps[equator - 1] > 0.12, "{gaps:?}");
+    // The job file holds every layer.
+    let job = dir.path().join("varied.zip");
+    let out = slice(&source, &job, &["--variable-layers", "0.03"]).assert().success();
+    assert_eq!(sliced_layers(&out.get_output().stdout), varied);
+    let file = fs::File::open(&job).unwrap();
+    let archive = zip::ZipArchive::new(file).unwrap();
+    let pngs = archive.file_names().filter_map(|n| n.ok()).filter(|n| n.ends_with(".png") && !n.contains("preview") && !n.contains("thumb")).count();
+    assert_eq!(pngs, varied);
+}

@@ -1,0 +1,1202 @@
+# Colours each bundled resin is sold in, as cured prints look in daylight
+# (R297; R305: by product, from the makers' own stores). A profile holds
+# the print settings; makers sell several products under it (Anycubic's
+# ABS-Like Resin 2.0, 3.0 and Pro 2 print with the same settings), each in
+# its own colours. A section lists either `colors` (one product, named as
+# the profile) or `[[id.products]]`. Names are the makers'; hex values are
+# Anycubic's own where it publishes them, else Sleptic's estimates; "clear"
+# marks a translucent resin. Sources: docs/RESIN_COLORS.md. A resin not
+# listed here gets the [default] list.
+
+[default]
+colors = [
+  { name = "Grey", hex = "#868b92" },
+  { name = "Black", hex = "#2c2c30" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Beige", hex = "#e2c3a0" },
+]
+
+[[standard-405.products]]
+name = "Standard 405nm"
+colors = [
+  { name = "Grey", hex = "#868b92" },
+  { name = "Black", hex = "#2c2c30" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Beige", hex = "#e2c3a0" },
+]
+
+[[abs-like-405.products]]
+name = "ABS-like 405nm"
+colors = [
+  { name = "Grey", hex = "#7e8690" },
+  { name = "Black", hex = "#2c2c30" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[elegoo-standard.products]]
+name = "Standard Resin"
+colors = [
+  { name = "Grey", hex = "#95a7bc" },
+  { name = "Black", hex = "#232326" },
+  { name = "Translucent", hex = "#e4ecf0", clear = true },
+  { name = "Blue", hex = "#64c4de" },
+  { name = "Clear Blue", hex = "#a8dce6", clear = true },
+  { name = "Clear Green", hex = "#4fad51", clear = true },
+  { name = "Clear Red", hex = "#e86d71", clear = true },
+  { name = "Maroon", hex = "#c86e6f" },
+  { name = "Beige", hex = "#e8b69d" },
+  { name = "Yellow", hex = "#ebcc8d" },
+]
+
+[[elegoo-standard.products]]
+name = "Standard Resin V2.0"
+colors = [
+  { name = "Grey", hex = "#8892aa" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#232326" },
+  { name = "Medium Slate Blue", hex = "#979ac8" },
+  { name = "Slate Blue", hex = "#988fa7" },
+  { name = "Orchid", hex = "#ae8fb5" },
+]
+
+[[elegoo-standard.products]]
+name = "Rapid Standard Resin"
+colors = [
+  { name = "Grey", hex = "#6f7986" },
+  { name = "White", hex = "#eeeeea" },
+]
+
+[[elegoo-8k-standard.products]]
+name = "8K Standard Resin"
+colors = [
+  { name = "Space Grey", hex = "#5e6269" },
+  { name = "Vanilla", hex = "#a59884" },
+  { name = "White Smoke", hex = "#f1f1ef" },
+  { name = "Red Clay", hex = "#b0583d" },
+]
+
+[[elegoo-abs-like.products]]
+name = "ABS-Like Resin"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+  { name = "Clear Blue", hex = "#aedbde", clear = true },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Beige", hex = "#e7b69d" },
+  { name = "Blue", hex = "#62c1dc" },
+  { name = "Mint Green", hex = "#60ceb3" },
+  { name = "Clear Green", hex = "#8ebb79", clear = true },
+]
+
+[[elegoo-abs-like.products]]
+name = "ABS-Like Resin V2.0"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+]
+
+[[elegoo-abs-like.products]]
+name = "ABS-Like Resin V3.0"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+  { name = "Black", hex = "#232326" },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+  { name = "Translucent", hex = "#e4ecf0", clear = true },
+  { name = "Mint Green", hex = "#4bb8a2" },
+  { name = "Yellow", hex = "#ecc06e" },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Beige", hex = "#d8ad8e" },
+  { name = "Clear Blue", hex = "#83bbca", clear = true },
+  { name = "Blue", hex = "#85b7c9" },
+  { name = "Clear Green", hex = "#83a970", clear = true },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[elegoo-abs-like.products]]
+name = "ABS-Like Resin V3.0+"
+colors = [
+  { name = "Grey", hex = "#96a3b1" },
+  { name = "Black", hex = "#232326" },
+  { name = "Translucent", hex = "#e4ecf0", clear = true },
+  { name = "Beige", hex = "#e3c4a1" },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+  { name = "Clear Green", hex = "#62b85c", clear = true },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Blue", hex = "#8cc0c8" },
+  { name = "Clear Blue", hex = "#69c7d2", clear = true },
+  { name = "Yellow", hex = "#ebb46e" },
+  { name = "Mint Green", hex = "#42bea7" },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+]
+
+[[elegoo-abs-like.products]]
+name = "ABS-Like Resin V3.0 Pro"
+colors = [
+  { name = "Grey", hex = "#8f9eb2" },
+  { name = "Translucent", hex = "#e4ecf0", clear = true },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#232326" },
+  { name = "Beige", hex = "#e3c4a1" },
+  { name = "Clear Green", hex = "#6fbe65", clear = true },
+  { name = "Yellow", hex = "#e5b05e" },
+]
+
+[[elegoo-abs-like.products]]
+name = "ABS-Like Ultra Resin"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+  { name = "Neon Pumpkin", hex = "#ff7518" },
+  { name = "Neon Lime", hex = "#a8e61d" },
+  { name = "Neon Lemon", hex = "#f6f04a" },
+  { name = "Neon Peach", hex = "#ff9e7a" },
+  { name = "Black", hex = "#232326" },
+  { name = "Yellow", hex = "#f1b15d" },
+  { name = "Beige", hex = "#e5b284" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear Blue", hex = "#02b4d0", clear = true },
+  { name = "Clear Green", hex = "#45b06e", clear = true },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+]
+
+[[elegoo-abs-like.products]]
+name = "8K ABS-Like Resin V3.0"
+colors = [
+  { name = "Space Grey", hex = "#5e6269" },
+  { name = "White Smoke", hex = "#f1f1ef" },
+  { name = "Red Clay", hex = "#9e786d" },
+  { name = "Vanilla", hex = "#efe3c4" },
+]
+
+[[elegoo-plant-based.products]]
+name = "Plant-Based Resin"
+colors = [
+  { name = "Grey", hex = "#9eb0bc" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear Green", hex = "#45b06e", clear = true },
+]
+
+[[elegoo-plant-based.products]]
+name = "Standard Plant-Based Resin"
+colors = [
+  { name = "Grey", hex = "#a0afab" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#232326" },
+  { name = "Translucent", hex = "#e4ecf0", clear = true },
+  { name = "Clear Green", hex = "#45b06e", clear = true },
+]
+
+[[elegoo-water-washable.products]]
+name = "Water-Washable Resin"
+colors = [
+  { name = "Ceramic Grey", hex = "#a6adc0" },
+  { name = "Black", hex = "#232326" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+  { name = "Clear Green", hex = "#42af2b", clear = true },
+  { name = "Clear Blue", hex = "#1bb1d0", clear = true },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+  { name = "Mint Green", hex = "#4bc6a9" },
+]
+
+[[elegoo-water-washable.products]]
+name = "Water-Washable Resin V2.0"
+colors = [
+  { name = "Ceramic Grey", hex = "#8c90a7" },
+  { name = "Beige", hex = "#c8aa91" },
+  { name = "Yellow", hex = "#e1b370" },
+  { name = "Mint Green", hex = "#05b9ae" },
+  { name = "Black", hex = "#232326" },
+  { name = "Clear Green", hex = "#45b06e", clear = true },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear Blue", hex = "#79bac7", clear = true },
+  { name = "Blue", hex = "#87c2cd" },
+]
+
+[[elegoo-water-washable.products]]
+name = "Water-Washable ABS-Like Resin"
+colors = [
+  { name = "Ceramic Grey", hex = "#7e7e8e" },
+  { name = "Clear Red", hex = "#d4463f", clear = true },
+  { name = "Clear Blue", hex = "#9cd4dc", clear = true },
+  { name = "Clear Green", hex = "#669e57", clear = true },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+  { name = "Beige", hex = "#cb9779" },
+  { name = "Yellow", hex = "#c29755" },
+  { name = "Black", hex = "#232326" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Mint Green", hex = "#08a497" },
+  { name = "Blue", hex = "#2f68cf" },
+]
+
+[[elegoo-water-washable.products]]
+name = "8K Water-Washable Resin"
+colors = [
+  { name = "Space Grey", hex = "#5e6269" },
+  { name = "White Smoke", hex = "#f1f1ef" },
+  { name = "Vanilla", hex = "#c6b9a4" },
+]
+
+[[elegoo-water-washable.products]]
+name = "8K Water-Washable Resin V2.0"
+colors = [
+  { name = "Space Grey", hex = "#80878f" },
+  { name = "Vanilla", hex = "#c8c1b1" },
+  { name = "White Smoke", hex = "#f1f1ef" },
+  { name = "Red Clay", hex = "#ad8b7b" },
+]
+
+[[elegoo-water-washable.products]]
+name = "8K Water-Washable ABS-Like Resin"
+colors = [
+  { name = "Space Grey", hex = "#828c95" },
+  { name = "Vanilla", hex = "#c4bcac" },
+  { name = "White Smoke", hex = "#f1f1ef" },
+  { name = "Red Clay", hex = "#b28c7e" },
+]
+
+[[anycubic-standard.products]]
+name = "Standard Resin"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Light Beige", hex = "#f6d2a3" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Crimson Clay", hex = "#8f6457" },
+  { name = "Smoky Black", hex = "#688197", clear = true },
+  { name = "Translucent Blue", hex = "#27a6d3", clear = true },
+  { name = "Translucent Red", hex = "#d34d5c", clear = true },
+  { name = "Translucent Green", hex = "#73c25f", clear = true },
+  { name = "Translucent Yellow", hex = "#f9dc1f", clear = true },
+]
+
+[[anycubic-standard.products]]
+name = "Standard Resin V2"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Beige", hex = "#e4c097" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Black", hex = "#212721" },
+  { name = "Purple", hex = "#8779b5" },
+  { name = "Translucent Green", hex = "#009a17", clear = true },
+]
+
+[[anycubic-standard.products]]
+name = "16K Standard Resin"
+colors = [
+  { name = "Blue Mist Gray", hex = "#6a7490" },
+  { name = "Ice Cloud White", hex = "#e9eef2" },
+  { name = "Light Beige", hex = "#ebceaf" },
+  { name = "Sky Gray", hex = "#6e707b" },
+  { name = "Orange Red", hex = "#a8735a" },
+]
+
+[[anycubic-standard.products]]
+name = "Standard Resin+"
+colors = [
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Clear Green", hex = "#3fae6a", clear = true },
+  { name = "Aqua Blue", hex = "#3fb6c6" },
+  { name = "Clear Blue", hex = "#4f8fd6", clear = true },
+  { name = "Red", hex = "#c8322e" },
+  { name = "Beige", hex = "#fcc89b" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Purple", hex = "#825dc7" },
+  { name = "Transparent Red", hex = "#d4463f", clear = true },
+]
+
+[[anycubic-abs-like.products]]
+name = "ABS-Like Resin 2.0"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Beige", hex = "#e0b78a" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Black", hex = "#212721" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Translucent Green", hex = "#68ab4c", clear = true },
+  { name = "Translucent Red", hex = "#be646e", clear = true },
+  { name = "Smoky Black", hex = "#688197", clear = true },
+  { name = "Translucent Blue", hex = "#429dcd", clear = true },
+  { name = "Translucent Yellow", hex = "#d5bf39", clear = true },
+]
+
+[[anycubic-abs-like.products]]
+name = "ABS-Like Resin 3.0"
+colors = [
+  { name = "HD Gray", hex = "#5f7077" },
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Black", hex = "#212721" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Translucent Red", hex = "#d67a85", clear = true },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Translucent Green", hex = "#80c365", clear = true },
+  { name = "Translucent Blue", hex = "#3ec6eb", clear = true },
+  { name = "Smoky Black", hex = "#688197", clear = true },
+  { name = "Translucent Yellow", hex = "#fde30e", clear = true },
+  { name = "Beige", hex = "#eac99d" },
+]
+
+[[anycubic-abs-like.products]]
+name = "ABS-Like Resin Pro 2"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Beige", hex = "#fcc89b" },
+  { name = "Smoky Black", hex = "#688197", clear = true },
+  { name = "Purple", hex = "#8a7cb8" },
+  { name = "Blue", hex = "#53a1c5" },
+  { name = "Translucent Yellow", hex = "#f8d719", clear = true },
+  { name = "Translucent Blue", hex = "#0ca1d5", clear = true },
+  { name = "Translucent Green", hex = "#4baa30", clear = true },
+]
+
+[[anycubic-plant-based.products]]
+name = "Plant-Based UV Resin 2.0"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+]
+
+[[anycubic-water-wash-plus.products]]
+name = "Water-Wash Resin+"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[anycubic-water-wash-plus.products]]
+name = "Water-Wash Resin 2.0"
+colors = [
+  { name = "Gray", hex = "#647a8e" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Black", hex = "#212721" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Translucent Green", hex = "#71c052", clear = true },
+  { name = "Translucent Blue", hex = "#3ea9dd", clear = true },
+  { name = "Cherry Blossom Pink", hex = "#f5dadf" },
+  { name = "Translucent Red", hex = "#de6471", clear = true },
+  { name = "Translucent Yellow", hex = "#f8e128", clear = true },
+  { name = "Smoky Black", hex = "#688197", clear = true },
+]
+
+[[anycubic-water-wash-plus.products]]
+name = "Water-Wash ABS-Like Resin 3.0"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "Beige", hex = "#fcc89b" },
+  { name = "Cherry Blossom Pink", hex = "#f5dadf" },
+  { name = "Translucent Blue", hex = "#27aed5", clear = true },
+  { name = "Translucent Green", hex = "#49a63c", clear = true },
+  { name = "Translucent Red", hex = "#d22630", clear = true },
+  { name = "Smoky Black", hex = "#688197", clear = true },
+  { name = "Translucent Yellow", hex = "#deb71e", clear = true },
+]
+
+[[anycubic-water-wash-plus.products]]
+name = "Water-Wash ABS-Like Resin V2"
+colors = [
+  { name = "White", hex = "#eff0f1" },
+]
+
+[[anycubic-craftsman.products]]
+name = "DLP Craftsman Resin"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Black", hex = "#212721" },
+  { name = "Beige", hex = "#fcc89b" },
+  { name = "White", hex = "#eff0f1" },
+]
+
+[[sunlu-standard.products]]
+name = "Standard Resin"
+colors = [
+  { name = "White", hex = "#eeeeea" },
+  { name = "Grey", hex = "#a4a8ad" },
+  { name = "Dark Grey", hex = "#70757b" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Clear Green", hex = "#35ae63", clear = true },
+  { name = "Clear Blue", hex = "#24a4e5", clear = true },
+  { name = "Lemon Yellow", hex = "#f3eb7f" },
+  { name = "Taro Purple", hex = "#c8baf8" },
+  { name = "Mint Green", hex = "#b8dfc2" },
+  { name = "Sky Blue", hex = "#a2e3ed" },
+  { name = "Clear Red", hex = "#e97172", clear = true },
+  { name = "Green", hex = "#0ba867" },
+  { name = "Beige", hex = "#eecbb9" },
+  { name = "Orange", hex = "#f08a2c" },
+  { name = "Sakura Pink", hex = "#e7c9cd" },
+  { name = "Blue Grey", hex = "#6f7f92" },
+]
+
+[[sunlu-standard.products]]
+name = "Standard Plus Resin"
+colors = [
+  { name = "Grey", hex = "#a4a8ad" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Blue Grey", hex = "#6f7f92" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#2b2b2f" },
+]
+
+[[sunlu-standard.products]]
+name = "14K Standard Resin"
+colors = [
+  { name = "Grey", hex = "#a4a8ad" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Blue Grey", hex = "#6f7f92" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Walnut", hex = "#6b4a33" },
+  { name = "Maple", hex = "#c8915a" },
+  { name = "Mahogany", hex = "#6e2f22" },
+]
+
+[[sunlu-abs-like.products]]
+name = "ABS-Like Resin"
+colors = [
+  { name = "Grey", hex = "#a4a8ad" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Transparent", hex = "#dbe7ee", clear = true },
+  { name = "Transparent Blue", hex = "#7fb2e8", clear = true },
+  { name = "Transparent Red", hex = "#e07a76", clear = true },
+  { name = "Beige", hex = "#cea591" },
+]
+
+[[sunlu-abs-like.products]]
+name = "14K ABS-Like Resin"
+colors = [
+  { name = "Grey", hex = "#a4a8ad" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+]
+
+[[sunlu-plant-based.products]]
+name = "Plant-Based Resin"
+colors = [
+  { name = "Grey", hex = "#868b92" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[sunlu-water-washable.products]]
+name = "Water-Wash Standard Resin"
+colors = [
+  { name = "Light Grey", hex = "#b9bcc0" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Beige", hex = "#e8c6a4" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Orange", hex = "#f08a2c" },
+  { name = "Green", hex = "#3a9a4d" },
+  { name = "Clear Green", hex = "#7fcf9a", clear = true },
+  { name = "Clear Red", hex = "#e07a76", clear = true },
+  { name = "Clear Blue", hex = "#7fb2e8", clear = true },
+]
+
+[[sunlu-water-washable.products]]
+name = "Water-Wash ABS-Like Resin"
+colors = [
+  { name = "Grey", hex = "#a4a8ad" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Beige", hex = "#e8c6a4" },
+]
+
+[[phrozen-aqua-8k.products]]
+name = "Aqua 8K"
+colors = [
+  { name = "Aqua Grey", hex = "#3d4b5a" },
+  { name = "Snow Grey", hex = "#d6d6d6" },
+  { name = "Vanilla", hex = "#f0e1cd" },
+  { name = "Red Clay", hex = "#ac7866" },
+]
+
+[[phrozen-aqua-gray-4k.products]]
+name = "Aqua 4K"
+colors = [
+  { name = "Aqua Grey", hex = "#7d838a" },
+  { name = "Mist Grey", hex = "#7c8da1" },
+  { name = "Oat White", hex = "#f1f1f1" },
+  { name = "Ivory", hex = "#efd8c4" },
+  { name = "Blue", hex = "#278ec9" },
+  { name = "Green", hex = "#1cc392" },
+  { name = "Macaroon Green", hex = "#aee039" },
+  { name = "Macaroon Purple", hex = "#abadd7" },
+  { name = "Macaroon Yellow", hex = "#fafca8" },
+]
+
+[[phrozen-nylon-green.products]]
+name = "Nylon Green"
+colors = [
+  { name = "Translucent Green", hex = "#b9d38f", clear = true },
+]
+
+[[phrozen-tr250lv.products]]
+name = "TR250LV"
+colors = [
+  { name = "Gray", hex = "#8e9195" },
+]
+
+[[sirayatech-fast-abs-like-saturn4.products]]
+name = "Fast ABS-Like"
+colors = [
+  { name = "Grey", hex = "#878c93" },
+  { name = "Navy Grey", hex = "#4a5565" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+  { name = "Metal Grey", hex = "#9aa0a6" },
+  { name = "Creamy", hex = "#efe6cf" },
+]
+
+[[sirayatech-fast-abs-like-saturn4.products]]
+name = "Fast Tough"
+colors = [
+  { name = "Tough Grey", hex = "#80858c" },
+  { name = "Tough Navy Grey", hex = "#47505e" },
+]
+
+[[sirayatech-fast-abs-like-saturn4.products]]
+name = "Fast Mecha"
+colors = [
+  { name = "Mecha White", hex = "#f3f3ef" },
+]
+
+[[sirayatech-simple-water-washable-saturn4.products]]
+name = "Simple Water-Washable"
+colors = [
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Grey", hex = "#99a0a3" },
+  { name = "Grey V2", hex = "#9aa1a5" },
+]
+
+[[sirayatech-blu-saturn4.products]]
+name = "Blu"
+colors = [
+  { name = "Clear V2", hex = "#d6e4ec", clear = true },
+  { name = "Emerald Blue", hex = "#1f7fa6" },
+  { name = "Obsidian Black", hex = "#1f1f22" },
+  { name = "Nylon Black", hex = "#2a2a2d" },
+  { name = "Nylon Mecha", hex = "#d9d6cc" },
+]
+
+[[sirayatech-blu-saturn4.products]]
+name = "Blu Easy"
+colors = [
+  { name = "Easy Grey", hex = "#8d9298" },
+]
+
+[[sirayatech-blu-saturn4.products]]
+name = "Blu Lava"
+colors = [
+  { name = "Lava Black", hex = "#262426" },
+  { name = "Lava Grey", hex = "#9da8b7" },
+]
+
+[[sirayatech-build-saturn4.products]]
+name = "Build"
+colors = [
+  { name = "Sonic Grey", hex = "#6c82a0" },
+  { name = "Smoky Black", hex = "#4b4c52", clear = true },
+]
+
+[[sirayatech-tenacious-saturn4.products]]
+name = "Tenacious"
+colors = [
+  { name = "Clear 65D", hex = "#e3e6c8", clear = true },
+  { name = "Obsidian Black 65D", hex = "#202023" },
+]
+
+[[sirayatech-tenacious-saturn4.products]]
+name = "Tenacious Easy"
+colors = [
+  { name = "Grey", hex = "#8092aa" },
+  { name = "Navy Grey", hex = "#4a5565" },
+]
+
+[[sirayatech-tenacious-saturn4.products]]
+name = "Tenacious Flex 70A"
+colors = [
+  { name = "Flex Black", hex = "#29292c" },
+]
+
+[[sirayatech-tenacious-saturn4.products]]
+name = "Tenacious Lava"
+colors = [
+  { name = "Lava Black", hex = "#262426" },
+]
+
+[[sirayatech-craft-ultra-clear-saturn4.products]]
+name = "Craft Ultra Clear"
+colors = [
+  { name = "Ultra Clear", hex = "#e6eff4", clear = true },
+]
+
+[[sirayatech-craft-glow-in-the-dark-saturn4.products]]
+name = "Craft Glow in the Dark"
+colors = [
+  { name = "Glow in the Dark Green", hex = "#d2eaa8" },
+]
+
+[[sirayatech-magna-durable-saturn4.products]]
+name = "Magna Durable"
+colors = [
+  { name = "Grey", hex = "#878c93" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[sirayatech-sculpt-saturn4.products]]
+name = "Sculpt"
+colors = [
+  { name = "Grey", hex = "#64676f" },
+  { name = "Ultra White", hex = "#f6f6f3" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[sirayatech-rebound-55a-saturn4.products]]
+name = "Rebound 55A"
+colors = [
+  { name = "Black", hex = "#2b2b2f" },
+]
+
+[[prusament-resin-model.products]]
+name = "Prusament Resin Model"
+colors = [
+  { name = "Solid Grey", hex = "#7d8288" },
+]
+
+[[prusament-resin-tough.products]]
+name = "Prusament Resin Tough"
+colors = [
+  { name = "Prusa Orange", hex = "#f06a24" },
+  { name = "Rich Black", hex = "#232326" },
+  { name = "Anthracite Grey", hex = "#3d4146" },
+]
+
+[[prusament-resin-flex80.products]]
+name = "Prusament Resin Flex80"
+colors = [
+  { name = "Transparent Clear", hex = "#dbe7ee", clear = true },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+]
+
+[[liqcreate-premium-tough.products]]
+name = "Premium Tough"
+colors = [
+  { name = "Milky White", hex = "#e9e6de" },
+]
+
+[[liqcreate-strong-x.products]]
+name = "Strong-X"
+colors = [
+  { name = "Grey", hex = "#868b92" },
+]
+
+[[liqcreate-flexible-x.products]]
+name = "Flexible-X"
+colors = [
+  { name = "Black", hex = "#2b2b2f" },
+]
+
+[[resione-m68.products]]
+name = "M68"
+colors = [
+  { name = "White", hex = "#eeeeea" },
+]
+
+[[resione-f69.products]]
+name = "F69"
+colors = [
+  { name = "Black", hex = "#2b2b2f" },
+]
+
+[[resione-f80.products]]
+name = "F80"
+colors = [
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "Gingiva Pink", hex = "#d9828c" },
+]
+
+[[monocure-rapid.products]]
+name = "Proto Rapid Resin"
+colors = [
+  { name = "Shark Grey", hex = "#7b8087" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[esun-hard-tough.products]]
+name = "Hard-Tough Resin"
+colors = [
+  { name = "Grey", hex = "#868b92" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+]
+
+[[esun-pm200.products]]
+name = "PM200 PMMA-Like Resin"
+colors = [
+  { name = "Transparent", hex = "#e3eef3", clear = true },
+]
+
+[[esun-water-washable.products]]
+name = "Water Washable Resin"
+colors = [
+  { name = "Grey", hex = "#868b92" },
+  { name = "Black", hex = "#2b2b2f" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[anycubic-tough.products]]
+name = "Tough Resin Ultra"
+colors = [
+  { name = "Gray", hex = "#657687" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[anycubic-tough.products]]
+name = "Tough Resin 2.0"
+colors = [
+  { name = "Gray", hex = "#9eafbf" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Black", hex = "#212721" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Cool Gray", hex = "#63666a" },
+]
+
+[[anycubic-high-speed.products]]
+name = "High Speed Resin 2.0"
+colors = [
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "White", hex = "#eff0f1" },
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+  { name = "Black", hex = "#212721" },
+]
+
+[[resione-sp64.products]]
+name = "SP64 Standard Pro"
+colors = [
+  { name = "Medium Gray", hex = "#a0a09e" },
+  { name = "Light Peach", hex = "#f3c9ad" },
+]
+
+[[resione-tough74.products]]
+name = "Tough74"
+colors = [
+  { name = "Gray", hex = "#98a2a7" },
+  { name = "Black", hex = "#2b2b2f" },
+]
+
+[[resione-tough74.products]]
+name = "Tough74 V2"
+colors = [
+  { name = "Gray", hex = "#878b90" },
+]
+
+[[resione-ww123.products]]
+name = "WW123"
+colors = [
+  { name = "Cool Grey", hex = "#8c939b" },
+  { name = "Crystal Clear", hex = "#dfeaf0", clear = true },
+  { name = "Flaming Orange", hex = "#f2652a" },
+  { name = "Seawater Blue", hex = "#2e8fc2" },
+  { name = "Crystal Purple", hex = "#8d5fc2" },
+  { name = "Aqua Green", hex = "#3fbfa0" },
+]
+
+[[resione-th-ww.products]]
+name = "TH-WW"
+colors = [
+  { name = "Gray", hex = "#acbbc0" },
+  { name = "Flaming Orange", hex = "#f2652a" },
+]
+
+[[resione-th-bjd.products]]
+name = "TH-BJD"
+colors = [
+  { name = "Ultra White", hex = "#f6f6f3" },
+  { name = "Cream Pink", hex = "#f1d3cb" },
+  { name = "Cream White", hex = "#f2ebdf" },
+  { name = "Bronze", hex = "#c49062" },
+  { name = "Tea", hex = "#cda58e" },
+  { name = "Cinnamon", hex = "#b77b52" },
+  { name = "Coffee", hex = "#7b5038" },
+]
+
+[[resione-th-hr.products]]
+name = "TH-HR"
+colors = [
+  { name = "White Clay", hex = "#dac7b5" },
+  { name = "Red Clay", hex = "#e08c61" },
+]
+
+[[resione-k-plus.products]]
+name = "K+"
+colors = [
+  { name = "Pure Black", hex = "#1d1d20" },
+]
+
+[[anycubic-14k-texture.products]]
+name = "14K Texture Resin"
+colors = [
+  { name = "HD Gray", hex = "#768692" },
+  { name = "Gray", hex = "#7e93a7" },
+  { name = "Beige", hex = "#f7bf8a" },
+  { name = "Blue", hex = "#4ea4cc" },
+  { name = "Apricot", hex = "#dc826b" },
+  { name = "White", hex = "#eff0f1" },
+]
+
+[[anycubic-high-clear.products]]
+name = "High Clear Resin"
+colors = [
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[anycubic-rigid-100.products]]
+name = "Rigid 100 Resin"
+colors = [
+  { name = "Black", hex = "#212721" },
+  { name = "Gray", hex = "#7e93a7" },
+]
+
+[[anycubic-bio.products]]
+name = "Bio Resin"
+colors = [
+  { name = "Black", hex = "#212721" },
+  { name = "Translucent Green", hex = "#9fdb80", clear = true },
+]
+
+[[sunlu-nylon-like.products]]
+name = "Nylon-Like Resin"
+colors = [
+  { name = "Black", hex = "#232326" },
+  { name = "Gray", hex = "#8a8f96" },
+  { name = "Dark Gray", hex = "#4e5258" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Beige", hex = "#e3c4a1" },
+]
+
+[[sirayatech-cast.products]]
+name = "Cast"
+colors = [
+  { name = "Purple", hex = "#7d5bb0" },
+  { name = "True Blue", hex = "#2f5fbf" },
+  { name = "Royal Blue", hex = "#27408b" },
+]
+
+[[phrozen-aqua-hyperfine.products]]
+name = "Aqua Hyperfine"
+colors = [
+  { name = "Blue", hex = "#167589" },
+  { name = "Green", hex = "#4f5c42" },
+  { name = "Graphite", hex = "#1c2629" },
+  { name = "Red", hex = "#67464b" },
+  { name = "Purple", hex = "#665e88" },
+]
+
+[[phrozen-aqua-clear-plus.products]]
+name = "Aqua Clear Plus"
+colors = [
+  { name = "Clear", hex = "#eff7f9", clear = true },
+]
+
+[[phrozen-abs-like.products]]
+name = "ABS-Like Resin"
+colors = [
+  { name = "Matte Gray", hex = "#9fa2a5" },
+  { name = "Creamy White", hex = "#eeeae0" },
+]
+
+[[phrozen-water-washable.products]]
+name = "Water-Washable Resin"
+colors = [
+  { name = "Model Gray", hex = "#a8aaad" },
+  { name = "Rapid Black", hex = "#232326" },
+]
+
+[[phrozen-speed.products]]
+name = "Speed Resin"
+colors = [
+  { name = "Grey", hex = "#8b8e92" },
+]
+
+[[phrozen-speed-plus.products]]
+name = "Speed Plus Resin"
+colors = [
+  { name = "Black", hex = "#2b2c2e" },
+]
+
+[[phrozen-onyx-impact-plus.products]]
+name = "ONYX Impact Plus"
+colors = [
+  { name = "Black", hex = "#2e2f31" },
+]
+
+[[phrozen-onyx-rigid-pro-410.products]]
+name = "ONYX Rigid Pro 410"
+colors = [
+  { name = "Black", hex = "#232326" },
+]
+
+[[phrozen-rock-black-stiff.products]]
+name = "Rock-Black Stiff"
+colors = [
+  { name = "Black", hex = "#232326" },
+]
+
+[[phrozen-tr300.products]]
+name = "TR300 Ultra-High Temp"
+colors = [
+  { name = "Gray", hex = "#7f8286" },
+]
+
+[[formlabs-standard-v5.products]]
+name = "Standard Resin V5"
+colors = [
+  { name = "Grey", hex = "#676c6d" },
+  { name = "White", hex = "#eae9cd" },
+  { name = "Black", hex = "#3b3c3c" },
+  { name = "Signal Red", hex = "#c82b34" },
+  { name = "Orange", hex = "#ec6230" },
+  { name = "Cadmium Yellow", hex = "#f7e71b" },
+  { name = "Kelly Green", hex = "#009c4c" },
+  { name = "Cobalt Blue", hex = "#1b61a1" },
+  { name = "Royal Purple", hex = "#6f5e9d" },
+  { name = "Berry Pink", hex = "#c1498a" },
+]
+
+[[formlabs-clear-v5.products]]
+name = "Clear Resin V5"
+colors = [
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[formlabs-tough-1000.products]]
+name = "Tough 1000 Resin"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+]
+
+[[formlabs-tough-1500.products]]
+name = "Tough 1500 Resin"
+colors = [
+  { name = "Grey", hex = "#434548" },
+]
+
+[[formlabs-tough-2000.products]]
+name = "Tough 2000 Resin"
+colors = [
+  { name = "Grey", hex = "#54585b" },
+]
+
+[[formlabs-rigid-4000.products]]
+name = "Rigid 4000 Resin"
+colors = [
+  { name = "White", hex = "#f1fbfe" },
+]
+
+[[formlabs-rigid-10k.products]]
+name = "Rigid 10K Resin"
+colors = [
+  { name = "White", hex = "#f2f5fe" },
+]
+
+[[formlabs-high-temp.products]]
+name = "High Temp Resin"
+colors = [
+  { name = "Amber", hex = "#d9a441" },
+]
+
+[[formlabs-flexible-80a.products]]
+name = "Flexible 80A Resin"
+colors = [
+  { name = "Black", hex = "#232326" },
+]
+
+[[formlabs-elastic-50a.products]]
+name = "Elastic 50A Resin"
+colors = [
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[formlabs-silicone-40a.products]]
+name = "Silicone 40A Resin"
+colors = [
+  { name = "Light Grey", hex = "#b7babe" },
+]
+
+[[formlabs-castable-wax.products]]
+name = "Castable Wax Resin"
+colors = [
+  { name = "Translucent", hex = "#e6d9b8", clear = true },
+]
+
+[[formlabs-draft.products]]
+name = "Draft Resin"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+]
+
+[[formlabs-flame-retardant.products]]
+name = "Flame Retardant Resin"
+colors = [
+  { name = "Grey", hex = "#6d7175" },
+]
+
+[[formlabs-precision-model.products]]
+name = "Precision Model Resin"
+colors = [
+  { name = "Beige", hex = "#c4a687" },
+]
+
+[[liqcreate-premium-model.products]]
+name = "Premium Model"
+colors = [
+  { name = "Peach", hex = "#e9b9a0" },
+]
+
+[[liqcreate-clear-impact.products]]
+name = "Clear Impact"
+colors = [
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[liqcreate-deep-blue.products]]
+name = "Deep Blue"
+colors = [
+  { name = "Deep Blue", hex = "#1f3f8f" },
+]
+
+[[liqcreate-tough-x.products]]
+name = "Tough-X"
+colors = [
+  { name = "Black", hex = "#232326" },
+]
+
+[[liqcreate-premium-flex.products]]
+name = "Premium Flex"
+colors = [
+  { name = "Translucent Turquoise", hex = "#3fb4c4", clear = true },
+]
+
+[[liqcreate-wax-castable.products]]
+name = "Wax Castable"
+colors = [
+  { name = "Blue", hex = "#3c6fd0" },
+]
+
+[[liqcreate-dental-model-pro.products]]
+name = "Dental Model Pro"
+colors = [
+  { name = "Beige", hex = "#e3c4a1" },
+  { name = "Grey", hex = "#8a8f96" },
+]
+
+[[liqcreate-gingiva-mask.products]]
+name = "Gingiva Mask"
+colors = [
+  { name = "Pink", hex = "#e3a0aa" },
+]
+
+[[liqcreate-composite-x.products]]
+name = "Composite-X"
+colors = [
+  { name = "Cream", hex = "#e2d6c0" },
+]
+
+[[resione-th72.products]]
+name = "TH72"
+colors = [
+  { name = "Medium Grey", hex = "#8b8f94" },
+  { name = "Matte Grey", hex = "#7d8086" },
+  { name = "White", hex = "#eeeeea" },
+]
+
+[[resione-m58.products]]
+name = "M58"
+colors = [
+  { name = "Light Grey", hex = "#b7babe" },
+]
+
+[[resione-g217.products]]
+name = "G217"
+colors = [
+  { name = "Clear", hex = "#dbe7ee", clear = true },
+]
+
+[[resione-m70.products]]
+name = "M70"
+colors = [
+  { name = "Salmon", hex = "#f2a58e" },
+]
+
+[[esun-s300.products]]
+name = "S300 Standard Resin"
+colors = [
+  { name = "Black", hex = "#232326" },
+  { name = "Dark Grey", hex = "#4e5258" },
+  { name = "Red", hex = "#c8322e" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Yellow", hex = "#f0c331" },
+]
+
+[[esun-pw100.products]]
+name = "PW100 PLA Water-Washable"
+colors = [
+  { name = "Red", hex = "#c8322e" },
+  { name = "Grey", hex = "#8a8f96" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#232326" },
+]
+
+[[esun-ph100.products]]
+name = "PH100 eResin-PLA Pro"
+colors = [
+  { name = "Grey", hex = "#8a8f96" },
+  { name = "White", hex = "#eeeeea" },
+  { name = "Black", hex = "#232326" },
+  { name = "Beige", hex = "#e3c4a1" },
+  { name = "Orange", hex = "#f08a2c" },
+  { name = "Sky Blue", hex = "#86c6ef" },
+  { name = "Red", hex = "#c8322e" },
+  { name = "Transparent", hex = "#dbe7ee", clear = true },
+]

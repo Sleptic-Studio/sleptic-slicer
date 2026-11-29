@@ -7,6 +7,14 @@ use crate::islands::Spans;
 use crate::{Island, LayerAnalysis};
 use sc_sl1cer::{contour::ContourStack, profile::SliceProfile, raster::rle::LayerRaster};
 
+#[cfg(test)]
+thread_local! {
+    /// Working rows the thin-wall check made.
+    pub(crate) static THIN_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Spans looked at to place new pockets' contacts.
+    pub(crate) static CONTACT_SPANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reserved semantic colours: errors block a reliable print; warnings need review.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -178,6 +186,118 @@ struct Void {
     /// Enclosed volume so far, in pixel-layers (empty pixels summed over layers).
     pixels: u64,
 }
+/// What the risk scan needs from one layer on its own (no other layer): its
+/// empty spans, each span's group within the layer (the root of the spans it
+/// touches), the thin-feature spans and the lit bounds. Made for a batch of
+/// layers at once ([`crate::islands`]); one layer at a time this was most of
+/// a large plate's analysis (19 s of a 2,746-layer one, the maintainer:
+/// slicing large models sometimes never finished).
+pub(crate) struct RiskLayer {
+    empty: Vec<Span>,
+    roots: Vec<usize>,
+    thin: Vec<Span>,
+    bounds: [u32; 4],
+    w: u32,
+    h: u32,
+}
+
+impl RiskLayer {
+    /// `lit` is the layer's spans (`Spans::from_raster(r)`), which the
+    /// island scan has already made.
+    pub(crate) fn of(r: &LayerRaster, lit: &Spans, profile: &SliceProfile, settings: &RiskSettings) -> Self {
+        let w = r.width();
+        let h = r.height();
+        // Complement spans cover empty rows too, so narrow side drains connect
+        // to the same exterior component instead of being mistaken for cavities.
+        // At most one more empty span a row than lit ones: sized once (grown
+        // a doubling at a time, a layer's spans queued threads on the heap).
+        let mut empty = Vec::with_capacity(lit.spans.len() + h as usize);
+        // The occupied rows in order, walked alongside (each row was
+        // searched for).
+        let mut occupied = lit.rows.iter().peekable();
+        for y in 0..h {
+            let row: &[(u32, u32, u32)] = match occupied.peek() {
+                Some(&&(r, start, end)) if r == y => {
+                    occupied.next();
+                    &lit.spans[start..end]
+                }
+                _ => &[],
+            };
+            let mut x = 0;
+            for &(_, a, b) in row {
+                if a > x {
+                    empty.push((y, x, a));
+                }
+                x = x.max(b);
+            }
+            if x < w {
+                empty.push((y, x, w));
+            }
+        }
+        let mut parents = PARENTS.with(|p| p.take());
+        parents.clear();
+        parents.extend(0..empty.len());
+        // The root, every node on the way pointed straight at it (as the
+        // recursive version did): roots depend on the unions only.
+        fn find(p: &mut [usize], i: usize) -> usize {
+            let mut root = i;
+            while p[root] != root {
+                root = p[root];
+            }
+            let mut at = i;
+            while p[at] != root {
+                let up = p[at];
+                p[at] = root;
+                at = up;
+            }
+            root
+        }
+        let mut prev_start = 0;
+        let mut start = 0;
+        while start < empty.len() {
+            let y = empty[start].0;
+            let mut end = start + 1;
+            while end < empty.len() && empty[end].0 == y {
+                end += 1;
+            }
+            if start > 0 && empty[prev_start].0 + 1 == y {
+                let (mut a, mut b) = (prev_start, start);
+                while a < start && b < end {
+                    let x = empty[a];
+                    let z = empty[b];
+                    if x.1 < z.2 && z.1 < x.2 {
+                        let ra = find(&mut parents, a);
+                        let rb = find(&mut parents, b);
+                        parents[rb] = ra;
+                    }
+                    if x.2 < z.2 {
+                        a += 1;
+                    } else {
+                        b += 1;
+                    }
+                }
+            }
+            prev_start = start;
+            start = end;
+        }
+        // Each span's root: the same whenever it is looked up (finding
+        // only shortens the paths, never changes a root).
+        let roots: Vec<usize> = (0..empty.len()).map(|i| find(&mut parents, i)).collect();
+        PARENTS.with(|p| p.set(parents));
+        let bounds = lit
+            .spans
+            .iter()
+            .fold([u32::MAX, u32::MAX, 0, 0], |b, &(y, a, z)| {
+                bounds_union(b, [a, h - y - 1, z, h - y])
+            });
+        let v = profile.build_volume();
+        let rx = ((settings.minimum_feature_mm * f64::from(w) / v.x_mm() / 2.0).floor() as u32).min(w);
+        let ry = ((settings.minimum_feature_mm * f64::from(h) / v.y_mm() / 2.0).floor() as u32).min(h);
+        let thin = if rx > 0 || ry > 0 { thin_spans(lit, rx, ry) } else { Vec::new() };
+        Self { empty, roots, thin, bounds, w, h }
+    }
+}
+
 pub(crate) struct RiskScanner {
     profile: SliceProfile,
     settings: RiskSettings,
@@ -187,6 +307,18 @@ pub(crate) struct RiskScanner {
     nodes: Vec<Void>,
     below: Vec<(Span, usize)>,
     report: Vec<PrintRisk>,
+    /// Working lists kept from one layer to the next (each layer's were
+    /// fresh from the heap, which the other cores were using too).
+    spare: ScanLists,
+}
+
+#[derive(Default)]
+struct ScanLists {
+    ids: Vec<usize>,
+    current: Vec<(Span, usize)>,
+    touched: Vec<bool>,
+    members: Vec<(usize, usize)>,
+    changed: Vec<usize>,
 }
 fn root(nodes: &mut [Void], mut i: usize) -> usize {
     while nodes[i].parent != i {
@@ -239,68 +371,31 @@ impl RiskScanner {
             previous_bounds: [0; 4],
             nodes: Vec::new(),
             below: Vec::new(),
+            spare: ScanLists::default(),
             report: Vec::new(),
         }
     }
+    /// One layer at a time (the scan itself makes each layer's own part in
+    /// parallel and calls [`RiskScanner::push_prepared`]).
+    #[cfg(test)]
     pub(crate) fn push(&mut self, r: &LayerRaster, area: f64) {
-        let lit = Spans::from_raster(r);
-        let w = r.width();
-        let h = r.height();
-        // Complement spans cover empty rows too, so narrow side drains connect
-        // to the same exterior component instead of being mistaken for cavities.
-        let mut empty = Vec::new();
-        for y in 0..h {
-            let mut x = 0;
-            for &(_, a, b) in lit.row(y) {
-                if a > x {
-                    empty.push((y, x, a));
-                }
-                x = x.max(b);
-            }
-            if x < w {
-                empty.push((y, x, w));
-            }
-        }
-        let mut parents: Vec<usize> = (0..empty.len()).collect();
-        fn find(p: &mut [usize], i: usize) -> usize {
-            if p[i] != i {
-                p[i] = find(p, p[i]);
-            }
-            p[i]
-        }
-        let mut prev_start = 0;
-        let mut start = 0;
-        while start < empty.len() {
-            let y = empty[start].0;
-            let mut end = start + 1;
-            while end < empty.len() && empty[end].0 == y {
-                end += 1;
-            }
-            if start > 0 && empty[prev_start].0 + 1 == y {
-                let (mut a, mut b) = (prev_start, start);
-                while a < start && b < end {
-                    let x = empty[a];
-                    let z = empty[b];
-                    if x.1 < z.2 && z.1 < x.2 {
-                        let ra = find(&mut parents, a);
-                        let rb = find(&mut parents, b);
-                        parents[rb] = ra;
-                    }
-                    if x.2 < z.2 {
-                        a += 1;
-                    } else {
-                        b += 1;
-                    }
-                }
-            }
-            prev_start = start;
-            start = end;
-        }
+        let layer = RiskLayer::of(r, &Spans::from_raster(r), &self.profile, &self.settings);
+        self.push_prepared(layer, area);
+    }
+
+    /// [`RiskScanner::push`] for a layer whose own part is already made
+    /// ([`RiskLayer::of`], on any thread): what links it to the layers below.
+    pub(crate) fn push_prepared(&mut self, layer: RiskLayer, area: f64) {
+        let RiskLayer { empty, roots, thin, bounds, w, h } = layer;
         let current_base = self.nodes.len();
-        let mut ids = vec![usize::MAX; empty.len()];
-        let mut current = Vec::with_capacity(empty.len());
+        let mut ids = std::mem::take(&mut self.spare.ids);
+        ids.clear();
+        ids.resize(empty.len(), usize::MAX);
+        let mut current = std::mem::take(&mut self.spare.current);
+        current.clear();
+        current.reserve(empty.len());
         for (i, &s) in empty.iter().enumerate() {
-            let rt = find(&mut parents, i);
+            let rt = roots[i];
             if ids[rt] == usize::MAX {
                 let id = self.nodes.len();
                 self.nodes.push(Void {
@@ -320,7 +415,9 @@ impl RiskScanner {
             n.outside |= self.layer == 0 || s.0 == 0 || s.0 + 1 == h || s.1 == 0 || s.2 == w;
             current.push((s, id));
         }
-        let mut touched = vec![false; self.nodes.len() - current_base];
+        let mut touched = std::mem::take(&mut self.spare.touched);
+        touched.clear();
+        touched.resize(self.nodes.len() - current_base, false);
         let (mut a, mut b) = (0, 0);
         while a < current.len() && b < self.below.len() {
             let (s, id) = current[a];
@@ -336,10 +433,16 @@ impl RiskScanner {
             }
         }
         // Track enclosure geometry only, excluding the giant exterior rectangle.
-        let mut changed = Vec::new();
-        for &(s, id) in &current {
+        let mut changed = std::mem::take(&mut self.spare.changed);
+        changed.clear();
+        // Each enclosed span's component (by its root) and its place in the
+        // layer: a component's spans in layer order, for its contact below.
+        let mut members = std::mem::take(&mut self.spare.members);
+        members.clear();
+        for (index, &(s, id)) in current.iter().enumerate() {
             let rt = root(&mut self.nodes, id);
             if !self.nodes[rt].outside {
+                members.push((rt, index));
                 let n = &mut self.nodes[rt];
                 if n.first == usize::MAX {
                     n.contact = (
@@ -366,16 +469,23 @@ impl RiskScanner {
         }
         changed.sort_unstable();
         changed.dedup();
-        for &rt in &changed {
+        // A component that starts on this layer takes the point of its own
+        // spans nearest its box's centre, the first such span winning a tie.
+        // Its spans are found from `members`: looking through every span of
+        // the layer for each new component was most of a 306-part plate's
+        // risk scan (tens of thousands of spans, hundreds of new pockets).
+        members.sort_unstable();
+        for group in members.chunk_by(|a, b| a.0 == b.0) {
+            let rt = group[0].0;
             if self.nodes[rt].first == self.layer {
                 let bounds = self.nodes[rt].bounds;
                 let cx = (f64::from(bounds[0]) + f64::from(bounds[2])) / 2.0;
                 let cy = (f64::from(bounds[1]) + f64::from(bounds[3])) / 2.0;
                 let mut distance = f64::INFINITY;
-                for &(s, id) in &current {
-                    if root(&mut self.nodes, id) != rt {
-                        continue;
-                    }
+                for &(_, index) in group {
+                    #[cfg(test)]
+                    CONTACT_SPANS.with(|n| n.set(n.get() + 1));
+                    let s = current[index].0;
                     let x = (cx - 0.5).round().clamp(f64::from(s.1), f64::from(s.2 - 1)) + 0.5;
                     let y = f64::from(h - s.0) - 0.5;
                     let d = (x - cx).powi(2) + (y - cy).powi(2);
@@ -397,13 +507,8 @@ impl RiskScanner {
                 set_contact(&mut self.report[id], n.contact, &self.profile);
             }
         }
-        self.below = current;
-        let bounds = lit
-            .spans
-            .iter()
-            .fold([u32::MAX, u32::MAX, 0, 0], |b, &(y, a, z)| {
-                bounds_union(b, [a, h - y - 1, z, h - y])
-            });
+        let below = std::mem::replace(&mut self.below, current);
+        self.spare = ScanLists { ids, current: below, touched, members, changed: Vec::new() };
         if area > self.settings.peel_area_mm2
             || (self.layer > 0 && (area - self.previous_area).abs() > self.settings.peel_change_mm2)
         {
@@ -421,23 +526,13 @@ impl RiskScanner {
         if area > 0.0 {
             self.previous_bounds = bounds;
         }
-        let b = self.profile.build_volume();
-        let rx = ((self.settings.minimum_feature_mm * f64::from(w) / b.x_mm() / 2.0).floor()
-            as u32)
-            .min(w);
-        let ry = ((self.settings.minimum_feature_mm * f64::from(h) / b.y_mm() / 2.0).floor()
-            as u32)
-            .min(h);
-        if rx > 0 || ry > 0 {
-            let thin = thin_spans(&lit, rx, ry);
-            if !thin.is_empty() {
-                let bounds = thin
-                    .iter()
-                    .fold([u32::MAX, u32::MAX, 0, 0], |b, &(y, a, z)| {
-                        bounds_union(b, [a, h - y - 1, z, h - y])
-                    });
-                self.add(RiskKind::ThinWall, bounds, self.settings.minimum_feature_mm);
-            }
+        if !thin.is_empty() {
+            let bounds = thin
+                .iter()
+                .fold([u32::MAX, u32::MAX, 0, 0], |b, &(y, a, z)| {
+                    bounds_union(b, [a, h - y - 1, z, h - y])
+                });
+            self.add(RiskKind::ThinWall, bounds, self.settings.minimum_feature_mm);
         }
         self.layer += 1;
     }
@@ -521,14 +616,66 @@ impl RiskScanner {
 }
 /// Rectangular physical erosion followed by reconstruction. The difference
 /// identifies vanishing fins and necks, rather than every ordinary wall edge.
+/// The thin-wall check's working storage, kept by each thread from one
+/// layer to the next (each layer's took megabytes from the heap and gave
+/// them back, threads queueing for it).
+#[derive(Default)]
+struct ThinScratch {
+    eroded_spans: Vec<(u32, u32)>,
+    eroded_from: Vec<usize>,
+    by_row: Vec<(usize, usize)>,
+    spans: Vec<(u32, u32)>,
+    next: Vec<(u32, u32)>,
+    cover: Vec<(u32, u32)>,
+    merged: Vec<(u32, u32)>,
+}
+thread_local! {
+    static THIN: std::cell::Cell<Option<Box<ThinScratch>>> = const { std::cell::Cell::new(None) };
+    /// The risk layer's union-find parents, kept the same way.
+    static PARENTS: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+}
 fn thin_spans(lit: &Spans, rx: u32, ry: u32) -> Vec<Span> {
-    let mut eroded: Vec<Vec<(u32, u32)>> =
-        vec![Vec::new(); lit.rows.last().map_or(0, |r| r.0 as usize + 1)];
+    let mut scratch = THIN.with(|t| t.take()).unwrap_or_else(|| {
+        #[cfg(test)]
+        THIN_BUFFERS.with(|n| n.set(n.get() + 2));
+        Box::default()
+    });
+    let thin = thin_spans_with(lit, rx, ry, &mut scratch);
+    THIN.with(|t| t.set(Some(scratch)));
+    thin
+}
+fn thin_spans_with(lit: &Spans, rx: u32, ry: u32, scratch: &mut ThinScratch) -> Vec<Span> {
+    // Each row's eroded spans, end to end, and where each row's begin (rows
+    // with none begin where the next one does). Two working rows are reused:
+    // a new list per neighbouring row of every row was 150 million
+    // allocations on a 306-part plate, the threads queueing for the heap.
+    let ThinScratch { eroded_spans, eroded_from, by_row, spans, next, cover, merged } = scratch;
+    let rows = lit.rows.last().map_or(0, |r| r.0 as usize + 1);
+    eroded_spans.clear();
+    eroded_from.clear();
+    eroded_from.resize(rows + 1, 0);
+    // Each row's spans by its number (none for an empty row), looked up
+    // directly: a search of the occupied rows for every neighbour of every
+    // row was a large part of the check.
+    by_row.clear();
+    by_row.resize(rows, (0, 0));
     for &(y, start, end) in &lit.rows {
-        let mut spans: Vec<(u32, u32)> = lit.spans[start..end]
-            .iter()
-            .filter_map(|&(_, a, b)| (b - a > 2 * rx).then_some((a + rx, b.saturating_sub(rx))))
-            .collect();
+        by_row[y as usize] = (start, end);
+    }
+    let by_row = &*by_row;
+    let row_spans = |row: u32| by_row.get(row as usize).map_or(&[][..], |&(a, b)| &lit.spans[a..b]);
+    let mut filled = 0;
+    for &(y, start, end) in &lit.rows {
+        for row in filled..=y as usize {
+            eroded_from[row] = eroded_spans.len();
+        }
+        filled = y as usize + 1;
+        spans.clear();
+        spans.extend(
+            lit.spans[start..end]
+                .iter()
+                .filter_map(|&(_, a, b)| (b - a > 2 * rx).then_some((a + rx, b.saturating_sub(rx)))),
+        );
         if y < ry {
             continue;
         }
@@ -536,8 +683,8 @@ fn thin_spans(lit: &Spans, rx: u32, ry: u32) -> Vec<Span> {
             if row == y {
                 continue;
             }
-            let other = lit.row(row);
-            let mut next = Vec::new();
+            let other = row_spans(row);
+            next.clear();
             let (mut a, mut b) = (0, 0);
             while a < spans.len() && b < other.len() {
                 let x = spans[a];
@@ -553,26 +700,29 @@ fn thin_spans(lit: &Spans, rx: u32, ry: u32) -> Vec<Span> {
                     b += 1;
                 }
             }
-            spans = next;
+            std::mem::swap(spans, next);
             if spans.is_empty() {
                 break;
             }
         }
-        eroded[y as usize] = spans;
+        eroded_spans.extend_from_slice(spans);
     }
+    for row in filled..=rows {
+        eroded_from[row] = eroded_spans.len();
+    }
+    let (eroded_spans, eroded_from) = (&*eroded_spans, &*eroded_from);
+    let eroded = |row: usize| &eroded_spans[eroded_from[row]..eroded_from[row + 1]];
     let mut thin = Vec::new();
-    let mut cover = Vec::new();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
     for &(y, start, end) in &lit.rows {
         cover.clear();
         merged.clear();
-        for row in y.saturating_sub(ry)..=(y + ry).min(eroded.len().saturating_sub(1) as u32) {
-            for &(x, z) in &eroded[row as usize] {
+        for row in y.saturating_sub(ry)..=(y + ry).min(rows.saturating_sub(1) as u32) {
+            for &(x, z) in eroded(row as usize) {
                 cover.push((x.saturating_sub(rx), z.saturating_add(rx)));
             }
         }
         cover.sort_unstable();
-        for &(lo, hi) in &cover {
+        for &(lo, hi) in cover.iter() {
             if let Some(last) = merged.last_mut()
                 && lo <= last.1
             {
@@ -646,29 +796,48 @@ pub fn placement_risks(models: &[PlacedModel<'_>], p: &SliceProfile) -> Vec<Prin
             range(&mut r);
             out.push(r);
         }
-        for n in &models[..i] {
-            if (0..3).any(|a| m.min_mm[a] >= n.max_mm[a] || n.min_mm[a] >= m.max_mm[a]) {
-                continue;
-            }
-            let mut collision = None;
-            for (layer, (a, b)) in m.stack.layers().iter().zip(n.stack.layers()).enumerate() {
-                if a.polygons()
-                    .iter()
-                    .any(|a| b.polygons().iter().any(|b| polygons_overlap(a, b)))
-                {
-                    collision.get_or_insert((layer, layer)).1 = layer;
+        // Every earlier model this one may touch, checked on all cores; the
+        // pairs report in the same order as one after the other.
+        use rayon::prelude::*;
+        let collisions: Vec<PrintRisk> = models[..i]
+            .par_iter()
+            .filter_map(|n| {
+                if (0..3).any(|a| m.min_mm[a] >= n.max_mm[a] || n.min_mm[a] >= m.max_mm[a]) {
+                    return None;
                 }
-            }
-            if let Some((first, last)) = collision {
+                let (first, last) = layers_overlapping(m.stack, n.stack)?;
                 let lo = std::array::from_fn(|a| m.min_mm[a].max(n.min_mm[a]));
                 let hi = std::array::from_fn(|a| m.max_mm[a].min(n.max_mm[a]));
                 let mut r = world_risk(RiskKind::Overlap, first, lo, hi, p);
                 r.last_layer = last;
-                out.push(r);
-            }
-        }
+                Some(r)
+            })
+            .collect();
+        out.extend(collisions);
     }
     out
+}
+
+/// The first and last layer where two models' polygons overlap.
+///
+/// Regression (stacked Benchy plate, 2026-11-28): slicing ran for over ten
+/// minutes in this check alone, and the app never finished. A scaffold
+/// tray's layer is one polygon with thousands of holes, and every polygon
+/// near it was tested against every one of its edges, on every layer. Each
+/// polygon's and ring's bounds now rule out what cannot meet first; the
+/// answer is the same.
+fn layers_overlapping(m: &ContourStack, n: &ContourStack) -> Option<(usize, usize)> {
+    let mut collision = None;
+    for (layer, (a, b)) in m.layers().iter().zip(n.layers()).enumerate() {
+        if a.polygons().is_empty() || b.polygons().is_empty() {
+            continue;
+        }
+        let bs: Vec<_> = b.polygons().iter().map(Shape::new).collect();
+        if a.polygons().iter().map(Shape::new).any(|a| bs.iter().any(|b| shapes_overlap(&a, b))) {
+            collision.get_or_insert((layer, layer)).1 = layer;
+        }
+    }
+    collision
 }
 fn world_risk(
     kind: RiskKind,
@@ -702,11 +871,54 @@ fn world_risk(
     r.position_mm = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
     r
 }
+#[cfg(test)]
 fn polygons_overlap(a: &sc_sl1cer::contour::Polygon, b: &sc_sl1cer::contour::Polygon) -> bool {
-    use sc_sl1cer::{
-        contour::{ClosedRing, Polygon},
-        geom2d::Point2D,
-    };
+    shapes_overlap(&Shape::new(a), &Shape::new(b))
+}
+
+/// A polygon with the bounds of each of its rings, for [`shapes_overlap`].
+struct Shape<'a> {
+    poly: &'a sc_sl1cer::contour::Polygon,
+    outer: [f64; 4],
+    holes: Vec<[f64; 4]>,
+}
+impl<'a> Shape<'a> {
+    fn new(poly: &'a sc_sl1cer::contour::Polygon) -> Self {
+        Self {
+            poly,
+            outer: ring_bounds(poly.outer()),
+            holes: poly.holes().iter().map(ring_bounds).collect(),
+        }
+    }
+    /// Its rings with their bounds, the outer one first.
+    fn rings(&self) -> impl Iterator<Item = (&'a sc_sl1cer::contour::ClosedRing, [f64; 4])> + '_ {
+        std::iter::once((self.poly.outer(), self.outer))
+            .chain(self.poly.holes().iter().zip(self.holes.iter().copied()))
+    }
+}
+fn ring_bounds(r: &sc_sl1cer::contour::ClosedRing) -> [f64; 4] {
+    r.vertices().iter().fold(
+        [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        |b, p| [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)],
+    )
+}
+/// Whether two bounds come within `margin` of each other.
+fn bounds_meet(a: [f64; 4], b: [f64; 4], margin: f64) -> bool {
+    a[0] <= b[2] + margin && b[0] <= a[2] + margin && a[1] <= b[3] + margin && b[1] <= a[3] + margin
+}
+fn bounds_hold(b: [f64; 4], p: sc_sl1cer::geom2d::Point2D, margin: f64) -> bool {
+    p.x >= b[0] - margin && p.x <= b[2] + margin && p.y >= b[1] - margin && p.y <= b[3] + margin
+}
+
+/// Whether two polygons' interiors overlap. A point outside a ring's bounds
+/// is outside it, and edges whose bounds are apart never cross, so those
+/// tests are skipped; what is left is tested as before (vertices and edge
+/// midpoints in the other's material, crossing edges, coincident outlines).
+fn shapes_overlap(a: &Shape<'_>, b: &Shape<'_>) -> bool {
+    use sc_sl1cer::{contour::ClosedRing, geom2d::Point2D};
+    // Wider than every tolerance below (1e-9 on edges, 1e-6 for the offset
+    // sample), so nothing the tests could find lies outside it.
+    const MARGIN: f64 = 1e-5;
     fn cross(a: Point2D, b: Point2D, c: Point2D) -> f64 {
         (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
     }
@@ -734,20 +946,35 @@ fn polygons_overlap(a: &sc_sl1cer::contour::Polygon, b: &sc_sl1cer::contour::Pol
         }
         Some(yes)
     }
-    fn material(poly: &Polygon, p: Point2D) -> bool {
-        inside(poly.outer(), p) == Some(true)
-            && poly.holes().iter().all(|h| inside(h, p) == Some(false))
+    fn material(s: &Shape<'_>, p: Point2D) -> bool {
+        bounds_hold(s.outer, p, MARGIN)
+            && inside(s.poly.outer(), p) == Some(true)
+            && s.poly
+                .holes()
+                .iter()
+                .zip(&s.holes)
+                .all(|(h, &hb)| !bounds_hold(hb, p, MARGIN) || inside(h, p) == Some(false))
+    }
+    if !bounds_meet(a.outer, b.outer, MARGIN) {
+        return false;
     }
     for (x, y) in [(a, b), (b, a)] {
-        for (u, v) in edges(x.outer()) {
+        for (u, v) in edges(x.poly.outer()) {
             if material(y, u) || material(y, Point2D::new((u.x + v.x) / 2.0, (u.y + v.y) / 2.0)) {
                 return true;
             }
         }
     }
-    for ra in std::iter::once(a.outer()).chain(a.holes()) {
-        for rb in std::iter::once(b.outer()).chain(b.holes()) {
+    for (ra, ba) in a.rings() {
+        for (rb, bb) in b.rings() {
+            if !bounds_meet(ba, bb, MARGIN) {
+                continue;
+            }
             for (u, v) in edges(ra) {
+                let edge = [u.x.min(v.x), u.y.min(v.y), u.x.max(v.x), u.y.max(v.y)];
+                if !bounds_meet(edge, bb, MARGIN) {
+                    continue;
+                }
                 for (x, y) in edges(rb) {
                     if cross(u, v, x) * cross(u, v, y) < -1e-12
                         && cross(x, y, u) * cross(x, y, v) < -1e-12
@@ -759,7 +986,7 @@ fn polygons_overlap(a: &sc_sl1cer::contour::Polygon, b: &sc_sl1cer::contour::Pol
         }
     }
     // Coincident boundaries: an interior sample just left of a CCW outer edge.
-    for (u, v) in edges(a.outer()) {
+    for (u, v) in edges(a.poly.outer()) {
         let d = ((v.x - u.x).powi(2) + (v.y - u.y).powi(2)).sqrt();
         if d > 0.0 {
             let q = Point2D::new(

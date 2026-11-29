@@ -117,3 +117,29 @@ fn resin_kinds_read_as_headings() {
     assert_eq!(resin_kind_label(""), "Other");
     assert_eq!(resin_kind_label("ceramic"), "ceramic");
 }
+
+/// R293: a brand's printers are picked series first. Each series is one
+/// card (its name, count and first printer); opening one lists only it.
+#[test]
+fn a_brand_is_browsed_series_by_series() {
+    let items = vec![
+        item("Saturn 4", "Elegoo", "Saturn", "Saturn 4"),
+        item("Mars 10", "Elegoo", "Mars", "Mars 10"),
+        item("Mars 4", "Elegoo", "Mars", "Mars 4"),
+        item("Saturn 2", "Elegoo", "Saturn", "Saturn 2"),
+        item("Photon M3", "Anycubic", "Photon", "Photon M3"),
+    ];
+    let groups = chooser_groups(&items, "elegoo");
+    assert_eq!(
+        groups,
+        vec![("Mars".to_owned(), 2, "Mars 4".to_owned()), ("Saturn".to_owned(), 2, "Saturn 2".to_owned())]
+    );
+    let lines = chooser_group_lines(&items, "Elegoo", "Mars");
+    assert_eq!(
+        lines,
+        vec![
+            ChooserLine::Choice { id: "Mars 4".to_owned(), label: "Mars 4".to_owned() },
+            ChooserLine::Choice { id: "Mars 10".to_owned(), label: "Mars 10".to_owned() },
+        ]
+    );
+}

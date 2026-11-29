@@ -24,6 +24,20 @@ impl WriterOptions {
         self.preview = Some(sc_mesh_formats::preview::render_mesh(m, 256, 256, [242; 3]));
         self
     }
+    /// The preview of `scene`, drawn part by part: the same picture as
+    /// [`Self::with_preview_mesh`] of its merged mesh, without merging it (a
+    /// 306-part stack merged 69 million triangles for this). No faces, no
+    /// preview.
+    pub fn with_preview_scene(mut self, scene: &sc_scene::Scene) -> Result<Self, sc_scene::SceneError> {
+        if let Some(rgb) = sc_mesh_formats::preview::render_scene(scene, 256, 256, [242; 3])? {
+            self.preview = Some(rgb);
+        }
+        Ok(self)
+    }
+    /// The 256 x 256 RGB preview of the plate, when one was rendered.
+    pub fn preview_rgb(&self) -> Option<&[u8]> {
+        self.preview.as_deref()
+    }
     pub fn with_min_alpha_pct(mut self, v: f32) -> Self {
         self.min_alpha = v;
         self

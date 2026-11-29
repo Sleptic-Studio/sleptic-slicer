@@ -21,7 +21,11 @@ pub use slice_plate::*;
 
 // Model tools, used by path (`orient::`, `supports::` and so on).
 /// Geometry for exposure calibration prints.
+pub mod adaptive_layers;
+pub mod layer_profile;
+pub mod scaffold;
 pub mod calibration;
+mod cliff;
 pub mod hollow;
 mod label_font;
 pub mod model_tools;

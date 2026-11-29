@@ -15,7 +15,7 @@ fn header(w: &mut impl Write, o: &WriterOptions) -> std::io::Result<()> {
     } else {
         (b.x_mm(), b.y_mm())
     };
-    let sc_sl1cer::profile::LayerSchedule::Uniform(s) = o.layer_schedule();
+    let s = o.layer_schedule();
     writeln!(w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
     writeln!(
         w,
@@ -25,15 +25,16 @@ fn header(w: &mut impl Write, o: &WriterOptions) -> std::io::Result<()> {
     )?;
     writeln!(
         w,
-        "<metadata><sc:slicer-run><sc:slicer-version>{}</sc:slicer-version><sc:build-volume x-mm=\"{}\" y-mm=\"{}\" z-mm=\"{}\"/><sc:pixel-resolution x-px=\"{}\" y-px=\"{}\"/><sc:layer-schedule kind=\"uniform\" layer-height-mm=\"{}\" first-layer-height-mm=\"{}\" total-layers=\"{}\"/><sc:aa-level>{}</sc:aa-level><sc:mirror x=\"{}\" y=\"{}\"/><sc:min-alpha-pct>{}</sc:min-alpha-pct></sc:slicer-run></metadata>",
+        "<metadata><sc:slicer-run><sc:slicer-version>{}</sc:slicer-version><sc:build-volume x-mm=\"{}\" y-mm=\"{}\" z-mm=\"{}\"/><sc:pixel-resolution x-px=\"{}\" y-px=\"{}\"/><sc:layer-schedule kind=\"{}\" layer-height-mm=\"{}\" first-layer-height-mm=\"{}\" total-layers=\"{}\"/><sc:aa-level>{}</sc:aa-level><sc:mirror x=\"{}\" y=\"{}\"/><sc:min-alpha-pct>{}</sc:min-alpha-pct></sc:slicer-run></metadata>",
         o.slicer_version(),
         b.x_mm(),
         b.y_mm(),
         b.z_mm(),
         r.x(),
         r.y(),
-        s.layer_height().value(),
-        s.first_layer_height().value(),
+        if matches!(s, sc_sl1cer::profile::LayerSchedule::Variable(_)) { "variable" } else { "uniform" },
+        s.nominal_height_mm(),
+        s.first_layer_height_mm(),
         s.total_layers(),
         crate::options::aa_text(o.aa()),
         o.mirror().x,

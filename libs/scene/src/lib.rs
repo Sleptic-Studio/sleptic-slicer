@@ -13,7 +13,7 @@ pub mod repair;
 pub mod shared_vertices;
 pub mod traverse;
 pub mod validate;
-pub use bake::{bake_leaf_to_world, bake_mesh_to_world};
+pub use bake::{bake_leaf_into, bake_leaf_to_world, bake_mesh_into, bake_mesh_to_world};
 pub use error::SceneError;
 pub use expand::MAX_EXPANDED_LEAF_COUNT;
 use node::LeafAttachment;

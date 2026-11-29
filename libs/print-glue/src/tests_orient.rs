@@ -570,6 +570,49 @@ fn contact_quality_accounts_for_geometric_detail_and_tip_footprint() {
     assert!(costs(&candidate, 0.0)[2] > costs(&without_detail, 0.0)[2]);
 }
 
+/// Artistic prices a support mark by whether people see the surface it
+/// lands on when the part stands as loaded: the same plaque, held up by its
+/// face (loaded upside down, so its front faces down) or by its back, has the
+/// same contacts and stepping, but marks on the front cost far more.
+#[test]
+fn artistic_counts_marks_only_where_people_see_them() {
+    let volume = BuildVolume::new(192.0, 120.0, 200.0).unwrap();
+    let plaque = |flip: bool| {
+        let mut scene = Scene::new();
+        let turn = if flip {
+            AffineTransform3D::from_rotation_x(std::f64::consts::PI)
+        } else {
+            AffineTransform3D::from_uniform_scale(1.0)
+        };
+        // Tilted 0.5 rad about Y, resting on an edge 5 mm up: its big face
+        // is an overhang, not a base on the plate.
+        let transform = Transform3D::Affine(AffineTransform3D::from_translation([0.0, 0.0, 16.0]))
+            .compose(&Transform3D::Affine(AffineTransform3D::from_rotation_y(0.5)))
+            .compose(&Transform3D::Affine(turn))
+            .compose(&Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([40.0, 20.0, 4.0])));
+        let id = scene
+            .add_leaf(None, transform, LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())))
+            .unwrap();
+        scene.add_root(id).unwrap();
+        let context = Context {
+            mode: PrepareMode::Artistic,
+            ..Context::default()
+        };
+        measure_with_context(&scene, id, volume, 45.0, context).unwrap()
+    };
+    // Its back (loaded bottom) faces down: hardly seen.
+    let back = plaque(false);
+    // Its front (loaded top) faces down.
+    let front = plaque(true);
+    assert!(back.support_area > 100.0, "{back:?}");
+    assert!((back.support_area - front.support_area).abs() < 1e-6 * back.support_area, "{back:?} {front:?}");
+    assert!((back.contacts - front.contacts).abs() <= 0.01 * back.contacts.max(1.0), "{back:?} {front:?}");
+    assert!(front.visible_support_area > 5.0 * back.visible_support_area, "{back:?} {front:?}");
+    assert!(looks_minutes(front, 1.0) > looks_minutes(back, 1.0) + 1.0, "{back:?} {front:?}");
+    // Functional does not look: the same either way.
+    assert_eq!(looks_minutes(front, 0.0), 0.0);
+}
+
 #[test]
 fn orient_keeps_separate_fitting_object_centres_instead_of_overlapping_them() {
     let volume = BuildVolume::new(192.0, 120.0, 200.0).unwrap();
@@ -699,7 +742,8 @@ fn most_per_plate_uses_packed_count_including_support_bases() {
     let result = search(&scene, id, plate, 45.0, Preset::SmallestFootprint.weights()).unwrap();
     assert!(result.chosen.zero_support);
     assert!(result.chosen.copies >= result.original.copies);
-    assert_eq!(copies_per_plate(12.0, 8.0, plate, 3.0), 12);
+    // 14, not 12: copies turned a quarter fill the leftover strip (R282).
+    assert_eq!(copies_per_plate(12.0, 8.0, plate, 3.0), 14);
     assert_eq!(copies_per_plate(22.0, 18.0, plate, 3.0), 4);
     let costs = user_costs(result.chosen, 0.0);
     assert_eq!(costs[3], Rates::BATCH / result.chosen.copies as f64);
@@ -735,8 +779,10 @@ fn per_plate_yaw_chooses_twelve_copies_over_ten_with_identical_bed_area() {
         context,
     )
     .unwrap();
-    assert_eq!(result.original.copies, 10);
-    assert_eq!(result.chosen.copies, 12);
+    // Since R282 the plate's count turns copies a quarter where that fits
+    // more, so both headings give 14 (before: 10 as loaded, 12 turned).
+    assert_eq!(result.original.copies, 14);
+    assert_eq!(result.chosen.copies, 14);
     assert!((result.original.bed_contact_area - result.chosen.bed_contact_area).abs() < 1e-5);
 }
 
@@ -830,7 +876,8 @@ fn off_centre_raft_packing_matches_generated_model_and_support_union() {
     )
     .unwrap();
     let expected = copies_per_plate(hi.x - lo.x, hi.y - lo.y, plate, 3.0);
-    assert_eq!(expected, 9);
+    // 10 with copies turned a quarter in the leftover strip (R282; 9 before).
+    assert_eq!(expected, 10);
     assert_eq!(m.copies, expected);
 }
 
@@ -1484,9 +1531,12 @@ fn r22_printer_raster_rejects_a_geometrically_connected_but_unprintable_neck() {
             .abs()
             < 0.02
     );
-    assert!(!structure.points.is_empty());
+    // R325: the head over the wide base could only be held by a support
+    // standing on the base, which is banned; nothing reaches the plate past
+    // it, so its island is reported instead.
+    assert!(structure.points.is_empty());
     assert!(structure.raft.is_none());
-    assert!(analysis.islands.is_empty());
+    assert!(!analysis.islands.is_empty(), "the unheld head is reported");
 }
 
 #[test]
@@ -1788,24 +1838,45 @@ fn identical_sampled_poses_finalize_once_and_keep_sources_and_slots() {
     candidates.push(reference);
     let mut expected = candidates.clone();
     expected.iter_mut().for_each(finish);
-    let count = AtomicUsize::new(0);
-    finalize_unique_poses(&mut candidates, &sampled, |c| {
-        count.fetch_add(1, Ordering::SeqCst);
-        finish(c);
-    });
-    assert_eq!(count.load(Ordering::SeqCst), 4);
-    for (actual, expected) in candidates.iter().zip(expected) {
-        assert_eq!(actual.source, expected.source);
-        assert_eq!(actual.rotation, expected.rotation);
-        assert_eq!(actual.min, expected.min);
-        assert_eq!(actual.max, expected.max);
-        assert_eq!(actual.footprint_min, expected.footprint_min);
-        assert_eq!(actual.footprint_max, expected.footprint_max);
-        assert_eq!(
-            format!("{:?}", actual.metrics),
-            format!("{:?}", expected.metrics)
-        );
+    // The same whether every pose is finalized at once or a few at a time
+    // (a huge mesh, `finalists_at_once`).
+    for at_once in [usize::MAX, 2, 1] {
+        let mut candidates = candidates.clone();
+        let count = AtomicUsize::new(0);
+        // Never more at once than allowed (each lane takes the next pose).
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        finalize_unique_poses(&mut candidates, &sampled, at_once, |c| {
+            count.fetch_add(1, Ordering::SeqCst);
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            finish(c);
+            running.fetch_sub(1, Ordering::SeqCst);
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert!(most.load(Ordering::SeqCst) <= at_once, "{} at once, allowed {at_once}", most.load(Ordering::SeqCst));
+        for (actual, expected) in candidates.iter().zip(expected.iter().cloned()) {
+            assert_eq!(actual.source, expected.source);
+            assert_eq!(actual.rotation, expected.rotation);
+            assert_eq!(actual.min, expected.min);
+            assert_eq!(actual.max, expected.max);
+            assert_eq!(actual.footprint_min, expected.footprint_min);
+            assert_eq!(actual.footprint_max, expected.footprint_max);
+            assert_eq!(
+                format!("{:?}", actual.metrics),
+                format!("{:?}", expected.metrics)
+            );
+        }
     }
+}
+
+/// A huge mesh finalizes only as many poses at once as fit a 4 GB budget
+/// (all at once, a 5.6 million face drone frame took over 15 GB within
+/// seconds and the benchmark died of memory); an ordinary part uses every
+/// core.
+#[test]
+fn a_huge_mesh_finalizes_few_poses_at_once() {
+    assert_eq!(finalists_at_once(5_600_000), 2);
+    assert_eq!(finalists_at_once(20_000_000), 1);
+    assert!(finalists_at_once(200_000) >= 32);
 }
 
 #[test]
@@ -1848,4 +1919,249 @@ fn shared_contact_topology_keeps_placed_and_anchored_samples_exact() {
             )
         );
     }
+}
+
+/// R282: a plate counts copies turned a quarter where the strip left over
+/// takes them: 4 x 3 parts on a 10 x 10 plate are 7 (two rows of two, then
+/// a row of three turned), not 6.
+#[test]
+fn copies_turned_a_quarter_fill_the_leftover_strip() {
+    let plan = grid_plan(4.0, 3.0, 10.0, 10.0, 0.0);
+    assert_eq!(plan.len(), 7);
+    assert!(plan.iter().any(|&(_, turned)| turned) && plan.iter().any(|&(_, turned)| !turned));
+    // No two copies overlap, and all lie on the plate.
+    let rect = |&([x, y], turned): &([f64; 2], bool)| {
+        let (w, d) = if turned { (3.0, 4.0) } else { (4.0, 3.0) };
+        [x, y, x + w, y + d]
+    };
+    let rects: Vec<[f64; 4]> = plan.iter().map(rect).collect();
+    for (i, a) in rects.iter().enumerate() {
+        assert!(a[0] >= 0.0 && a[1] >= 0.0 && a[2] <= 10.0 + 1e-9 && a[3] <= 10.0 + 1e-9, "{a:?}");
+        for b in &rects[i + 1..] {
+            assert!(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1], "{a:?} {b:?}");
+        }
+    }
+    let volume = BuildVolume::new(10.0, 10.0, 10.0).unwrap();
+    assert_eq!(copies_per_plate(4.0, 3.0, volume, 0.0), 7);
+}
+
+/// Sleptic: when every copy one way holds as many as a mix of turned and
+/// unturned rows, every copy goes one way. An 11.7 x 5.8 mm footprint on an
+/// M3 Premium plate holds 210 either way, and a mix was chosen. A mix that
+/// holds more still wins (above).
+#[test]
+fn copies_all_one_way_win_a_tie_with_a_mix() {
+    let plan = grid_plan(11.7, 5.8, 218.88, 123.12, 3.0);
+    assert_eq!(plan.len(), 210);
+    assert!(plan.iter().all(|&(_, turned)| !turned), "a mix where one way holds as many");
+    // Turned holds no fewer than as it is here: as it is wins.
+    let square = grid_plan(10.0, 10.0, 50.0, 50.0, 2.0);
+    assert!(square.iter().all(|&(_, turned)| !turned));
+}
+
+/// One triangle of `area` mm2 whose normal makes `angle_deg` with straight
+/// up (0 a level top, 90 a wall, 180 a level underside), in the triangle
+/// sample's shape: corners, normal scaled to twice the area, detail.
+fn slope(angle_deg: f64, area: f64, detail: f64) -> ([DVec3; 3], DVec3, f64) {
+    let a = angle_deg.to_radians();
+    let n = DVec3::new(a.sin(), 0.0, a.cos()) * 2.0 * area;
+    ([DVec3::ZERO; 3], n, detail)
+}
+
+#[test]
+fn stepping_follows_slope_layer_height_and_pixel_pitch() {
+    let at = |angle: f64, layer: f64, pixel: f64| {
+        stepping(&[slope(angle, 100.0, 0.0)], DQuat::IDENTITY, layer, pixel)
+    };
+    // A face level with the layers has no steps, top or bottom.
+    assert_eq!(at(0.0, 0.05, 0.035), 0.0);
+    assert_eq!(at(180.0, 0.05, 0.035), 0.0);
+    // Near-flat slopes show the long contour rings; walls hardly step.
+    let (shallow, half, steep) = (at(10.0, 0.05, 0.035), at(45.0, 0.05, 0.035), at(80.0, 0.05, 0.035));
+    assert!(shallow > half && half > steep, "{shallow} {half} {steep}");
+    let wall = at(90.0, 0.05, 0.035);
+    assert!(wall > 0.0 && wall < 0.4 * shallow, "{wall} {shallow}");
+    // The printer's resolution: thinner layers and finer pixels step less.
+    assert!(at(30.0, 0.025, 0.035) < at(30.0, 0.05, 0.035));
+    assert!(at(60.0, 0.05, 0.02) < at(60.0, 0.05, 0.05));
+    // Undersides finish worse than tops; steps across detail cost more.
+    assert!(at(150.0, 0.05, 0.035) > at(30.0, 0.05, 0.035));
+    let plain = stepping(&[slope(30.0, 100.0, 0.0)], DQuat::IDENTITY, 0.05, 0.035);
+    let detailed = stepping(&[slope(30.0, 100.0, 1.0)], DQuat::IDENTITY, 0.05, 0.035);
+    assert!((detailed - 2.0 * plain).abs() < 1e-9);
+}
+
+#[test]
+fn each_mode_weighs_what_it_is_for() {
+    let weights = Preset::Balanced.weights();
+    let [functional, hybrid, artistic] =
+        [PrepareMode::Functional, PrepareMode::Hybrid, PrepareMode::Artistic].map(|m| mode_weights(weights, m));
+    // Functional: the fastest print, supports counted lightly.
+    assert!(functional[1] > hybrid[1] && hybrid[1] > artistic[1]);
+    assert!(functional[0] < weights[0]);
+    // Artistic: the surface, never time; reprint risk (in finishing) is
+    // never weighed below Balanced.
+    assert!(artistic[2] > hybrid[2] && hybrid[2] > functional[2]);
+    assert!(functional[2] >= weights[2]);
+    let m = Metrics {
+        stepping: 200.0,
+        contacts: 10.0,
+        support_area: 100.0,
+        detail_contact_area: 50.0,
+        visible_support_area: 100.0,
+        visible_detail_area: 50.0,
+        ..Default::default()
+    };
+    assert_eq!(looks_minutes(m, PrepareMode::Functional.quality()), 0.0);
+    let hybrid = looks_minutes(m, PrepareMode::Hybrid.quality());
+    let artistic = looks_minutes(m, PrepareMode::Artistic.quality());
+    assert!(hybrid > 0.0 && (artistic - 2.0 * hybrid).abs() < 1e-9);
+}
+
+/// A ramp: a 40 x 20 mm base rising to 10.7 mm at one end (a 15 degree
+/// slope), resting on its base.
+fn ramp() -> (Scene, NodeId) {
+    use sc_mesh_core::geometry::compute_normal_from_triangle_vertices;
+    use sc_mesh_core::{IndexedMesh, IndexedTriangle, Vertex};
+    let h = 40.0 * 15f32.to_radians().tan();
+    let vertices: Vec<Vertex> = [
+        [0.0, 0.0, 0.0],
+        [40.0, 0.0, 0.0],
+        [40.0, 0.0, h],
+        [0.0, 20.0, 0.0],
+        [40.0, 20.0, 0.0],
+        [40.0, 20.0, h],
+    ]
+    .into_iter()
+    .map(Vertex::new)
+    .collect();
+    let faces = [
+        [0u32, 2, 1],
+        [3, 4, 5],
+        [0, 1, 4],
+        [0, 4, 3],
+        [1, 2, 5],
+        [1, 5, 4],
+        [0, 3, 5],
+        [0, 5, 2],
+    ]
+    .into_iter()
+    .map(|f| {
+        IndexedTriangle::from_raw_indices(
+            compute_normal_from_triangle_vertices(&f.map(|i| vertices[i as usize])).unwrap(),
+            f,
+        )
+    })
+    .collect();
+    let mut scene = Scene::new();
+    let id = scene
+        .add_leaf(
+            None,
+            Transform3D::Affine(AffineTransform3D::identity()),
+            LeafPayload::Mesh(Arc::new(IndexedMesh::new(None, vertices, faces))),
+        )
+        .unwrap();
+    scene.add_root(id).unwrap();
+    (scene, id)
+}
+
+#[test]
+fn artistic_mode_turns_a_ramp_to_print_with_less_visible_stepping() {
+    let (scene, id) = ramp();
+    let volume = BuildVolume::new(192.0, 120.0, 200.0).unwrap();
+    let posed_stepping = |mode: PrepareMode| {
+        let context = Context { mode, ..Context::default() };
+        let p = search_with_context(&scene, id, volume, 45.0, Preset::Balanced.weights(), context)
+            .unwrap();
+        let mut moved = scene.clone();
+        let before = moved.node(id).unwrap().local_transform;
+        moved.set_local_transform(id, p.delta.compose(&before)).unwrap();
+        let mesh = sc_scene::bake_leaf_to_world(&moved, id).unwrap();
+        mesh_stepping(&mesh, context.layer_height_mm, context.pixel_mm())
+    };
+    let functional = posed_stepping(PrepareMode::Functional);
+    let artistic = posed_stepping(PrepareMode::Artistic);
+    // Functional lays it on its base (no supports, quickest): the 15 degree
+    // face prints as long contour rings. Artistic turns it so the slope is
+    // steeper; every pose keeps some wall texture, so the gain is a share.
+    assert!(artistic < 0.85 * functional, "artistic {artistic} functional {functional}");
+}
+
+/// Functional orients for the fastest print: on the ramp, never a pose
+/// that prints longer than Artistic's.
+#[test]
+fn functional_mode_orients_the_ramp_to_print_no_slower_than_artistic() {
+    let (scene, id) = ramp();
+    let volume = BuildVolume::new(192.0, 120.0, 200.0).unwrap();
+    let minutes = |mode: PrepareMode| {
+        let context = Context { mode, ..Context::default() };
+        search_with_context(&scene, id, volume, 45.0, Preset::Balanced.weights(), context)
+            .unwrap()
+            .chosen
+            .print_minutes
+    };
+    let functional = minutes(PrepareMode::Functional);
+    let artistic = minutes(PrepareMode::Artistic);
+    assert!(functional <= artistic, "functional {functional} min, artistic {artistic} min");
+}
+
+/// R365: Functional stands a part on its flat base when lying it down only
+/// saves a sixth of the print time and needs far more supports and a raft
+/// (the maintainer: a flat bottom goes on the plate unless Artistic). The
+/// costs are a Benchy's two poses on the M7 Pro, from the prepare
+/// benchmark's explain output (`user_costs`: support work, time, finishing
+/// and risk, batch): on its back 146 min, 15 contacts as orient counts
+/// them, a raft, 6 copies a plate; on its flat bottom 177 min, 1 contact,
+/// 9 copies. With time 2.5 and support 0.6 the back won, 17.6 to 24.2.
+#[test]
+fn functional_keeps_a_flat_base_on_the_plate() {
+    let lying = [16.5, 0.9, 5.0, 20.0];
+    let standing = [5.3, 5.6, 6.7, 13.3];
+    for mode in [PrepareMode::Functional, PrepareMode::Hybrid] {
+        let w = mode_weights(Preset::Balanced.weights(), mode);
+        let weighed = |c: [f64; 4]| c.iter().zip(w).map(|(c, w)| c * w).sum::<f64>();
+        assert!(weighed(standing) < weighed(lying), "{mode:?}: standing {:.1} against lying {:.1}", weighed(standing), weighed(lying));
+    }
+}
+
+/// R365: the largest layer is measured from every face. A 20 mm box with
+/// one side split into 20,000 small triangles and the others left whole
+/// (detail on one side, big flat faces on the rest, like a Benchy) is
+/// 400 mm2 at every level. The search's sample-based estimate, scaled up
+/// from every few faces, read an upright Benchy at 3666 mm2 against 1088
+/// sliced, which made standing on a modest base look like a peel risk.
+#[test]
+fn the_largest_layer_is_measured_from_every_face() {
+    let v = |x: f64, y: f64, z: f64| sc_mesh_core::Vertex::new([x as f32, y as f32, z as f32]);
+    let mut soup = Vec::new();
+    let mut quad = |a, b, c, d| {
+        soup.push([a, b, c]);
+        soup.push([a, c, d]);
+    };
+    let s = 20.0;
+    // Five whole sides, faces turned outward.
+    quad(v(0., 0., 0.), v(0., s, 0.), v(s, s, 0.), v(s, 0., 0.));
+    quad(v(0., 0., s), v(s, 0., s), v(s, s, s), v(0., s, s));
+    quad(v(0., 0., 0.), v(s, 0., 0.), v(s, 0., s), v(0., 0., s));
+    quad(v(0., s, 0.), v(0., s, s), v(s, s, s), v(s, s, 0.));
+    quad(v(0., 0., 0.), v(0., 0., s), v(0., s, s), v(0., s, 0.));
+    // The side at x = s in 100 x 100 small squares.
+    let n = 100;
+    let d = s / n as f64;
+    for i in 0..n {
+        for j in 0..n {
+            let (y, z) = (i as f64 * d, j as f64 * d);
+            quad(v(s, y, z), v(s, y + d, z), v(s, y + d, z + d), v(s, y, z + d));
+        }
+    }
+    let soup: Vec<sc_mesh_core::Triangle> =
+        soup.into_iter().map(|t| sc_mesh_core::Triangle::new(sc_mesh_core::Normal::new([0.0, 0.0, 1.0]), t)).collect();
+    let mesh = sc_mesh_core::indexed_mesh_from_soup(None, soup, usize::MAX).unwrap();
+    assert!(mesh.faces.len() > 4096, "the search samples the faces");
+    let mut scene = Scene::new();
+    let id = scene.add_leaf(None, Transform3D::Identity, LeafPayload::Mesh(Arc::new(mesh))).unwrap();
+    scene.add_root(id).unwrap();
+    let volume = BuildVolume::new(192.0, 120.0, 200.0).unwrap();
+    let m = measure(&scene, id, volume, 45.0).unwrap();
+    assert!((m.peak_area - 400.0).abs() < 4.0, "largest layer {:.0} mm2, the box is 400", m.peak_area);
 }

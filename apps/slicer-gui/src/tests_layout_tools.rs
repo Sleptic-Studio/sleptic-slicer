@@ -331,7 +331,7 @@ fn fill_sleptic_plate_has_deterministic_cube_count_and_undo() {
         .unwrap();
     scene.add_root(id).unwrap();
     let (edit, count) =
-        fill_plate(&mut scene, id, BuildVolume::new(192.0, 120.0, 200.0), 3.0).unwrap();
+        fill_plate(&mut scene, id, BuildVolume::new(192.0, 120.0, 200.0), 3.0, &[]).unwrap();
     assert_eq!(count, 39); // 8 columns x 5 rows, including the original.
     edit.apply_to_scene(&mut scene).unwrap();
     assert_eq!(scene.roots().len(), 40);
@@ -354,7 +354,7 @@ fn fill_copies_supports_and_reassigns_owners_in_one_undo() {
         .unwrap();
     scene.add_root(support).unwrap();
     let (edit, count) =
-        fill_plate(&mut scene, model, BuildVolume::new(15.0, 10.0, 10.0), 3.0).unwrap();
+        fill_plate(&mut scene, model, BuildVolume::new(15.0, 10.0, 10.0), 3.0, &[]).unwrap();
     assert!(count > 0);
     edit.apply_to_scene(&mut scene).unwrap();
     assert_eq!(scene.roots().len(), 2 * (count + 1));
@@ -376,7 +376,10 @@ fn fill_copies_supports_and_reassigns_owners_in_one_undo() {
         let owner = *scene.roots().iter().find(|m| m.get() == owner).unwrap();
         let (a, b) = bounds(&points(&scene, id).unwrap()).unwrap();
         let (c, d) = bounds(&points(&scene, owner).unwrap()).unwrap();
-        assert!((((a + b - c - d) * 0.5).x - 2.0).abs() < 1e-5);
+        // The support keeps its place on the part; a copy may be turned
+        // a quarter on the plate (R282), so only the distance is fixed.
+        let offset = (a + b - c - d) * 0.5;
+        assert!((offset.x.hypot(offset.y) - 2.0).abs() < 1e-5);
     }
     edit.inverse().apply_to_scene(&mut scene).unwrap();
     assert_eq!(scene.roots(), &[model, support]);
@@ -623,6 +626,7 @@ fn most_per_plate_prediction_matches_actual_fill_plate_packer() {
         id,
         BuildVolume::new(60.0, 40.0, 50.0),
         3.0,
+        &[],
     )
     .unwrap();
     assert_eq!(original_added + 1, proposal.original.copies);
@@ -631,7 +635,7 @@ fn most_per_plate_prediction_matches_actual_fill_plate_packer() {
         .apply_to_scene(&mut scene)
         .unwrap();
     let (_, chosen_added) =
-        fill_plate(&mut scene, id, BuildVolume::new(60.0, 40.0, 50.0), 3.0).unwrap();
+        fill_plate(&mut scene, id, BuildVolume::new(60.0, 40.0, 50.0), 3.0, &[]).unwrap();
     assert_eq!(chosen_added + 1, proposal.chosen.copies);
     assert!(chosen_added >= original_added);
     assert!(proposal.chosen.zero_support);
@@ -715,6 +719,28 @@ fn a_part_that_needs_no_supports_gets_a_notice() {
     assert_eq!(support_notice_text(&[result("Lid", false)]), "");
 }
 
+/// Auto prepare's support planner says what it left or did out of the
+/// ordinary: specks too small for a tip, supports standing on the part,
+/// layers its supports cannot hold in this pose. Nothing for the classic
+/// engine or an ordinary plan.
+#[test]
+fn the_support_planner_says_what_it_left_or_did_out_of_the_ordinary() {
+    use crate::auto_support_run::plan_notice_text;
+    use sc_print_glue::supports::PlanReport;
+    assert_eq!(plan_notice_text(None), "");
+    assert_eq!(plan_notice_text(Some(&PlanReport::default())), "");
+    let report = PlanReport {
+        too_small: 3,
+        on_part: 1,
+        overloaded_layers: 12,
+        ..PlanReport::default()
+    };
+    let text = plan_notice_text(Some(&report));
+    for fragment in ["3 tiny specks", "One support stands on the part", "another orientation"] {
+        assert!(text.contains(fragment), "{text}");
+    }
+}
+
 /// Run the real GUI Fill plate planner on the same selected library poses.
 #[test]
 #[ignore = "local R22 library and actual Fill plate audit"]
@@ -766,7 +792,7 @@ fn r22_real_fill_plate_library_counts() {
                 .unwrap();
             scene.drop_at([0.0, 0.0], 0.0).unwrap();
         }
-        let (_, original_added) = fill_plate(&mut scene.clone(), id, volume, 3.0).unwrap();
+        let (_, original_added) = fill_plate(&mut scene.clone(), id, volume, 3.0, &[]).unwrap();
         for (label, weights) in [
             (
                 "balanced",
@@ -783,7 +809,7 @@ fn r22_real_fill_plate_library_counts() {
                 .unwrap()
                 .apply_to_scene(&mut chosen)
                 .unwrap();
-            let (_, added) = fill_plate(&mut chosen, id, volume, 3.0).unwrap();
+            let (_, added) = fill_plate(&mut chosen, id, volume, 3.0, &[]).unwrap();
             let remaining = |m| {
                 let costs = sc_print_glue::orient::user_costs(m, p.shortest_minutes);
                 costs[..3]
@@ -956,7 +982,7 @@ fn fill_plate_tags_each_copy_with_its_part() {
     graph.add_root(part).unwrap();
     let mut filled = graph.clone();
     let (edit, count) =
-        fill_plate(&mut filled, part, BuildVolume::new(60.0, 60.0, 60.0), 3.0).unwrap();
+        fill_plate(&mut filled, part, BuildVolume::new(60.0, 60.0, 60.0), 3.0, &[]).unwrap();
     assert!(count >= 4, "{count}");
     edit.apply_to_scene(&mut filled).unwrap();
     let copies: Vec<_> = filled
@@ -1083,6 +1109,24 @@ fn a_model_too_big_for_the_printer_is_refused_supports() {
     assert!(too_big_text(&model([240.0, 240.0, 240.0]), volume).is_some());
 }
 
+/// R327: a model that only fits turned another way, but sits as it is wider
+/// than the plate, gets a message when supports are made, not minutes of
+/// supports standing off the plate.
+#[test]
+fn a_model_that_does_not_fit_as_it_sits_is_refused_supports() {
+    use crate::auto_support_run::{off_plate_text, too_big_text};
+    let volume = [223.6, 126.5, 230.0];
+    let model = |size| vec![("Body48".to_string(), size)];
+    // Fits some way round, so orienting is tried...
+    assert_eq!(too_big_text(&model([299.0, 173.0, 110.0]), volume), None);
+    // ...but as it sits it hangs off the plate.
+    let text = off_plate_text(&model([299.0, 173.0, 110.0]), volume).unwrap();
+    assert!(text.starts_with("Body48 does not fit the printer as it sits: 299 x 173 x 110 mm"), "{text}");
+    assert!(off_plate_text(&model([120.0, 200.0, 50.0]), volume).is_some(), "deeper than the plate");
+    assert!(off_plate_text(&model([100.0, 100.0, 240.0]), volume).is_some(), "taller than the printer");
+    assert_eq!(off_plate_text(&model([200.0, 120.0, 220.0]), volume), None);
+}
+
 /// R92: auto prepare does not orient a part that fits the printer no way
 /// round (the support step refuses it with a message); orienting it first
 /// kept the user waiting for nothing.
@@ -1121,4 +1165,398 @@ fn support_summary_for_a_crowded_plate_is_one_line() {
         crate::auto_support_run::support_result_text(&plate),
         "9 parts: 28 supports (2 print on the plate as they are)"
     );
+}
+
+/// R282: a part lying across the plate diagonally is turned to its tightest
+/// footprint before the plate is filled: a 60 x 10 mm bar at 45 degrees has
+/// a 49.5 mm box (4 on a 120 mm plate); along its length 13 fit, and
+/// every copy stays on the plate. Auto prepare's refill lays the plate out
+/// the same way (Sleptic: Fill plate works the way Auto prepare does).
+#[test]
+fn fill_plate_turns_a_diagonal_part_to_fit_more() {
+    // R289 review: at 45 degrees either turn direction squares the bar, which
+    // hid a sign error; at 30 degrees the wrong turn fits 4.
+    for angle in [std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_6, -std::f64::consts::FRAC_PI_6] {
+        fill_a_bar_at(angle);
+    }
+    // A part taller than the printer gets no copies.
+    let mut scene = Scene::new();
+    let tall = Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([10.0, 10.0, 150.0]));
+    let id = scene.add_leaf(None, tall, LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh()))).unwrap();
+    scene.add_root(id).unwrap();
+    assert!(fill_on_grid_refuses_tall(&mut scene, id));
+}
+
+fn fill_on_grid_refuses_tall(scene: &mut Scene, id: NodeId) -> bool {
+    fill_plate(scene, id, BuildVolume::new(120.0, 120.0, 100.0), 3.0, &[]).is_none_or(|(_, count)| count == 0)
+}
+
+fn fill_a_bar_at(angle: f64) {
+    let mut scene = Scene::new();
+    let bar = Transform3D::Affine(AffineTransform3D::from_rotation_z(angle))
+        .compose(&Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([60.0, 10.0, 5.0])));
+    let id = scene
+        .add_leaf(None, bar, LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())))
+        .unwrap();
+    scene.add_root(id).unwrap();
+    let volume = BuildVolume::new(120.0, 120.0, 100.0);
+    let (edit, count) = fill_plate(&mut scene, id, volume, 3.0, &[]).unwrap();
+    // Four rows of one along its length, then a row of nine turned.
+    assert_eq!(count + 1, 13);
+    edit.apply_to_scene(&mut scene).unwrap();
+    for &leaf in scene.roots() {
+        let (a, b) = bounds(&points(&scene, leaf).unwrap()).unwrap();
+        assert!(a.x >= -60.001 && a.y >= -60.001 && b.x <= 60.001 && b.y <= 60.001, "{a} {b}");
+    }
+    // Auto prepare's refill of this plate lays it out exactly the same.
+    let filled = |s: &Scene| -> Vec<[i64; 6]> {
+        let mut out: Vec<[i64; 6]> = s
+            .roots()
+            .iter()
+            .map(|&leaf| {
+                let (a, b) = bounds(&points(s, leaf).unwrap()).unwrap();
+                [a.x, a.y, a.z, b.x, b.y, b.z].map(|v| (v * 1000.0).round() as i64)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut refilled = scene.clone();
+    let refill = refill_prepared_copies(&refilled, &[], volume, 3.0).unwrap();
+    for e in match &refill { SceneEdit::Compound(e) => e.clone(), _ => Vec::new() } {
+        fn reserve(scene: &mut Scene, edit: &SceneEdit) {
+            match edit {
+                SceneEdit::AddLeaf(record) => assert_eq!(scene.allocate_unbound_node_id(), record.node_id),
+                SceneEdit::Compound(edits) => for edit in edits { reserve(scene, edit); },
+                _ => {}
+            }
+        }
+        reserve(&mut refilled, &e);
+    }
+    refill.apply_to_scene(&mut refilled).unwrap();
+    assert_eq!(filled(&refilled), filled(&scene));
+}
+
+/// Sleptic: Fill plate orients the way Auto prepare does, without the
+/// supports, in the mode toggled (Functional, Hybrid or Artistic), its poses
+/// weighed with the support planner's contacts.
+#[test]
+fn fill_plate_orients_as_auto_prepare_does_in_the_mode_toggled() {
+    use sc_print_profiles::orient::PrepareMode;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = crate::MainWindow::new().unwrap();
+    let ctrl = crate::viewport::ViewController::new(
+        &ui,
+        crate::scene_document::SceneDocument::new(),
+        std::rc::Rc::new(crate::pending_load::WaitingFile::new()),
+        crate::mesh_render::DeviceLoss::default(),
+    );
+    for (index, mode) in [(0, PrepareMode::Functional), (1, PrepareMode::Hybrid), (2, PrepareMode::Artistic)] {
+        ui.set_prepare_mode(index);
+        let orient = ctrl.prepare_orient().unwrap();
+        assert_eq!(orient.context.mode, mode);
+        assert_eq!(orient.context.support.planned, Some(mode));
+    }
+    // Both buttons take these inputs, and nothing else.
+    let source = include_str!("viewport/controller.rs");
+    let body = |name: &str| {
+        let start = source.find(name).unwrap();
+        let end = source[start..].find("
+    }
+").unwrap();
+        &source[start..start + end]
+    };
+    for name in ["fn fill_plate_orientation(", "pub(crate) fn auto_prepare_action("] {
+        let body = body(name);
+        assert!(body.contains("self.prepare_orient()"), "{name}");
+        assert!(!body.contains("FILL_PLATE_WEIGHTS") && !body.contains("orient_context()"), "{name}");
+    }
+}
+
+fn cubes(count: usize) -> (Scene, Vec<NodeId>) {
+    let mut scene = Scene::new();
+    let ids = (0..count)
+        .map(|_| {
+            let id = scene
+                .add_leaf(
+                    None,
+                    Transform3D::Affine(AffineTransform3D::from_uniform_scale(10.0)),
+                    LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())),
+                )
+                .unwrap();
+            scene.add_root(id).unwrap();
+            id
+        })
+        .collect();
+    (scene, ids)
+}
+
+fn grow(scene: &Scene, id: NodeId, size: f64) -> SceneEdit {
+    SceneEdit::SetLocalTransform {
+        node_id: id,
+        before: scene.node(id).unwrap().local_transform.clone(),
+        after: Transform3D::Affine(AffineTransform3D::from_uniform_scale(size)),
+    }
+}
+
+/// Sleptic scan: Fill plate then Auto prepare turned each copy, the layout
+/// no longer fit, and supports were made on overlapping parts. Turns that
+/// break the layout are dropped; turns that fit are kept.
+#[test]
+fn auto_prepare_drops_turns_that_stop_the_parts_fitting() {
+    let volume = BuildVolume::new(40.0, 26.0, 20.0);
+    let (scene, ids) = cubes(6);
+    // Six 15 mm parts cannot share a 40 x 26 plate; six 10 mm parts can.
+    let turns: Vec<_> = ids.iter().map(|&id| grow(&scene, id, 15.0)).collect();
+    let mut grown = scene.clone();
+    for &id in &ids {
+        grown
+            .set_local_transform(id, Transform3D::Affine(AffineTransform3D::from_uniform_scale(15.0)))
+            .unwrap();
+    }
+    assert!(arrange_with_gap(&grown, volume, 3.0).is_err());
+    let (edit, dropped) = orient_and_arrange(&scene, turns, volume, 3.0).unwrap();
+    assert_eq!(dropped, 6);
+    let SceneEdit::Compound(parts) = edit else { panic!() };
+    assert_eq!(parts.len(), 1, "only the layout is left");
+    // A turn that still fits is kept, ahead of the layout.
+    let (scene, ids) = cubes(2);
+    let (edit, dropped) =
+        orient_and_arrange(&scene, vec![grow(&scene, ids[0], 15.0)], volume, 3.0).unwrap();
+    assert_eq!(dropped, 0);
+    let SceneEdit::Compound(parts) = edit else { panic!() };
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(parts[0], SceneEdit::SetLocalTransform { node_id, .. } if node_id == ids[0]));
+    // Parts that do not fit even unturned are an error, not a layout.
+    let (scene, _) = cubes(6);
+    assert!(orient_and_arrange(&scene, Vec::new(), BuildVolume::new(10.0, 10.0, 20.0), 3.0).is_err());
+}
+
+#[test]
+fn auto_prepare_refills_copies_in_one_pose() {
+    let mut scene = Scene::new();
+    let part = scene.add_leaf(None, Transform3D::Affine(AffineTransform3D::from_uniform_scale(10.0)), LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh()))).unwrap();
+    scene.add_root(part).unwrap();
+    let volume = BuildVolume::new(60.0, 60.0, 60.0);
+    let (fill, _) = fill_plate(&mut scene, part, volume, 3.0, &[]).unwrap();
+    fill.apply_to_scene(&mut scene).unwrap();
+    let original = scene.clone();
+    let turn = world_edit(&scene, part, Transform3D::Affine(AffineTransform3D::from_rotation_x(0.4))).unwrap();
+    let edit = refill_prepared_copies(&scene, &[turn], volume, 3.0).unwrap();
+    fn reserve(scene: &mut Scene, edit: &SceneEdit) {
+        match edit {
+            SceneEdit::AddLeaf(record) => assert_eq!(scene.allocate_unbound_node_id(), record.node_id),
+            SceneEdit::Compound(edits) => for edit in edits { reserve(scene, edit); },
+            _ => {}
+        }
+    }
+    reserve(&mut scene, &edit);
+    edit.apply_to_scene(&mut scene).unwrap();
+    let copies = sc_print_glue::supports::fill_copies(&scene);
+    assert!(copies.len() >= 2);
+    assert_eq!(copies.len() + 1, scene.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).unwrap().len());
+    edit.inverse().apply_to_scene(&mut scene).unwrap();
+    assert_eq!(scene.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).unwrap(), original.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).unwrap());
+}
+
+/// A filled plate whose copies no longer all fit (their supports, made after
+/// the refill, take more room): Auto prepare's final arrange leaves the copies
+/// that do not fit out and lays out the rest, instead of refusing ("Objects
+/// that do not fit" on a filled plate of Benchies). A part that is not a copy
+/// is never left out: it is still refused.
+#[test]
+fn auto_prepare_layout_leaves_out_copies_that_no_longer_fit() {
+    let mut scene = Scene::new();
+    let part = scene.add_leaf(None, Transform3D::Affine(AffineTransform3D::from_uniform_scale(10.0)), LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh()))).unwrap();
+    scene.add_root(part).unwrap();
+    let roomy = BuildVolume::new(60.0, 60.0, 60.0);
+    let (fill, _) = fill_plate(&mut scene, part, roomy, 3.0, &[]).unwrap();
+    fill.apply_to_scene(&mut scene).unwrap();
+    let leaves = |s: &Scene| s.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).unwrap().len();
+    let all = leaves(&scene);
+    assert!(all >= 4, "{all} parts");
+    // A smaller plate: not every copy fits any more.
+    let tight = BuildVolume::new(30.0, 30.0, 60.0);
+    assert!(arrange_with_gap(&scene, tight, 3.0).is_err());
+    let (edit, dropped) = arrange_dropping_copies(&scene, tight, 3.0).unwrap();
+    assert!(dropped >= 1);
+    let mut laid = scene.clone();
+    edit.apply_to_scene(&mut laid).unwrap();
+    assert_eq!(leaves(&laid), all - dropped);
+    assert!(arrange_with_gap(&laid, tight, 3.0).is_ok(), "what is left fits");
+    // The part itself (not a copy) too big for the plate: refused, not dropped.
+    let tiny = BuildVolume::new(5.0, 5.0, 60.0);
+    assert!(arrange_dropping_copies(&scene, tiny, 3.0).is_err());
+}
+
+fn cube_part(scene: &mut Scene, size: f64) -> NodeId {
+    let id = scene
+        .add_leaf(None, Transform3D::Affine(AffineTransform3D::from_uniform_scale(size)), LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())))
+        .unwrap();
+    scene.add_root(id).unwrap();
+    id
+}
+
+fn reserve_ids(scene: &mut Scene, edit: &SceneEdit) {
+    match edit {
+        SceneEdit::AddLeaf(record) => assert_eq!(scene.allocate_unbound_node_id(), record.node_id),
+        SceneEdit::Compound(edits) => edits.iter().for_each(|edit| reserve_ids(scene, edit)),
+        _ => {}
+    }
+}
+
+/// Sleptic: Fill plate shows the most printable parts, its room for supports
+/// measured (the supports Auto prepare would make, never added) instead of
+/// guessed: a 10 mm cube whose supports reach 5 mm round it takes a 20 mm
+/// cell, 2 x 2 on a 60 mm plate (16 with no room).
+#[test]
+fn fill_plate_sizes_its_grid_by_the_supports_room() {
+    let volume = BuildVolume::new(60.0, 60.0, 60.0);
+    let mut bare = Scene::new();
+    let id = cube_part(&mut bare, 10.0);
+    let (_, count) = fill_plate(&mut bare.clone(), id, volume, 3.0, &[]).unwrap();
+    assert_eq!(count + 1, 16);
+    let (lo, hi) = bounds(&points(&bare, id).unwrap()).unwrap();
+    let room = [
+        DVec3::new(lo.x - 5.0, lo.y - 5.0, 0.0),
+        DVec3::new(hi.x + 5.0, lo.y - 5.0, 0.0),
+        DVec3::new(lo.x - 5.0, hi.y + 5.0, 0.0),
+        DVec3::new(hi.x + 5.0, hi.y + 5.0, 0.0),
+    ];
+    let (edit, count) = fill_plate(&mut bare, id, volume, 3.0, &room).unwrap();
+    assert_eq!(count + 1, 4);
+    edit.apply_to_scene(&mut bare).unwrap();
+    // Laid out by that room: each part's room stays clear of the others'.
+    let mut cells: Vec<(f64, f64)> = bare.roots().iter().map(|&leaf| {
+        let (a, _) = bounds(&points(&bare, leaf).unwrap()).unwrap();
+        (a.x, a.y)
+    }).collect();
+    cells.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    for pair in cells.windows(2) {
+        let (dx, dy) = ((pair[1].0 - pair[0].0).abs(), (pair[1].1 - pair[0].1).abs());
+        assert!(dx >= 23.0 - 1e-3 || dy >= 23.0 - 1e-3, "{cells:?}");
+    }
+}
+
+/// Auto prepare keeps a filled plate as it is when every part with its
+/// supports still stands on the plate a gap clear of the rest; not when two
+/// meet, nor for a plate that is not one part and its Fill plate copies.
+#[test]
+fn a_filled_plate_that_still_fits_is_kept() {
+    let volume = BuildVolume::new(60.0, 60.0, 60.0);
+    let mut scene = Scene::new();
+    let id = cube_part(&mut scene, 10.0);
+    let (edit, _) = fill_plate(&mut scene, id, volume, 3.0, &[]).unwrap();
+    edit.apply_to_scene(&mut scene).unwrap();
+    assert!(fill_layout_fits(&scene, volume, 3.0));
+    let copy = *scene.roots().last().unwrap();
+    let onto = world_edit(&scene, copy, Transform3D::Affine(AffineTransform3D::from_translation([-4.0, 0.0, 0.0]))).unwrap();
+    let mut crowded = scene.clone();
+    onto.apply_to_scene(&mut crowded).unwrap();
+    assert!(!fill_layout_fits(&crowded, volume, 3.0), "two copies 1 mm apart");
+    let (loose, _) = cubes(2);
+    assert!(!fill_layout_fits(&loose, volume, 3.0), "not a Fill plate batch");
+}
+
+/// When the copies no longer fit with their supports, the plate can be filled
+/// again from the part with its real supports: every copy takes them, and
+/// the grid is sized by part and supports together.
+#[test]
+fn a_filled_plate_refills_with_its_parts_real_supports() {
+    use sc_scene::SceneMetadata;
+    let volume = BuildVolume::new(60.0, 60.0, 60.0);
+    let mut scene = Scene::new();
+    let id = cube_part(&mut scene, 10.0);
+    let (edit, count) = fill_plate(&mut scene, id, volume, 3.0, &[]).unwrap();
+    edit.apply_to_scene(&mut scene).unwrap();
+    assert_eq!(count + 1, 16);
+    // The part's supports reach 6 mm past its side (a 2 mm post).
+    let (lo, hi) = bounds(&points(&scene, id).unwrap()).unwrap();
+    let post = scene
+        .add_leaf(
+            Some(SceneMetadata { name: None, comment: Some(format!("sc-generated-support\nowner = {}\n", id.get())) }),
+            Transform3D::Affine(AffineTransform3D::from_translation([hi.x + 5.0, (lo.y + hi.y) / 2.0, 1.0]))
+                .compose(&Transform3D::Affine(AffineTransform3D::from_uniform_scale(2.0))),
+            LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())),
+        )
+        .unwrap();
+    scene.add_root(post).unwrap();
+    let (refill, kept) = refill_with_supports(&scene, volume, 3.0).unwrap();
+    reserve_ids(&mut scene, &refill);
+    refill.apply_to_scene(&mut scene).unwrap();
+    let supports = crate::auto_support_run::support_ids(&scene);
+    let parts: Vec<NodeId> = scene
+        .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+        .unwrap()
+        .into_iter()
+        .filter(|leaf| !supports.contains(leaf))
+        .collect();
+    assert_eq!(parts.len(), kept);
+    assert!(kept < 16 && kept >= 4, "{kept}");
+    for &part in &parts {
+        assert_eq!(crate::scene_document::owned_support_ids(&scene, part).len(), 1, "every copy has the part's support");
+    }
+    assert!(fill_layout_fits(&scene, volume, 3.0));
+}
+
+/// Sleptic: on a plate filled with a supported part, the supports of the row
+/// turned a quarter showed yellow, as if left over from an edit: each copy's
+/// supports record the copy's turn. The part itself keeps its heading.
+#[test]
+fn supports_copied_into_a_turned_row_are_not_stale() {
+    use sc_scene::SceneMetadata;
+    let mut scene = Scene::new();
+    let bar = Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([60.0, 10.0, 5.0]));
+    let id = scene.add_leaf(None, bar, LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh()))).unwrap();
+    scene.add_root(id).unwrap();
+    let linear = [[60.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 5.0]];
+    let post = scene
+        .add_leaf(
+            Some(SceneMetadata {
+                name: None,
+                comment: Some(format!("sc-generated-support\nowner = {}\nowner_linear = {linear:?}\n", id.get())),
+            }),
+            Transform3D::Affine(AffineTransform3D::from_translation([20.0, 0.0, -3.0])),
+            LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())),
+        )
+        .unwrap();
+    scene.add_root(post).unwrap();
+    assert!(!crate::scene_document::support_is_stale(&scene, post));
+    let (edit, count) = fill_plate(&mut scene, id, BuildVolume::new(120.0, 120.0, 100.0), 3.0, &[]).unwrap();
+    assert!(count > 4);
+    edit.apply_to_scene(&mut scene).unwrap();
+    let linear_of = |s: &Scene, leaf| match s.world_transform_of(leaf).unwrap() {
+        Transform3D::Affine(a) => *a.linear(),
+        Transform3D::Identity => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+    assert_eq!(linear_of(&scene, id), linear, "the part keeps its heading");
+    let supports = crate::auto_support_run::support_ids(&scene);
+    let turned = scene
+        .roots()
+        .iter()
+        .filter(|leaf| !supports.contains(leaf))
+        .filter(|&&leaf| (linear_of(&scene, leaf)[0][0] - 60.0).abs() > 1e-6)
+        .count();
+    assert!(turned > 0, "a row is turned a quarter");
+    assert_eq!(supports.len(), count + 1);
+    for support in supports {
+        assert!(!crate::scene_document::support_is_stale(&scene, support), "{:?}", scene.node(support).unwrap().meta);
+    }
+}
+
+// Fill plate's turn (the Auto orient search) is worked out on its worker
+// with the support room: on the window's thread it paused the window for
+// most of a second before the worker even started. Without a window (no
+// worker to wait for) it still turns the part in place.
+#[test]
+fn fill_plate_turns_the_part_on_its_worker() {
+    let source = include_str!("viewport/controller.rs");
+    let start = source.find("pub(crate) fn fill_plate_action(").unwrap();
+    let body = &source[start..start + source[start..].find("\n    }\n").unwrap()];
+    let spawn = body.find("std::thread::spawn").expect("a worker");
+    let turn = body.rfind("fill_orientation_in(").expect("the turn");
+    assert!(turn > spawn, "the turn is worked out before the worker starts");
+    let windowless = body.find("let Some(ui) = ui else").unwrap();
+    let on_thread = body.find("self.fill_plate_orientation()").unwrap();
+    assert!(windowless < on_thread && on_thread < spawn, "only the windowless path turns in place");
 }

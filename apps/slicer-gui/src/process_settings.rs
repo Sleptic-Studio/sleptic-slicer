@@ -101,6 +101,43 @@ pub(crate) fn edit(overrides: &mut SceneOverrides, id: i32, text: &str) -> bool 
                 changed
             }
         }
+        // Variable layer detail (R282). On or off is per model, in the
+        // Variable layer height tool (R287); 0 or empty goes back to the default.
+        12 => {
+            let next = if reset || value == Some(0.0) {
+                None
+            } else {
+                let Some(v) = value.and_then(|v| PositiveFiniteMm::new(v).ok()) else {
+                    return false;
+                };
+                Some(v)
+            };
+            let changed = overrides.variable_layer_step_mm != next;
+            overrides.variable_layer_step_mm = next;
+            changed
+        }
+        13 => set!(variable_layer_min_mm, PositiveFiniteMm),
+        // Variable layer Smooth (R291, as Orca): radius in layers, 0 is none.
+        14 => {
+            let next = if reset {
+                None
+            } else {
+                let Some(v) = value.filter(|v| v.is_finite() && (0.0..=50.0).contains(v)) else {
+                    return false;
+                };
+                (v >= 0.5).then_some(v.round() as u32)
+            };
+            let changed = overrides.variable_layer_smooth_radius != next;
+            overrides.variable_layer_smooth_radius = next;
+            changed
+        }
+        // Keep min: 1 on, 0 off.
+        15 => {
+            let next = if reset { None } else { value.map(|v| v >= 0.5).filter(|&on| on) };
+            let changed = overrides.variable_layer_keep_min != next;
+            overrides.variable_layer_keep_min = next;
+            changed
+        }
         _ => false,
     }
 }
@@ -207,6 +244,42 @@ pub(crate) fn rows(
             1,
             tr!("Number of evenly spaced grayscale values, including black and white (2 to 256)."),
         ),
+        (
+            tr!("Variable layer detail"),
+            "mm",
+            overrides
+                .variable_layer_step_mm
+                .map_or(sc_print_glue::adaptive_layers::DEFAULT_STEP_MM, |v| v.value()),
+            overrides.variable_layer_step_mm.is_some(),
+            1,
+            tr!("The surface error a sloped surface may show. Smaller is finer and slower: layers thin down where surfaces are nearly flat and keep the layer height on steep walls. 0.02 is balanced, 0.007 fine, 0.033 fast."),
+        ),
+        (
+            tr!("Finest variable layer"),
+            "mm",
+            overrides
+                .variable_layer_min_mm
+                .map_or(m.layer_height_mm.value() / 5.0, |v| v.value()),
+            overrides.variable_layer_min_mm.is_some(),
+            1,
+            tr!("The thinnest layer variable layer height uses."),
+        ),
+        (
+            tr!("Smoothing radius"),
+            "",
+            f64::from(overrides.variable_layer_smooth_radius.unwrap_or(0)),
+            overrides.variable_layer_smooth_radius.is_some(),
+            2,
+            tr!("Blurs the variable layer heights over this many layers either side, so neighbouring layers change gently."),
+        ),
+        (
+            tr!("Keep min"),
+            "",
+            f64::from(u8::from(overrides.variable_layer_keep_min.unwrap_or(false))),
+            overrides.variable_layer_keep_min.is_some(),
+            2,
+            tr!("Smoothing never makes a layer thicker than the adaptive pass did."),
+        ),
     ];
     ModelRc::new(VecModel::from(
         entries
@@ -276,6 +349,10 @@ pub(crate) fn limits(c: &sc_print_profiles::PrinterConstraints, id: usize) -> (f
         9 => (0.0, 10.0, 0.01),
         10 => (-10.0, 10.0, 0.01),
         11 => (2.0, 256.0, 1.0),
+        12 => (0.001, 0.1, 0.001),
+        13 => (0.001, 1.0, 0.001),
+        14 => (0.0, 50.0, 1.0),
+        15 => (0.0, 1.0, 1.0),
         _ => (0.001, 86400.0, 0.1),
     }
 }

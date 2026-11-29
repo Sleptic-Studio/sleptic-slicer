@@ -643,6 +643,17 @@ fn a_new_build_volume_owes_a_frame_and_the_same_one_does_not() {
     assert!(controller.redraw_due_for_test());
 }
 
+/// R312: a new resin colour owes a frame at once; it used to show only
+/// after the next click (select and unselect).
+#[test]
+fn a_new_look_owes_a_frame() {
+    let controller = ViewController::for_test();
+    controller.forget_frame_for_test();
+    assert!(!controller.redraw_due_for_test());
+    controller.look_changed();
+    assert!(controller.redraw_due_for_test());
+}
+
 #[test]
 fn an_arrow_drag_stops_at_the_build_volume_wall() {
     // A 1 mm wide volume puts its +X wall at 0.5, exactly where the part's

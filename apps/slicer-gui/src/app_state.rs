@@ -254,7 +254,7 @@ fn start_preferences_worker(
     Ok((sender, SettingsWorker(Some(task))))
 }
 
-fn read_preferences(
+pub(crate) fn read_preferences(
     saved: &AppSettings,
     volume: crate::build_volume::BuildVolume,
 ) -> UserPreferences {
@@ -438,6 +438,11 @@ impl AppState {
 
     pub(crate) fn open_main_window(self: &Rc<Self>) -> Result<u64, Box<dyn Error>> {
         let ui = MainWindow::new()?;
+        // A test build named at build time (`SLEPTIC_APP_NAME=Local`) shows
+        // that name in the title bar, taskbar and wordmark.
+        if let Some(name) = option_env!("SLEPTIC_APP_NAME").filter(|n| !n.is_empty()) {
+            ui.set_brand(name.into());
+        }
         crate::theme_sync::install(&ui);
         ui.set_on_macos(cfg!(target_os = "macos"));
         let saved = self.preference_bus.current_values();

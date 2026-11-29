@@ -65,7 +65,7 @@ fn png_error(e: png::EncodingError, f: Format) -> WriterError {
 pub(crate) fn metadata(o: &WriterOptions) -> Vec<(String, String)> {
     let b = o.build_volume();
     let r = o.pixel_resolution();
-    let sc_sl1cer::profile::LayerSchedule::Uniform(s) = o.layer_schedule();
+    let s = o.layer_schedule();
     vec![
         ("slicer-version", o.slicer_version().into()),
         ("build-volume-x-mm", b.x_mm().to_string()),
@@ -76,9 +76,10 @@ pub(crate) fn metadata(o: &WriterOptions) -> Vec<(String, String)> {
         (
             "layer-schedule",
             format!(
-                "uniform layer-height-mm={} first-layer-height-mm={} total-layers={}",
-                s.layer_height().value(),
-                s.first_layer_height().value(),
+                "{} layer-height-mm={} first-layer-height-mm={} total-layers={}",
+                if matches!(s, sc_sl1cer::profile::LayerSchedule::Variable(_)) { "variable" } else { "uniform" },
+                s.nominal_height_mm(),
+                s.first_layer_height_mm(),
                 s.total_layers()
             ),
         ),

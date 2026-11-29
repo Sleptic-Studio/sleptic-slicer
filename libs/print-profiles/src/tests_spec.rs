@@ -23,7 +23,7 @@ fn every_bundled_profile_loads_roundtrips_and_resolves() {
     let root = assets();
     let printers = list_printer_ids(&root).unwrap();
     let materials = list_material_ids(&root).unwrap();
-    assert_eq!((printers.len(), materials.len()), (97, 43));
+    assert_eq!((printers.len(), materials.len()), (97, 99));
     let generic = printer();
     for id in printers {
         let p = load_printer_profile_from_library(&root, &id).unwrap();
@@ -38,6 +38,17 @@ fn every_bundled_profile_loads_roundtrips_and_resolves() {
         assert_eq!(m, toml_edit::de::from_str(&text).unwrap());
         let resolved = resolve(&generic, &m.into(), &SceneOverrides::default()).unwrap();
         assert!(resolved.material_resolved.normal_exposure_sec.value() > 0.0);
+    }
+}
+/// R282: every bundled resin has a price, so a print's cost shows without
+/// the user entering one; prices stay plausible (US dollars per litre).
+#[test]
+fn every_bundled_resin_has_a_price() {
+    let root = assets();
+    for id in list_material_ids(&root).unwrap() {
+        let m = load_material_profile_from_library(&root, &id).unwrap();
+        let price = m.defaults.price_per_liter.unwrap_or_else(|| panic!("{id} has no price_per_liter"));
+        assert!((10.0..400.0).contains(&price.value()), "{id}: {}", price.value());
     }
 }
 #[test]
@@ -888,4 +899,125 @@ fn library_messages_name_the_profile_kind() {
     fs::create_dir_all(empty.path().join("materials")).unwrap();
     fs::write(empty.path().join("materials/absent-resin.toml"), "not = [toml").unwrap();
     assert!(matches!(libraries.material_by_id(&resin_id), Err(LoadMaterialProfileByIdError::Source(_))));
+}
+
+/// R338: Anycubic resins carry Anycubic's own per-printer values (their
+/// resin user manual, 0.05 mm layers; speeds converted from mm/s), and a
+/// printer the manual does not list falls back to the generic block.
+#[test]
+fn anycubic_resins_print_with_anycubics_values_per_printer() {
+    let libraries = ProfileLibraries::new(None, vec![assets()]);
+    let config = |resin: &str, printer: &str| {
+        let (material, _) = libraries.effective_material_by_id(&resin.parse().unwrap()).unwrap();
+        let printer = libraries.load_printer_by_id(&printer.parse().unwrap()).unwrap();
+        resolve(&printer, &material, &SceneOverrides::default()).unwrap().material_resolved
+    };
+    let m7 = config("anycubic-standard", "anycubic-photon-mono-m7-pro-pwsz");
+    assert_eq!(
+        (m7.normal_exposure_sec.value(), m7.bottom_exposure_sec.value(), m7.bottom_layer_count),
+        (2.0, 25.0, 4)
+    );
+    assert_eq!((m7.lift_distance_mm.value(), m7.lift_speed_mm_min.value()), (8.0, 360.0));
+    let m3 = config("anycubic-standard", "anycubic-photon-m3-max-pm3m");
+    assert_eq!((m3.normal_exposure_sec.value(), m3.bottom_exposure_sec.value()), (3.0, 50.0));
+    let clear = config("anycubic-high-clear", "anycubic-photon-mono-m5s-pm5s");
+    assert_eq!(clear.normal_exposure_sec.value(), 4.0);
+    let elsewhere = config("anycubic-standard", "elegoo-mars-3-ctb");
+    assert_eq!(elsewhere.normal_exposure_sec.value(), 2.5, "the generic block");
+}
+
+/// R339: resins carry their makers' own per-printer values: Elegoo's resin
+/// settings, Phrozen's user guides and parameter sheet, Siraya Tech's user
+/// guides and ChiTuBox profiles, and RESIONE's rules on each printer's standard-resin settings.
+#[test]
+fn resins_print_with_their_makers_values_per_printer() {
+    let libraries = ProfileLibraries::new(None, vec![assets()]);
+    let exposure = |resin: &str, printer: &str| {
+        let (material, _) = libraries.effective_material_by_id(&resin.parse().unwrap()).unwrap();
+        let printer = libraries.load_printer_by_id(&printer.parse().unwrap()).unwrap();
+        let m = resolve(&printer, &material, &SceneOverrides::default()).unwrap().material_resolved;
+        (m.normal_exposure_sec.value(), m.bottom_exposure_sec.value())
+    };
+    // Elegoo Standard 2.0, grey: 8 s on the first Mars, 2.5-3 s on the Saturn 4 Ultra.
+    assert_eq!(exposure("elegoo-standard", "elegoo-mars-ctb").0, 8.0);
+    assert_eq!(exposure("elegoo-standard", "elegoo-saturn-4-ultra-ctb"), (2.75, 30.0));
+    // Phrozen's Onyx Impact Plus needs long exposures (27.5 +- 2.5 s on the Mini 8K).
+    assert_eq!(exposure("phrozen-onyx-impact-plus", "phrozen-sonic-mini-8k-ctb"), (27.5, 32.5));
+    // Phrozen's sheet: Rock-Black Stiff on the Mini 8K, 4.5-5 s.
+    assert_eq!(exposure("phrozen-rock-black-stiff", "phrozen-sonic-mini-8k-ctb").0, 4.75);
+    // RESIONE M68 is 0.7 x the printer's standard exposure (Anycubic Standard, 2 s, on the M7 Pro).
+    assert_eq!(exposure("resione-m68", "anycubic-photon-mono-m7-pro-pwsz"), (1.4, 30.0));
+    // Siraya Fast: their ChiTuBox profile for the Halot One, and for the first Mars.
+    assert_eq!(exposure("sirayatech-fast-abs-like-saturn4", "creality-halot-one-cxdlp"), (2.8, 35.0));
+    assert!(exposure("sirayatech-fast-abs-like-saturn4", "elegoo-mars-ctb").0 > 6.0, "an RGB-screen Mars needs long exposures");
+    // Formlabs' own profiles for low-cost printers: Grey V5 4 s, Tough 2000 8 s on the Mighty 8K.
+    assert_eq!(exposure("formlabs-standard-v5", "elegoo-mars-4-goo"), (4.0, 32.0));
+    assert_eq!(exposure("formlabs-tough-2000", "phrozen-sonic-mighty-8k-ctb").0, 8.0);
+}
+
+/// R341: a resin's settings can differ by product and colour. The variant
+/// that fits best wins (product and colour, then colour alone, then product
+/// alone), its blocks override only the fields they set, and its generic
+/// block never overrides a printer's own block.
+#[test]
+fn variants_override_by_product_and_colour() {
+    let block = |s: f64| MaterialPerPrinter {
+        normal_exposure_sec: Some(PositiveFiniteSec::new(s).unwrap()),
+        bottom_exposure_sec: Some(PositiveFiniteSec::new(30.0).unwrap()),
+        ..Default::default()
+    };
+    let exposure_only = |s: f64| MaterialPerPrinter {
+        normal_exposure_sec: Some(PositiveFiniteSec::new(s).unwrap()),
+        ..Default::default()
+    };
+    let printer: PrinterId = "elegoo-mars-4-goo".parse().unwrap();
+    let own = CalibrationTarget::from_printer(&printer);
+    let base: BTreeMap<_, _> = [(CalibrationTarget::Generic, block(2.0)), (own.clone(), block(3.0))].into();
+    let variant = |product: Option<&str>, color: Option<&str>, blocks: Vec<(CalibrationTarget, MaterialPerPrinter)>| {
+        MaterialVariant {
+            product: product.map(str::to_owned),
+            color: color.map(str::to_owned),
+            per_printer: blocks.into_iter().collect(),
+        }
+    };
+    let variants = vec![
+        variant(None, Some("Black"), vec![(own.clone(), exposure_only(5.0))]),
+        variant(Some("V2"), Some("Black"), vec![(own.clone(), exposure_only(6.0))]),
+        variant(Some("V2"), None, vec![(CalibrationTarget::Generic, exposure_only(9.0))]),
+    ];
+    let exposure_on = |product: Option<&str>, color: Option<&str>, target: &CalibrationTarget| {
+        with_variant(&base, matching_variant(&variants, product, color))[target].normal_exposure_sec.unwrap().value()
+    };
+    assert_eq!(exposure_on(Some("V2"), Some("Black"), &own), 6.0, "product and colour first");
+    assert_eq!(exposure_on(Some("V1"), Some("black"), &own), 5.0, "then the colour alone (any case)");
+    assert_eq!(exposure_on(Some("V1"), Some("Grey"), &own), 3.0, "nothing fits: the resin's own");
+    // The product's generic block changes the generic block, not the printer's own.
+    assert_eq!(exposure_on(Some("V2"), Some("Grey"), &own), 3.0);
+    assert_eq!(exposure_on(Some("V2"), Some("Grey"), &CalibrationTarget::Generic), 9.0);
+    // Only the fields a variant sets change.
+    let black = with_variant(&base, matching_variant(&variants, None, Some("Black")));
+    assert_eq!(black[&own].bottom_exposure_sec.unwrap().value(), 30.0);
+}
+
+/// R341: the bundled data: Formlabs Black V5 needs 8 s on the Mars 4 where
+/// Grey needs 4; Elegoo's black Standard 2.0 more than its grey.
+#[test]
+fn bundled_resins_print_each_colour_with_its_own_values() {
+    let libraries = ProfileLibraries::new(None, vec![assets()]);
+    let exposure = |resin: &str, printer: &str, product: &str, color: &str| {
+        let (material, _) = libraries.effective_material_by_id(&resin.parse().unwrap()).unwrap();
+        let material = material.for_variant(Some(product), Some(color));
+        let printer = libraries.load_printer_by_id(&printer.parse().unwrap()).unwrap();
+        resolve(&printer, &material, &SceneOverrides::default()).unwrap().material_resolved.normal_exposure_sec.value()
+    };
+    assert_eq!(exposure("formlabs-standard-v5", "elegoo-mars-4-goo", "Standard Resin V5", "Grey"), 4.0);
+    assert_eq!(exposure("formlabs-standard-v5", "elegoo-mars-4-goo", "Standard Resin V5", "Black"), 8.0);
+    assert_eq!(exposure("formlabs-standard-v5", "anycubic-photon-mono-2-pm3n", "Standard Resin V5", "Black"), 9.0);
+    let grey = exposure("elegoo-standard", "elegoo-saturn-4-ultra-ctb", "Standard Resin V2.0", "Grey");
+    let black = exposure("elegoo-standard", "elegoo-saturn-4-ultra-ctb", "Standard Resin V2.0", "Black");
+    assert!(black > grey, "{black} > {grey}");
+    // Siraya's Lava Black Blu has its own profile.
+    let clear = exposure("sirayatech-blu-saturn4", "elegoo-saturn-4-ultra-ctb", "Blu", "Clear V2");
+    let lava = exposure("sirayatech-blu-saturn4", "elegoo-saturn-4-ultra-ctb", "Blu Lava", "Lava Black");
+    assert_ne!(clear, lava);
 }

@@ -275,6 +275,10 @@ struct SidebarPreferences {
     /// The sidebar tab (R98).
     #[serde(default)]
     settings_tab: i32,
+    /// Auto prepare's mode (0 Functional, 1 Hybrid, 2 Artistic); files saved
+    /// before it prepare for Functional.
+    #[serde(default)]
+    prepare_mode: i32,
 }
 
 fn expanded_by_default() -> bool {
@@ -296,7 +300,8 @@ fn install_sidebar_preferences(ui: &MainWindow) {
         ui.set_material_expanded(saved.expanded[1]);
         ui.set_process_expanded(saved.expanded[2]);
         ui.set_supports_expanded(saved.supports_expanded);
-        ui.set_settings_tab(saved.settings_tab.clamp(0, 4));
+        ui.set_settings_tab(saved.settings_tab.clamp(0, 5));
+        ui.set_prepare_mode(saved.prepare_mode.clamp(0, 2));
         ui.set_export_format(saved.export_format.clamp(0, 3));
     }
     let weak = ui.as_weak();
@@ -309,6 +314,7 @@ fn install_sidebar_preferences(ui: &MainWindow) {
                 export_format: ui.get_export_format(),
                 supports_expanded: ui.get_supports_expanded(),
                 settings_tab: ui.get_settings_tab(),
+                prepare_mode: ui.get_prepare_mode(),
                 expanded: [
                     ui.get_printer_expanded(),
                     ui.get_material_expanded(),
@@ -332,6 +338,7 @@ mod sidebar_preferences_tests {
             export_format: 2,
             supports_expanded: false,
             settings_tab: 3,
+            prepare_mode: 2,
         };
         assert_eq!(
             serde_json::from_slice::<SidebarPreferences>(&serde_json::to_vec(&state).unwrap())
@@ -346,6 +353,8 @@ mod sidebar_preferences_tests {
         let old: SidebarPreferences =
             serde_json::from_str(r#"{"expanded":[true,true,true],"export_format":0}"#).unwrap();
         assert!(old.supports_expanded);
+        // And Auto prepare prepares for Functional, as it did.
+        assert_eq!(old.prepare_mode, 0);
     }
 }
 

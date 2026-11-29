@@ -65,3 +65,14 @@ fn all_plates_refuses_a_plate_number() {
         "--plate and --all-plates cannot be combined"
     );
 }
+
+#[test]
+fn variable_layers_are_off_unless_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("out.zip");
+    let plain = args(&target, &[]);
+    assert_eq!((plain.variable_layers, plain.variable_layer_min), (None, None));
+    let asked = args(&target, &["--variable-layers", "0.01", "--variable-layer-min", "0.02"]);
+    assert_eq!(asked.variable_layers.map(|v| v.value()), Some(0.01));
+    assert_eq!(asked.variable_layer_min.map(|v| v.value()), Some(0.02));
+}

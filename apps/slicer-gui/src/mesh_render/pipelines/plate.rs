@@ -79,10 +79,11 @@ const EDGE_LINE_MM: f32 = 0.5;
 /// How far icons sit above their tile, mm.
 const GLYPH_LIFT_MM: f32 = 0.03;
 /// The slab runs from z = 0 down to minus this, mm: thin and crisp (R110;
-/// a thick, softly rounded one looked unprofessional).
-const PLATE_THICKNESS_MM: f32 = 2.5;
+/// a thick, softly rounded one looked unprofessional; halved from 2.5 at
+/// the maintainer's word, R366).
+const PLATE_THICKNESS_MM: f32 = 1.25;
 /// How far the slab reaches past the build area on each side, mm.
-const PLATE_OVERHANG_MM: f32 = 5.0;
+const PLATE_OVERHANG_MM: f32 = BuildVolume::PLATE_OVERHANG_MM;
 /// Corner radius of the slab, mm.
 const PLATE_CORNER_RADIUS_MM: f32 = 10.0;
 /// The corners are superellipses |x|^4 + |y|^4 = 1 (R120): they meet the
@@ -93,8 +94,10 @@ const PLATE_CORNER_EXPONENT: f32 = 4.0;
 const PLATE_CORNER_SEGMENTS: u32 = 16;
 /// Points across the front tab.
 const TAB_SAMPLES: usize = 48;
-/// Steps along each corner of a tool tile.
-const TILE_CORNER_STEPS: u32 = 3;
+/// Steps along each corner of a tool tile. The corners are the slab's
+/// superellipse (G3), not circular arcs: a circle's curvature jumps where it
+/// meets the straight side (the maintainer: every fillet on the plate G3).
+const TILE_CORNER_STEPS: u32 = 8;
 
 pub(in crate::mesh_render) struct PlatePasses {
     pub(in crate::mesh_render) top_faces: wgpu::RenderPipeline,
@@ -152,6 +155,7 @@ impl PlatePasses {
                     depth: Some(depth),
                     samples: MSAA_SAMPLES,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    color_writes: true,
                 };
                 render_pipeline(device, &layout, recipe)
             };
@@ -317,6 +321,22 @@ impl PlateMesh {
         &mut self.top_list
     }
 
+    fn under(&mut self) -> &mut Vec<u32> {
+        &mut self.under_list
+    }
+
+    /// Adds flat triangles at height `z` to the underside list, wound
+    /// counter-clockwise seen from below.
+    fn under_triangles(&mut self, triangles: impl IntoIterator<Item = [Vec2; 3]>, z: f32) {
+        for triangle in triangles {
+            let base = self.next();
+            for p in triangle {
+                self.vertex([p.x, p.y, z], SHADE_PLATE_BOTTOM);
+            }
+            self.under_list.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+    }
+
     fn solid(&mut self) -> &mut Vec<u32> {
         &mut self.side_list
     }
@@ -352,18 +372,13 @@ fn slab_outline(half_width: f32, half_depth: f32) -> Vec<[f32; 2]> {
         (-x, -y, PI),
         (x, -y, 3.0 * FRAC_PI_2),
     ];
-    // A superellipse point: sign(c)|c|^(2/n), sign(s)|s|^(2/n).
-    let power = 2.0 / PLATE_CORNER_EXPONENT;
-    let bend = |v: f32| v.signum() * v.abs().powf(power);
     let steps = PLATE_CORNER_SEGMENTS;
     let mut outline = Vec::with_capacity(4 * (steps as usize + 1));
     for (cx, cy, start) in corners {
         for i in 0..=steps {
             let angle = start + i as f32 / steps as f32 * FRAC_PI_2;
-            outline.push([
-                cx + radius * bend(angle.cos()),
-                cy + radius * bend(angle.sin()),
-            ]);
+            let corner = superellipse(angle);
+            outline.push([cx + radius * corner.x, cy + radius * corner.y]);
         }
     }
     outline
@@ -401,6 +416,8 @@ pub(in crate::mesh_render) fn plate_mesh_for(
     let half_width = 0.5 * build_volume.width_mm() + PLATE_OVERHANG_MM;
     let half_depth = 0.5 * build_volume.depth_mm() + PLATE_OVERHANG_MM;
     let bottom = -PLATE_THICKNESS_MM;
+    // The slab keeps its plain border all round; the tool strip is its own
+    // lip off the right edge (R301, see `add_tool_lip`).
     let outline = slab_outline(half_width, half_depth);
     let n = outline.len() as u32;
     let mut g = PlateMesh::default();
@@ -475,14 +492,39 @@ pub(in crate::mesh_render) fn plate_mesh_for(
             .extend_from_slice(&[inner, next_inner, next_first, inner, next_first, last]);
     }
     // Sides: a quad per outline step, wound counter-clockwise from outside.
+    // Where the front tab and the tool lip leave the slab, its side would be
+    // a wall inside them, and the translucent underside showed it as an
+    // outline where each lip begins (the maintainer): those stretches are
+    // left out, a straight side cut where a lip starts and ends.
     // Underside: a fan from its centre, counter-clockwise from below.
+    let covered = lip_cover(build_volume, half_width, half_depth);
     for i in 0..n {
         let j = (i + 1) % n;
         let (top_i, top_j, low_i, low_j) =
             (side_top + i, side_top + j, side_bottom + i, side_bottom + j);
-        g.side_list
-            .extend_from_slice(&[top_i, low_i, low_j, top_i, low_j, top_j]);
         g.under_list.extend_from_slice(&[centre, low_j, low_i]);
+        let (a, b) = (Vec2::from(outline[i as usize]), Vec2::from(outline[j as usize]));
+        let cuts = covered.cuts(a, b);
+        if cuts.is_empty() {
+            if !covered.hides((a + b) * 0.5) {
+                g.side_list
+                    .extend_from_slice(&[top_i, low_i, low_j, top_i, low_j, top_j]);
+            }
+            continue;
+        }
+        let mut stops = vec![0.0];
+        stops.extend(cuts);
+        stops.push(1.0);
+        for pair in stops.windows(2) {
+            let (p, q) = (a.lerp(b, pair[0]), a.lerp(b, pair[1]));
+            if !covered.hides((p + q) * 0.5) {
+                g.quad(
+                    [[p.x, p.y, 0.0], [p.x, p.y, bottom], [q.x, q.y, bottom], [q.x, q.y, 0.0]],
+                    SHADE_PLATE_SIDE,
+                    PlateMesh::solid,
+                );
+            }
+        }
     }
     // The volume's edges: each bottom edge, its top edge and a post.
     for i in 0..4 {
@@ -522,6 +564,7 @@ pub(in crate::mesh_render) fn plate_mesh_for(
 
     let tab = add_edge_and_front_tab(&mut g, build_volume, -half_depth, bottom);
     add_brand(&mut g, tab);
+    add_tool_lip(&mut g, build_volume, half_width, half_depth, bottom);
     add_tiles(&mut g, build_volume, locked);
     add_tile_icons(&mut g, build_volume, number, locked, active);
     g
@@ -560,13 +603,8 @@ fn add_edge_and_front_tab(
     // The tab is as thick as the plate. Its sides leave the edge along a
     // septic smoothstep, flat in slope, curvature and its change at both
     // ends (G3 into the edge and the tab's front, R120).
-    let depth = (0.06 * build_volume.depth_mm() + 3.0).clamp(6.0, 12.0);
-    let half = (0.24 * build_volume.width_mm()).clamp(3.0 * depth + 10.0, 60.0);
-    let inner = half - 2.0 * depth;
-    let reach = |x: f32| {
-        let t = ((half - x.abs()) / (half - inner)).clamp(0.0, 1.0);
-        depth * t.powi(4) * (35.0 - 84.0 * t + 70.0 * t * t - 20.0 * t * t * t)
-    };
+    let FrontTab { depth, half, inner } = front_tab(build_volume, 0.5 * build_volume.width_mm() + PLATE_OVERHANG_MM);
+    let reach = |x: f32| depth * septic(((half - x.abs()) / (half - inner)).clamp(0.0, 1.0));
     let xs: Vec<f32> = (0..TAB_SAMPLES)
         .map(|i| -half + 2.0 * half * i as f32 / (TAB_SAMPLES - 1) as f32)
         .collect();
@@ -595,11 +633,241 @@ fn add_edge_and_front_tab(
             SHADE_PLATE_SIDE,
             solid,
         );
+        // Underside, as the tool lip's (R333): the slab's own stops at its
+        // front edge, so from below the tab was open. It runs from that
+        // edge out to the tab's, meeting the slab's underside edge to edge.
+        g.quad(
+            [[a, front, bottom], [b, front, bottom], [b, yb, bottom], [a, ya, bottom]],
+            SHADE_PLATE_BOTTOM,
+            PlateMesh::under,
+        );
     }
     TabLabel {
         centre: Vec2::new(0.0, front - 0.5 * depth),
         depth,
         room: inner,
+    }
+}
+
+/// The septic smoothstep 35t^4 - 84t^5 + 70t^6 - 20t^7: 0 at 0, 1 at 1, and
+/// its first three derivatives 0 at both ends, so a flank built on it meets
+/// a straight edge G3 (slope, curvature and curvature's change all match).
+pub(in crate::mesh_render) fn septic(t: f32) -> f32 {
+    septic_f64(f64::from(t)) as f32
+}
+
+/// [`septic`] in full precision (for the G3 test's derivatives).
+pub(in crate::mesh_render) fn septic_f64(t: f64) -> f64 {
+    t.powi(4) * (35.0 - 84.0 * t + 70.0 * t * t - 20.0 * t * t * t)
+}
+
+/// Every rounded corner on the plate (slab, tool lip ends, tool tiles): the
+/// unit superellipse |x|^4 + |y|^4 = 1 at `angle`, the point
+/// (sign(cos)|cos|^(1/2), sign(sin)|sin|^(1/2)). Near where it meets a
+/// straight side it runs as x = 1 - y^4/4, so its curvature (about 3y^2) and
+/// curvature's rate of change (about 6y) both reach zero there, as a straight
+/// line's are: G3.
+pub(in crate::mesh_render) fn superellipse(angle: f32) -> Vec2 {
+    let [x, y] = superellipse_f64(f64::from(angle));
+    Vec2::new(x as f32, y as f32)
+}
+
+/// [`superellipse`] in full precision (for the G3 test's derivatives).
+pub(in crate::mesh_render) fn superellipse_f64(angle: f64) -> [f64; 2] {
+    let bend = |v: f64| v.signum() * v.abs().powf(2.0 / f64::from(PLATE_CORNER_EXPONENT));
+    [bend(angle.cos()), bend(angle.sin())]
+}
+
+/// The front tab's size: how far it reaches out, its half width at the
+/// plate's edge, and the half width of its flat front.
+pub(in crate::mesh_render) struct FrontTab {
+    pub(in crate::mesh_render) depth: f32,
+    pub(in crate::mesh_render) half: f32,
+    pub(in crate::mesh_render) inner: f32,
+}
+
+/// The front tab for a plate whose slab is `half_width` wide each side. It
+/// stays on the slab's straight front edge: on a small plate it used to run
+/// into the rounded corners, where its flank met a curve, not a line.
+pub(in crate::mesh_render) fn front_tab(build_volume: BuildVolume, half_width: f32) -> FrontTab {
+    let depth = (0.06 * build_volume.depth_mm() + 3.0).clamp(6.0, 12.0);
+    let straight = half_width - PLATE_CORNER_RADIUS_MM.min(half_width.min(0.5 * build_volume.depth_mm() + PLATE_OVERHANG_MM));
+    let half = (0.24 * build_volume.width_mm()).clamp(3.0 * depth + 10.0, 60.0).min(straight);
+    let inner = half - (2.0 * depth).min(0.5 * half);
+    FrontTab { depth, half, inner }
+}
+
+/// Where the slab's side lies inside the front tab or the tool lip.
+pub(in crate::mesh_render) struct LipCover {
+    front: f32,
+    tab_half: f32,
+    right: f32,
+    corner: f32,
+    lip_low: f32,
+    lip_high: f32,
+}
+
+impl LipCover {
+    /// Whether a point on the slab's outline is inside a lip.
+    pub(in crate::mesh_render) fn hides(&self, p: Vec2) -> bool {
+        (p.y <= self.front + 1e-3 && p.x.abs() < self.tab_half)
+            || (p.x >= self.right - self.corner - 1e-3 && p.y > self.lip_low && p.y < self.lip_high)
+    }
+
+    /// Where along a straight side from `a` to `b` (0 to 1) a lip starts
+    /// or ends.
+    fn cuts(&self, a: Vec2, b: Vec2) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut at = |from: f32, to: f32, value: f32| {
+            if (to - from).abs() > 1e-6 {
+                let t = (value - from) / (to - from);
+                if t > 1e-4 && t < 1.0 - 1e-4 {
+                    out.push(t);
+                }
+            }
+        };
+        if (a.y - self.front).abs() < 1e-3 && (b.y - self.front).abs() < 1e-3 {
+            at(a.x, b.x, -self.tab_half);
+            at(a.x, b.x, self.tab_half);
+        }
+        if (a.x - self.right).abs() < 1e-3 && (b.x - self.right).abs() < 1e-3 {
+            at(a.y, b.y, self.lip_low);
+            at(a.y, b.y, self.lip_high);
+        }
+        out.sort_by(f32::total_cmp);
+        out
+    }
+}
+
+/// The stretches of the slab's side the front tab and the tool lip cover.
+pub(in crate::mesh_render) fn lip_cover(build_volume: BuildVolume, half_width: f32, half_depth: f32) -> LipCover {
+    let (edge, flush) = tool_lip_edge(build_volume, half_width, half_depth);
+    let low = edge.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let high = edge.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    LipCover {
+        front: -half_depth,
+        tab_half: front_tab(build_volume, half_width).half,
+        right: half_width,
+        corner: PLATE_CORNER_RADIUS_MM,
+        // A flush end covers the slab's corner as well (its notch is filled).
+        lip_low: if flush[1] { -half_depth - 1.0 } else { low },
+        lip_high: if flush[0] { half_depth + 1.0 } else { high },
+    }
+}
+
+/// The outline of the lip off the plate's right edge that carries the tool
+/// tiles (R301: a lip like the brand's instead of widening the whole right
+/// side; R303: it hugs the tiles). Its outer edge runs a tile gap past the
+/// tiles, from a tile gap above the first to one below the last, and each
+/// end eases back into the plate's edge along the front tab's septic
+/// smoothstep over about the lip's own width. An end too near the plate's
+/// corner for that is flush with the plate's back or front edge instead.
+/// Returns the outer edge from the back and whether the back and front
+/// ends are flush. `half_width`/`half_depth` are the slab's.
+pub(in crate::mesh_render) fn tool_lip_edge(build_volume: BuildVolume, half_width: f32, half_depth: f32) -> (Vec<Vec2>, [bool; 2]) {
+    use std::f32::consts::FRAC_PI_2;
+    let reach = build_volume.plate_strip_width();
+    let tiles = build_volume.plate_tile_rects();
+    let gap = BuildVolume::TILE_GAP_MM;
+    let top = tiles.iter().map(|t| t[3]).fold(f32::NEG_INFINITY, f32::max) + gap;
+    let low = tiles.iter().map(|t| t[1]).fold(f32::INFINITY, f32::min) - gap;
+    let ease = 1.2 * reach;
+    let corner = PLATE_CORNER_RADIUS_MM;
+    let flush = [(half_depth - corner) - top < 0.5 * ease, low - (-half_depth + corner) < 0.5 * ease];
+    let round = (0.5 * reach).min(6.0);
+    let arc = |centre: Vec2, from: f32, to: f32| {
+        (0..=PLATE_CORNER_SEGMENTS).map(move |i| {
+            let angle = from + (to - from) * i as f32 / PLATE_CORNER_SEGMENTS as f32;
+            centre + round * superellipse(angle)
+        })
+    };
+    let step = |t: f32| reach * septic(t);
+    let x = half_width + reach - round;
+    let mut edge: Vec<Vec2> = Vec::new();
+    if flush[0] {
+        edge.extend(arc(Vec2::new(x, half_depth - round), FRAC_PI_2, 0.0));
+    } else {
+        let length = ease.min((half_depth - corner) - top);
+        edge.extend((0..TAB_SAMPLES).map(|i| {
+            let t = i as f32 / (TAB_SAMPLES - 1) as f32;
+            Vec2::new(half_width + step(t), top + (1.0 - t) * length)
+        }));
+    }
+    if flush[1] {
+        edge.extend(arc(Vec2::new(x, -half_depth + round), 0.0, -FRAC_PI_2));
+    } else {
+        let length = ease.min(low - (-half_depth + corner));
+        edge.extend((0..TAB_SAMPLES).map(|i| {
+            let t = 1.0 - i as f32 / (TAB_SAMPLES - 1) as f32;
+            Vec2::new(half_width + step(t), low - (1.0 - t) * length)
+        }));
+    }
+    (edge, flush)
+}
+
+/// The tool lip (see `tool_lip_edge`): its top, the fill of the slab's
+/// rounded corner under a flush end, and its sides.
+fn add_tool_lip(g: &mut PlateMesh, build_volume: BuildVolume, half_width: f32, half_depth: f32, bottom: f32) {
+    use std::f32::consts::FRAC_PI_2;
+    let (edge, flush) = tool_lip_edge(build_volume, half_width, half_depth);
+    let (top, solid) = (PlateMesh::top, PlateMesh::solid);
+    // Top: from each edge step in to the slab, over its rim by half a
+    // millimetre so no seam shows.
+    let inner = half_width - 0.5;
+    for pair in edge.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        g.quad(
+            [[inner, a.y, 0.0], [inner, b.y, 0.0], [b.x, b.y, 0.0], [a.x, a.y, 0.0]],
+            SHADE_PLATE_TOP_BORDER,
+            top,
+        );
+    }
+    // The slab's rounded corner leaves a notch under a flush end: fill it
+    // with a fan from the square corner.
+    let r = PLATE_CORNER_RADIUS_MM;
+    for (side, _) in [1.0_f32, -1.0].into_iter().zip(flush).filter(|(_, f)| *f) {
+        let square = Vec2::new(half_width, side * half_depth);
+        let centre = Vec2::new(half_width - r, side * (half_depth - r));
+        let arc: Vec<Vec2> = (0..=PLATE_CORNER_SEGMENTS)
+            .map(|i| {
+                let angle = side * i as f32 / PLATE_CORNER_SEGMENTS as f32 * FRAC_PI_2;
+                centre + r * superellipse(angle)
+            })
+            .collect();
+        if side > 0.0 {
+            g.triangles(arc.windows(2).map(|p| [square, p[1], p[0]]), 0.0, SHADE_PLATE_TOP_BORDER);
+            g.under_triangles(arc.windows(2).map(|p| [square, p[0], p[1]]), bottom);
+        } else {
+            g.triangles(arc.windows(2).map(|p| [square, p[0], p[1]]), 0.0, SHADE_PLATE_TOP_BORDER);
+            g.under_triangles(arc.windows(2).map(|p| [square, p[1], p[0]]), bottom);
+        }
+    }
+    // Underside: the slab's own stops at its outline, so seen from below
+    // the lip showed bare beside it with a notch at the slab's corner
+    // (R333). It runs from the slab's straight side (meeting its underside
+    // edge to edge, as two translucent layers would show) out to the edge.
+    for pair in edge.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        g.quad(
+            [[a.x, a.y, bottom], [b.x, b.y, bottom], [half_width, b.y, bottom], [half_width, a.y, bottom]],
+            SHADE_PLATE_BOTTOM,
+            PlateMesh::under,
+        );
+    }
+    // Sides: over a flush end's notch, then the outer edge; both windings,
+    // as the front tab's.
+    let mut wall = Vec::new();
+    if flush[0] {
+        wall.push(Vec2::new(half_width - r, half_depth));
+    }
+    wall.extend(edge);
+    if flush[1] {
+        wall.push(Vec2::new(half_width - r, -half_depth));
+    }
+    for pair in wall.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        g.quad([[a.x, a.y, 0.0], [a.x, a.y, bottom], [b.x, b.y, bottom], [b.x, b.y, 0.0]], SHADE_PLATE_SIDE, solid);
+        g.quad([[b.x, b.y, 0.0], [b.x, b.y, bottom], [a.x, a.y, bottom], [a.x, a.y, 0.0]], SHADE_PLATE_SIDE, solid);
     }
 }
 
@@ -662,30 +930,24 @@ fn add_brand(g: &mut PlateMesh, tab: TabLabel) {
     g.triangles(glyphs(&model, model_origin, MODEL_SIZE * scale), 0.02, SHADE_LABEL);
 }
 
-/// The tool tiles beside the plate (see `BuildVolume::plate_tile_rects`):
+/// How far the tool tiles stand over the plate's top, mm.
+const TILE_LIFT_MM: f32 = 0.015;
+
+/// The tool tiles in the plate's strip (see `BuildVolume::plate_tile_rects`):
 /// flat rounded squares in the top face (R113), each a fan from its centre.
 /// Delete (slot 1) is red unless the plate is locked.
 fn add_tiles(g: &mut PlateMesh, build_volume: BuildVolume, locked: bool) {
-    use std::f32::consts::PI;
-    for (slot, [x0, y0, x1, y1]) in build_volume.plate_tile_rects().into_iter().enumerate() {
+    for (slot, rect) in build_volume.plate_tile_rects().into_iter().enumerate() {
         let kind = if slot == 1 && !locked {
             SHADE_PLATE_TILE_DANGER
         } else {
             SHADE_PLATE_TILE
         };
-        let r = 0.2 * (x1 - x0).min(y1 - y0);
-        let centre = g.vertex([0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.0], kind);
-        // Corner centres and starting angles, in half turns.
-        for (cx, cy, start) in [
-            (x1 - r, y1 - r, 0.0f32),
-            (x0 + r, y1 - r, 0.5),
-            (x0 + r, y0 + r, 1.0),
-            (x1 - r, y0 + r, 1.5),
-        ] {
-            for k in 0..=TILE_CORNER_STEPS {
-                let a = (start + 0.5 * k as f32 / TILE_CORNER_STEPS as f32) * PI;
-                g.vertex([cx + r * a.cos(), cy + r * a.sin(), 0.0], kind);
-            }
+        let [x0, y0, x1, y1] = rect;
+        // A hair over the plate's top, which now runs under the tiles.
+        let centre = g.vertex([0.5 * (x0 + x1), 0.5 * (y0 + y1), TILE_LIFT_MM], kind);
+        for p in tile_outline(rect) {
+            g.vertex([p.x, p.y, TILE_LIFT_MM], kind);
         }
         let ring = 4 * (TILE_CORNER_STEPS + 1);
         for k in 0..ring {
@@ -693,6 +955,24 @@ fn add_tiles(g: &mut PlateMesh, build_volume: BuildVolume, locked: bool) {
                 .extend_from_slice(&[centre, centre + 1 + k, centre + 1 + (k + 1) % ring]);
         }
     }
+}
+
+/// A tool tile's outline, counter-clockwise from its +X+Y corner: each
+/// corner a superellipse like the slab's (G3 into the straight sides),
+/// `TILE_CORNER_STEPS + 1` points each.
+pub(in crate::mesh_render) fn tile_outline([x0, y0, x1, y1]: [f32; 4]) -> Vec<Vec2> {
+    use std::f32::consts::PI;
+    let r = 0.2 * (x1 - x0).min(y1 - y0);
+    // Corner centres and starting angles, in half turns.
+    [(x1 - r, y1 - r, 0.0f32), (x0 + r, y1 - r, 0.5), (x0 + r, y0 + r, 1.0), (x1 - r, y0 + r, 1.5)]
+        .into_iter()
+        .flat_map(|(cx, cy, start)| {
+            (0..=TILE_CORNER_STEPS).map(move |k| {
+                let a = (start + 0.5 * k as f32 / TILE_CORNER_STEPS as f32) * PI;
+                Vec2::new(cx, cy) + r * superellipse(a)
+            })
+        })
+        .collect()
 }
 
 /// The plate number and the action icons as flat triangles just over their

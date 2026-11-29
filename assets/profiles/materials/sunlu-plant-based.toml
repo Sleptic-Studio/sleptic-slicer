@@ -11,6 +11,7 @@ target_layer_height_mm = 0.05
 [defaults]
 density_g_ml = 1.1
 bottom_layer_count = 5
+price_per_liter = 21.99
 support_overhang_angle_deg = 45.0
 
 [defaults.scale_compensation_pct]

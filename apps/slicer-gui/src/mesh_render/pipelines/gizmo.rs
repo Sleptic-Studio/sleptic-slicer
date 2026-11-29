@@ -49,6 +49,7 @@ impl GizmoPipeline {
                     // The resolved image has a single sample.
                     samples: 1,
                     blend: None,
+                    color_writes: true,
                 };
                 render_pipeline(device, &layout, recipe)
             };

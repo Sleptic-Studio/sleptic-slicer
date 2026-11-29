@@ -217,3 +217,35 @@ fn the_support_closeup_view_is_a_verification_input() {
     let opts = parse(&["--verify-input", "support-closeup"]).unwrap();
     assert_eq!(opts.verify_input.as_deref(), Some("support-closeup"));
 }
+
+/// Automated speed runs: a model scaled to fit the printer, prepared in a
+/// chosen mode (an automated run does not read the saved one).
+#[test]
+fn parses_scale_to_fit_and_the_prepare_mode() {
+    let options = parse(&["--scale-to-fit", "--prepare-mode", "artistic", "--auto-prepare"]).unwrap();
+    assert!(options.scale_to_fit && options.auto_prepare);
+    assert_eq!(options.prepare_mode.as_deref(), Some("artistic"));
+    assert!(!parse(&["--auto-prepare"]).unwrap().scale_to_fit);
+    assert_eq!(parse(&["--prepare-mode", "hybrid"]).unwrap().prepare_mode.as_deref(), Some("hybrid"));
+    assert!(parse(&["--prepare-mode", "fastest"]).is_err());
+    assert_eq!(parse(&["--save-project", "plate.3mf"]).unwrap().save_project, Some("plate.3mf".into()));
+    assert_eq!(parse(&["--stack-tiers", "5"]).unwrap().stack_tiers, Some(5));
+    assert!(parse(&["--stack-tiers", "1"]).is_err());
+    assert_eq!(parse(&["--arrange-gap", "3"]).unwrap().arrange_gap.as_deref(), Some("3"));
+    assert!(parse(&["--arrange-gap", "-1"]).is_err());
+}
+
+/// A scripted run sets the prepare mode and the scale before it uses the
+/// tools, as a user does: Fill plate orients in the mode toggled, and ran
+/// before `--prepare-mode` was applied (a scripted Artistic fill of a Benchy
+/// at 37.45% made 25 copies in Functional's pose; the app makes 47).
+#[test]
+fn the_mode_and_scale_are_set_before_fill_plate_and_auto_prepare() {
+    let source = include_str!("verification.rs");
+    let at = |needle: &str| source.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let mode = at("if let Some(mode) = &options.prepare_mode { ui.set_prepare_mode(");
+    let scale = at("ui.invoke_scale_to_fit_requested()");
+    for tool in ["ui.invoke_fill_plate_requested()", "ui.invoke_auto_prepare_requested()", "ui.invoke_auto_orient_requested()"] {
+        assert!(mode < at(tool) && scale < at(tool), "{tool}");
+    }
+}

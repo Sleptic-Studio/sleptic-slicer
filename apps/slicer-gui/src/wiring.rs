@@ -126,6 +126,10 @@ pub(crate) fn connect_main_window_actions(
             ctrl.printer_volume()
         });
     }
+    {
+        let ctrl = ctrl.clone();
+        crate::stack_tool::StackTool::install(ui, ctrl.scene_doc(), move || ctrl.printer_volume());
+    }
     forward!(ui, ctrl as ctrl {
         on_close_scene || ctrl.close_scene();
     });
@@ -133,6 +137,7 @@ pub(crate) fn connect_main_window_actions(
     connect_project_save_actions(ui, ctrl.clone(), prefs);
     connect_mesh_export_action(ui, ctrl.clone());
     wire_export_sliced(ui, &ctrl);
+    wire_simulation(ui, &ctrl);
     wire_export_all(ui, &ctrl);
     forward!(ui, ctrl as ctrl {
         on_undo || ctrl.undo();
@@ -167,6 +172,14 @@ fn wire_plates(ui: &MainWindow, ctrl: &Rc<ViewController>) {
         on_cube_hovered |x, y| ctrl.cube_hovered(x, y);
         on_navigation_view |index| ctrl.navigation_view(index);
         on_context_action |action| ctrl.context_action(action);
+        on_vlh_tool_opened || ctrl.vlh_refresh();
+        on_vlh_paint |z, mode| ctrl.vlh_paint(z, mode);
+        on_vlh_paint_end || ctrl.vlh_paint_end();
+        on_vlh_hover |z| ctrl.vlh_hover(z);
+        on_vlh_brush |notches| ctrl.vlh_brush(notches);
+        on_vlh_adaptive |step| ctrl.vlh_adaptive(step);
+        on_vlh_smooth |radius, keep| ctrl.vlh_smooth(radius, keep);
+        on_vlh_reset || ctrl.vlh_reset();
         on_object_visibility_toggled |index| ctrl.toggle_object_visibility(index);
         on_place_face_tool_changed || ctrl.place_face_tool_changed();
         on_arrange_requested || ctrl.layout_action(true);
@@ -218,6 +231,7 @@ fn wire_model_tools(ui: &MainWindow, ctrl: &Rc<ViewController>) {
     forward!(ui, doc as doc {
         on_add_plate_requested || doc.add_plate();
         on_plate_selected |id| doc.set_active_plate(id as u32);
+        on_use_resin_for_all_plates || doc.use_resin_for_all_plates();
     });
     forward!(ui, ctrl as ctrl {
         on_plate_thumbnails_refresh || ctrl.refresh_plate_thumbnails();
@@ -372,6 +386,7 @@ fn wire_viewport(ui: &MainWindow, ctrl: &Rc<ViewController>) {
         on_pointer_moved |x, y, m| ctrl.on_pointer_move(ScreenPoint::new(x, y), m);
         on_pointer_released |x, y, m| ctrl.on_pointer_up(ScreenPoint::new(x, y), m);
         on_pointer_left_view || ctrl.pointer_left();
+        on_viewport_look_changed || ctrl.look_changed();
         on_gizmo_toolbar |index| ctrl.on_gizmo_toolbar(index);
         on_move_tool_key || ctrl.keys_move();
         on_rotate_tool_key || ctrl.keys_rotate();
@@ -383,7 +398,6 @@ fn wire_viewport(ui: &MainWindow, ctrl: &Rc<ViewController>) {
         on_position_z_committed |text| ctrl.on_position_committed(2, text);
         on_center_on_plate_requested || ctrl.on_center_on_plate_requested();
         on_scale_to_fit_requested || ctrl.scale_to_fit_action();
-        on_drop_to_plate_requested || ctrl.on_drop_to_plate_requested();
         on_arrow_key_down |code| ctrl.gizmo_key_down(code);
         on_arrow_key_up |code| ctrl.gizmo_key_up(code);
         on_step_selection |delta| ctrl.cycle_selection(delta);
@@ -858,10 +872,10 @@ impl SlicedExportKind {
 
     /// A new file (or folder) for this export in `dir`, never one already
     /// there.
-    fn unused_target(self, dir: &Path, stem: &str) -> PathBuf {
+    fn unused_target(self, dir: &Path, stem: &str, job_extension: &str) -> PathBuf {
         use crate::send_to_printer::unique_target;
         match self {
-            Self::GcodeZip => unique_target(dir, stem, "zip"),
+            Self::GcodeZip => unique_target(dir, stem, job_extension),
             Self::ThreeMf => unique_target(dir, stem, "3mf"),
             Self::Svg => unique_target(dir, stem, "svg"),
             Self::PngLayers => unique_target(dir, &format!("{stem}_layers"), ""),
@@ -878,6 +892,24 @@ pub(crate) fn export_kind_for_format(format: i32) -> SlicedExportKind {
         3 => SlicedExportKind::Svg,
         _ => SlicedExportKind::GcodeZip,
     }
+}
+
+/// Preview > Simulation (R282).
+fn wire_simulation(ui: &MainWindow, ctrl: &Rc<ViewController>) {
+    let redraw = Rc::clone(ctrl);
+    let player = crate::simulation::Player::new(ui.as_weak(), ctrl.scene_doc(), move || redraw.layer_changed());
+    forward!(ui, player as player {
+        on_simulation_opened || player.open();
+        on_simulation_toggled || player.toggle();
+        on_simulation_closed || player.stop();
+        on_simulation_seeked |fraction| player.seek(fraction);
+    });
+    let weak = ui.as_weak();
+    ui.on_simulation_speed_picked(move |index| {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_sim_speed_index(index);
+        }
+    });
 }
 
 fn wire_export_sliced(ui: &MainWindow, ctrl: &Rc<ViewController>) {
@@ -909,9 +941,12 @@ pub(crate) async fn run_export_sliced_flow(
     // The plate as it was when the export was asked for.
     let position = plate_position(&doc);
     let stem = plate_file_stem(&doc, position);
+    // The printer's own format's extension (.goo, .pm3...) when Sleptic
+    // writes it (R282), so the dialog offers the name actually written.
+    let job_extension = crate::slice_export::job_extension(&doc);
     let target = match drive {
-        Some(dir) => Some(kind.unused_target(&dir, &stem)),
-        None => pick_sliced_target(kind, stem).await,
+        Some(dir) => Some(kind.unused_target(&dir, &stem, &job_extension)),
+        None => pick_sliced_target(kind, stem, &job_extension).await,
     };
     let Some(target) = target else {
         return;
@@ -964,26 +999,23 @@ pub(crate) async fn run_export_sliced_flow(
     let worker_target = target.clone();
     let written = on_worker_caught(move || {
         let mut options = options;
-        if let Some(mesh) = preview_scene.and_then(|s| s.merge_meshes().ok().flatten()) {
-            options = options.with_preview_mesh(&mesh);
+        if let Some(scene) = &preview_scene
+            && let Ok(with_preview) = options.clone().with_preview_scene(scene)
+        {
+            options = with_preview;
         }
         if let Some(bundle) = &project {
-            bundle.write(|_, _, _| {})
+            bundle.write(|_, _, _| {}).map(|()| worker_target.clone())
         } else if let Some(settings) = &job {
-            let prepared = crate::slice_export::build_job_export(settings, &stack, &options)?;
-            Ok(sc_sla_formats::write_gcode_zip(
-                &stack,
-                &worker_target,
-                &options,
-                &prepared,
-            )?)
+            crate::slice_export::write_job_export(settings, &stack, &worker_target, &options)
         } else {
             crate::slice_export::write_slice_export(&stack, &worker_target, kind.format(), &options)
+                .map(|()| worker_target.clone())
         }
     })
     .await;
     match written {
-        Some(Ok(())) => {
+        Some(Ok(target)) => {
             crate::hub::record_export(&doc, &target, layer_count);
             let command = crate::send_to_printer::SendSettings::load().post_export_command;
             let after = if command.trim().is_empty() {
@@ -1003,8 +1035,12 @@ pub(crate) async fn run_export_sliced_flow(
 
 /// The dialog for a sliced export, offering `<stem>` with the kind's
 /// extension.
-async fn pick_sliced_target(kind: SlicedExportKind, stem: String) -> Option<PathBuf> {
+async fn pick_sliced_target(kind: SlicedExportKind, stem: String, job_extension: &str) -> Option<PathBuf> {
     let (filter, name) = match kind {
+        SlicedExportKind::GcodeZip if job_extension != "zip" => (
+            Some((ctr!("FileDialog", "Printer files"), job_extension)),
+            format!("{stem}.{job_extension}"),
+        ),
         SlicedExportKind::GcodeZip => (
             Some((ctr!("FileDialog", "Printer job ZIP files"), "zip")),
             format!("{stem}.zip"),
@@ -1162,9 +1198,7 @@ async fn export_all_plates(doc: Rc<SceneDocument>, dialogs: Rc<MessageWindows>, 
             if let Some(bundle) = bundle {
                 bundle.write(|_, _, _| {})?;
             } else if let Some(settings) = job {
-                let prepared =
-                    crate::slice_export::build_job_export(&settings, &slice.merged, &options)?;
-                sc_sla_formats::write_gcode_zip(&slice.merged, &target, &options, &prepared)?;
+                crate::slice_export::write_job_export(&settings, &slice.merged, &target, &options)?;
             } else {
                 let kind = if format == 1 {
                     sc_sla_formats::Format::PngPerLayer

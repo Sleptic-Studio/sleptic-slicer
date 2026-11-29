@@ -64,6 +64,13 @@ fn sleptic_profile_cube_zip_round_trip_and_cli_summary() {
 ",
             "",
         );
+    // Bundled resins carry a price (R282); drop it so "unpriced" stays covered.
+    let material: String = material
+        .lines()
+        .filter(|line| !line.starts_with("price_per_liter"))
+        .map(|line| format!("{line}
+"))
+        .collect();
     fs::write(&material_path, material).unwrap();
     let result = Command::cargo_bin(BIN)
         .unwrap()

@@ -34,20 +34,84 @@ fn fixed(p: Point2D) -> Result<(i64, i64), SliceError> {
     }
     Ok((x.round() as i64, y.round() as i64))
 }
+thread_local! {
+    /// Each thread's overlay, kept from one union to the next: building its
+    /// working storage afresh for every layer of every part was a large
+    /// share of slicing (a 306-part plate unions 245,000 layers).
+    /// `reinit_with_subj` replaces the geometry and keeps only storage.
+    static OVERLAY: std::cell::RefCell<Option<Overlay<i64>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+thread_local! {
+    /// Overlays made on this thread.
+    pub(crate) static OVERLAYS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+thread_local! {
+    /// Groups unioned apart on this thread.
+    pub(crate) static GROUPED_UNIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 pub(crate) fn union(rings: Vec<ClosedRing>) -> Result<Vec<Polygon>, SliceError> {
+    let mut paths = Vec::new();
+    union_with(rings, &mut paths)
+}
+/// [`union`] building its integer paths in `paths`' storage.
+fn union_with(rings: Vec<ClosedRing>, paths: &mut Vec<Vec<IntPoint<i64>>>) -> Result<Vec<Polygon>, SliceError> {
     if rings.is_empty() {
         return Ok(vec![]);
     }
-    let mut paths = Vec::with_capacity(rings.len());
-    for r in rings {
-        let mut path = Vec::with_capacity(r.len());
+    paths.truncate(rings.len());
+    while paths.len() < rings.len() {
+        paths.push(Vec::new());
+    }
+    for (r, path) in rings.iter().zip(paths.iter_mut()) {
+        path.clear();
+        path.reserve(r.len());
         for &p in r.vertices() {
             let (x, y) = fixed(p)?;
             path.push(IntPoint::new(x, y))
         }
-        paths.push(path)
     }
-    let shapes = Overlay::<i64>::from_subj(&paths).overlay(OverlayRule::Subject, FillRule::NonZero);
+    let count = rings.len();
+    let groups = touching_groups(&paths[..count]);
+    let overlay_of = |paths: &[Vec<IntPoint<i64>>]| {
+        OVERLAY.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let overlay = match kept.as_mut() {
+                Some(overlay) => {
+                    overlay.reinit_with_subj(paths);
+                    overlay
+                }
+                None => {
+                    #[cfg(test)]
+                    OVERLAYS_MADE.with(|n| n.set(n.get() + 1));
+                    kept.insert(Overlay::<i64>::from_subj(paths))
+                }
+            };
+            overlay.overlay(OverlayRule::Subject, FillRule::NonZero)
+        })
+    };
+    let shapes = if groups.len() <= 1 {
+        overlay_of(&paths[..count])
+    } else {
+        // Rings whose boxes do not touch share no point, so each group's
+        // union is its own: unioned apart, the sweep never weighs a ring
+        // against the far side of the plate. A stacked plate's scaffold
+        // layers were ~1,400 rings (legs and their spokes) in one union.
+        #[cfg(test)]
+        GROUPED_UNIONS.with(|n| n.set(n.get() + groups.len()));
+        let mut shapes = Vec::new();
+        let mut group = Vec::new();
+        for members in &groups {
+            group.clear();
+            group.extend(members.iter().map(|&i| std::mem::take(&mut paths[i])));
+            shapes.extend(overlay_of(&group));
+            for (&i, path) in members.iter().zip(group.drain(..)) {
+                paths[i] = path;
+            }
+        }
+        shapes
+    };
     Ok(shapes
         .into_iter()
         .filter_map(|s| {
@@ -63,6 +127,53 @@ pub(crate) fn union(rings: Vec<ClosedRing>) -> Result<Vec<Polygon>, SliceError> 
         })
         .collect())
 }
+/// The rings of `paths` in groups whose bounding boxes touch, directly or
+/// through others (each group in ring order, groups in the order of their
+/// first ring).
+fn touching_groups(paths: &[Vec<IntPoint<i64>>]) -> Vec<Vec<usize>> {
+    let boxes: Vec<[i64; 4]> = paths
+        .iter()
+        .map(|p| {
+            p.iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| [b[0].min(q.x), b[1].min(q.y), b[2].max(q.x), b[3].max(q.y)])
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..paths.len()).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    order.sort_unstable_by_key(|&i| (boxes[i][0], i));
+    let mut active: Vec<usize> = Vec::new();
+    for &i in &order {
+        let b = boxes[i];
+        active.retain(|&j| boxes[j][2] >= b[0]);
+        for &j in &active {
+            let c = boxes[j];
+            if c[1] <= b[3] && b[1] <= c[3] {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri.max(rj)] = ri.min(rj);
+                }
+            }
+        }
+        active.push(i);
+    }
+    let mut slot = vec![usize::MAX; paths.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in 0..paths.len() {
+        let root = find(&mut parent, i);
+        if slot[root] == usize::MAX {
+            slot[root] = groups.len();
+            groups.push(Vec::new());
+        }
+        groups[slot[root]].push(i);
+    }
+    groups
+}
 fn passages(
     mesh: &IndexedMesh,
     faces: &[usize],
@@ -71,7 +182,22 @@ fn passages(
     limit: bool,
     tolerant: bool,
 ) -> Vec<Passage> {
-    let mut out = Vec::with_capacity(faces.len());
+    let mut out = Vec::new();
+    passages_into(&mut out, mesh, faces, z, topology, limit, tolerant);
+    out
+}
+/// [`passages`] into `out` (cleared first), its storage reused.
+fn passages_into(
+    out: &mut Vec<Passage>,
+    mesh: &IndexedMesh,
+    faces: &[usize],
+    z: f64,
+    topology: Option<&MeshTopology>,
+    limit: bool,
+    tolerant: bool,
+) {
+    out.clear();
+    out.reserve(faces.len());
     for &fi in faces {
         let face = &mesh.faces[fi];
         let ids = face.vertices.map(usize::from);
@@ -215,18 +341,142 @@ fn passages(
         }
         out.push(Passage { ends });
     }
-    out
 }
-fn strict_rings(segments: &[Passage], z: f64) -> Result<Vec<ClosedRing>, SliceError> {
-    let mut records = Vec::with_capacity(2 * segments.len());
+/// The ends that meet, end index by end index (`usize::MAX` for none), and
+/// how many ends were left without a partner. Ends meet in key order, by
+/// their order then end index within a key, paired two by two.
+#[cfg(test)]
+fn links(segments: &[Passage]) -> (Vec<usize>, usize) {
+    let mut scratch = SectionScratch::default();
+    let bad = links_into(segments, &mut scratch);
+    (scratch.links, bad)
+}
+/// One thread's section storage, kept from one layer to the next: every
+/// layer of every part took its lists fresh from the heap and gave them
+/// back, and with every core slicing the threads queued on the heap.
+#[derive(Default)]
+struct SectionScratch {
+    segments: Vec<Passage>,
+    links: Vec<usize>,
+    slots: Vec<u32>,
+    buckets: Vec<StitchBucket>,
+    extra: Vec<(u64, usize)>,
+    group: Vec<u64>,
+    seen: Vec<bool>,
+    paths: Vec<Vec<IntPoint<i64>>>,
+}
+struct StitchBucket {
+    key: u128,
+    first: u64,
+    second: u64,
+    count: usize,
+    extra: usize,
+}
+
+fn stitch_hash(key: u128) -> usize {
+    let mut x = key as u64 ^ (key >> 64) as u64;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    (x ^ (x >> 31)) as usize
+}
+
+thread_local! {
+    static SECTION: std::cell::Cell<Option<Box<SectionScratch>>> = const { std::cell::Cell::new(None) };
+}
+/// [`links`] into `scratch.links`; the ends left without a partner.
+fn links_into(segments: &[Passage], scratch: &mut SectionScratch) -> usize {
+    let ends = 2 * segments.len();
+    let links = &mut scratch.links;
+    links.clear();
+    links.resize(ends, usize::MAX);
+    let mut bad = 0;
+    // A key, order and end index packed into two integers sort in the order
+    // the tuples do (the index is unique, so the order is total either way)
+    // with far cheaper comparisons: stitching was a fifth of slicing.
+    let narrow = |v: usize| v <= u32::MAX as usize;
+    let packable = ends <= u32::MAX as usize
+        && segments.iter().all(|s| {
+            s.ends.iter().all(|e| {
+                (e.key.0 == usize::MAX || e.key.0 < u32::MAX as usize) && narrow(e.key.1) && narrow(e.key.2) && narrow(e.order)
+            })
+        });
+    if packable {
+        #[cfg(test)]
+        PACKED_STITCHES.with(|n| n.set(n.get() + 1));
+        let capacity = (ends.saturating_mul(2)).max(2).next_power_of_two();
+        scratch.slots.clear();
+        scratch.slots.resize(capacity, u32::MAX);
+        scratch.buckets.clear();
+        scratch.extra.clear();
+        for (i, s) in segments.iter().enumerate() {
+            for k in 0..2 {
+                let e = &s.ends[k];
+                let first = if e.key.0 == usize::MAX { 1u128 << 32 } else { e.key.0 as u128 };
+                let key = (first << 64) | ((e.key.1 as u128) << 32) | e.key.2 as u128;
+                let value = ((e.order as u64) << 32) | (i * 2 + k) as u64;
+                let mut slot = stitch_hash(key) & (capacity - 1);
+                loop {
+                    let index = scratch.slots[slot];
+                    if index == u32::MAX {
+                        scratch.slots[slot] = scratch.buckets.len() as u32;
+                        scratch.buckets.push(StitchBucket { key, first: value, second: 0, count: 1, extra: usize::MAX });
+                        break;
+                    }
+                    let bucket = &mut scratch.buckets[index as usize];
+                    if bucket.key == key {
+                        if bucket.count == 1 {
+                            bucket.second = value;
+                        } else {
+                            scratch.extra.push((value, bucket.extra));
+                            bucket.extra = scratch.extra.len() - 1;
+                        }
+                        bucket.count += 1;
+                        break;
+                    }
+                    slot = (slot + 1) & (capacity - 1);
+                }
+            }
+        }
+        for bucket in &scratch.buckets {
+            if bucket.count % 2 != 0 {
+                bad += bucket.count;
+            } else if bucket.count == 2 {
+                let a = bucket.first as u32 as usize;
+                let b = bucket.second as u32 as usize;
+                links[a] = b;
+                links[b] = a;
+            } else {
+                scratch.group.clear();
+                scratch.group.push(bucket.first);
+                scratch.group.push(bucket.second);
+                let mut next = bucket.extra;
+                while next != usize::MAX {
+                    let (value, following) = scratch.extra[next];
+                    scratch.group.push(value);
+                    next = following;
+                }
+                #[cfg(test)]
+                SORTED_STITCH_RECORDS.with(|n| n.set(n.get() + scratch.group.len()));
+                scratch.group.sort_unstable();
+                for pair in scratch.group.as_chunks::<2>().0 {
+                    let a = pair[0] as u32 as usize;
+                    let b = pair[1] as u32 as usize;
+                    links[a] = b;
+                    links[b] = a;
+                }
+            }
+        }
+        return bad;
+    }
+    let mut records = Vec::with_capacity(ends);
     for (i, s) in segments.iter().enumerate() {
         for k in 0..2 {
             records.push((s.ends[k].key, s.ends[k].order, i * 2 + k))
         }
     }
     records.sort_unstable();
-    let mut links = vec![usize::MAX; records.len()];
-    let mut bad = 0;
     let mut i = 0;
     while i < records.len() {
         let mut j = i + 1;
@@ -243,13 +493,53 @@ fn strict_rings(segments: &[Passage], z: f64) -> Result<Vec<ClosedRing>, SliceEr
         }
         i = j
     }
+    bad
+}
+#[cfg(test)]
+fn packed_sort_reference(segments: &[Passage]) -> (Vec<usize>, usize) {
+    let mut records = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        for (k, e) in segment.ends.iter().enumerate() {
+            let first = if e.key.0 == usize::MAX { 1u128 << 32 } else { e.key.0 as u128 };
+            let key = (first << 64) | ((e.key.1 as u128) << 32) | e.key.2 as u128;
+            records.push((key, ((e.order as u64) << 32) | (i * 2 + k) as u64));
+        }
+    }
+    records.sort_unstable();
+    let mut links = vec![usize::MAX; records.len()];
+    let mut bad = 0;
+    for group in records.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() % 2 != 0 {
+            bad += group.len();
+        } else {
+            for pair in group.as_chunks::<2>().0 {
+                let a = pair[0].1 as u32 as usize;
+                let b = pair[1].1 as u32 as usize;
+                links[a] = b;
+                links[b] = a;
+            }
+        }
+    }
+    (links, bad)
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SORTED_STITCH_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Stitches using packed ends.
+    pub(crate) static PACKED_STITCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn strict_rings(segments: &[Passage], z: f64, scratch: &mut SectionScratch) -> Result<Vec<ClosedRing>, SliceError> {
+    let bad = links_into(segments, scratch);
     if bad > 0 {
         return Err(SliceError::NonManifoldDuringStitching {
             z_mm: z,
             dangling_endpoints: bad,
         });
     }
-    let mut seen = vec![false; segments.len()];
+    let SectionScratch { links, seen, .. } = scratch;
+    let links = &*links;
+    seen.clear();
+    seen.resize(segments.len(), false);
     let mut rings = Vec::new();
     for start in 0..segments.len() {
         if seen[start] {
@@ -358,21 +648,43 @@ pub(crate) fn section(
         let (rings, d) = tolerant_rings(passages(mesh, faces, z, None, true, true))?;
         return Ok((ContourLayer::new(z, union(rings)?), d));
     }
-    let segments = passages(mesh, faces, z, topology, false, false);
-    let rings = match strict_rings(&segments, z) {
+    let mut scratch = SECTION.with(|s| s.take()).unwrap_or_default();
+    let polygons = strict_section(mesh, faces, z, topology, &mut scratch);
+    SECTION.with(|s| s.set(Some(scratch)));
+    Ok((ContourLayer::new(z, polygons?), 0))
+}
+fn strict_section(
+    mesh: &IndexedMesh,
+    faces: &[usize],
+    z: f64,
+    topology: Option<&MeshTopology>,
+    scratch: &mut SectionScratch,
+) -> Result<Vec<Polygon>, SliceError> {
+    let mut segments = std::mem::take(&mut scratch.segments);
+    passages_into(&mut segments, mesh, faces, z, topology, false, false);
+    let rings = match strict_rings(&segments, z, scratch) {
         Ok(r) => r,
-        Err(_) => strict_rings(&passages(mesh, faces, z, topology, true, false), z)?,
+        Err(_) => {
+            passages_into(&mut segments, mesh, faces, z, topology, true, false);
+            match strict_rings(&segments, z, scratch) {
+                Ok(r) => r,
+                Err(e) => {
+                    scratch.segments = segments;
+                    return Err(e);
+                }
+            }
+        }
     };
-    let polygons = if rings.len() == 1 {
+    scratch.segments = segments;
+    if rings.len() == 1 {
         let mut r = rings.into_iter().next().unwrap();
         if r.signed_area() < 0. {
             r.reverse()
         }
-        vec![Polygon::new_unchecked(r, vec![])]
+        Ok(vec![Polygon::new_unchecked(r, vec![])])
     } else {
-        union(rings)?
-    };
-    Ok((ContourLayer::new(z, polygons), 0))
+        union_with(rings, &mut scratch.paths)
+    }
 }
 
 #[cfg(test)]

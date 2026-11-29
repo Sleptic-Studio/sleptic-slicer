@@ -213,8 +213,8 @@ export component HomePage inherits Rectangle {
         VerticalLayout {
             padding: 40px; spacing: 28px; alignment: start;
             HorizontalLayout { spacing: 16px; alignment: start;
-                ActionCard { tint: 0; icon: @image-url("icons/add.svg"); title: @tr("New project"); subtitle: @tr("Start with an empty plate"); clicked => { root.new-project(); } }
-                ActionCard { tint: 0; icon: @image-url("icons/export.svg"); title: @tr("Open a file"); subtitle: @tr("A model (STL, OBJ) or a project (3MF)"); clicked => { root.open-project(); } }
+                ActionCard { tint: 3; icon: @image-url("icons/add.svg"); title: @tr("New project"); subtitle: @tr("Start with an empty plate"); clicked => { root.new-project(); } }
+                ActionCard { tint: 3; icon: @image-url("icons/export.svg"); title: @tr("Open a file"); subtitle: @tr("A model (STL, OBJ) or a project (3MF)"); clicked => { root.open-project(); } }
             }
             Text { text: @tr("Recently opened"); color: ShellTheme.text; font-size: 16px; font-weight: 600; }
             if root.recent.length == 0: Text { text: @tr("Projects and models you open appear here."); color: ShellTheme.muted; }

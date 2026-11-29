@@ -28,6 +28,30 @@ pub(crate) struct AutoSupportRun {
     subscription: RefCell<Option<crate::scene_document::Watch>>,
 }
 
+/// What Auto prepare prepares a plate for, besides the plate itself: its
+/// mode, the printer, resin, process settings, first layer and
+/// anti-aliasing. Two equal mean the same Auto prepare.
+pub(crate) fn prepare_fingerprint(document: &SceneDocument, mode: i32) -> String {
+    format!(
+        "{mode} {:?} {:?} {:?} {:?} {:?}",
+        document.chosen_printer(),
+        document.chosen_resin(),
+        *document.process_overrides.borrow(),
+        document.chosen_first_layer(),
+        document.scene_aa.get(),
+    )
+}
+
+/// Whether Auto prepare on the plate at `revision`, for `fingerprint`, would
+/// redo the last one: the plate unchanged since it, prepared for the same.
+pub(crate) fn already_prepared(
+    prepared: Option<&(Revision, String, slint::SharedString)>,
+    revision: Revision,
+    fingerprint: &str,
+) -> bool {
+    prepared.is_some_and(|(at, made_for, _)| *at == revision && made_for == fingerprint)
+}
+
 pub(crate) fn settings(ui: &MainWindow) -> Result<SupportSettings, String> {
     let number = |s: slint::SharedString| {
         s.parse::<f64>()
@@ -52,6 +76,7 @@ pub(crate) fn settings(ui: &MainWindow) -> Result<SupportSettings, String> {
         branch_angle_deg: number(ui.get_support_branch_angle_deg())?,
         lattice_raft: ui.get_support_lattice_raft(),
         skate_raft: ui.get_support_skate_raft(),
+        dimple_raft: ui.get_support_dimple_raft(),
         contact_depth_mm: number(ui.get_support_contact_depth_mm())?,
         ..SupportSettings::default()
     };
@@ -65,6 +90,7 @@ impl AutoSupportRun {
         document: Rc<SceneDocument>,
         bus: Rc<PreferenceHub>,
     ) -> Rc<Self> {
+        document.preferences.replace(Some(bus.clone()));
         let run = Rc::new(Self {
             ui: ui.as_weak(),
             document,
@@ -426,8 +452,22 @@ impl AutoSupportRun {
         if ui.get_making_supports() || ui.get_slicing() {
             return;
         }
+        // R362: a stacked plate's copies follow tier 1 as it was.
+        if self.document.stacked_tiers() > 1 {
+            ui.set_supports_error(crate::i18n::tr!("This plate is stacked in tiers: unstack it first (More, Stack tiers).").into());
+            return;
+        }
         // Auto prepare's tuned settings, once; otherwise the user's (R106).
         let tuned = self.document.auto_support_settings.borrow_mut().take();
+        // Auto prepare lays the plate out last, round each part with its
+        // real supports (the maintainer: orient, supports, then arrange, as
+        // where each part goes depends on the other two).
+        let from_prepare = tuned.is_some();
+        // Each part's own tips and shafts (R343); none for the user's settings.
+        let (tuned, parts) = match tuned {
+            Some((plate, parts)) => (Some(plate), parts),
+            None => (None, sc_print_glue::supports::PartSettings::new()),
+        };
         let settings = match tuned.map_or_else(|| settings(&ui), Ok) {
             Ok(s) => s,
             Err(e) => {
@@ -505,7 +545,9 @@ impl AutoSupportRun {
         ui.set_supports_error("".into());
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Outcome {
+                let phase = crate::slice_run::Phases::start_named("supports");
                 let source = repaired_support_source(&source);
+                phase.done("repair");
                 let (printer, resin) =
                     crate::slice_projection::load_chosen_profiles(&printer, &resin)
                         .map_err(|e| e.to_string())?;
@@ -533,11 +575,18 @@ impl AutoSupportRun {
                 ) {
                     return Err(text);
                 }
+                if let Some(text) = off_plate_text(
+                    &model_sizes(&source),
+                    [volume.x_mm(), volume.y_mm(), volume.z_mm()],
+                ) {
+                    return Err(text);
+                }
                 let (scene, structure, remaining) =
-                    sc_print_glue::supports::auto_supported_scene_analyzed_with_fallback(
-                        &source, &settings, &profile, true,
+                    sc_print_glue::supports::auto_supported_parts_analyzed_with_fallback(
+                        &source, &settings, &parts, &profile, true,
                     )
                     .map_err(|e| e.to_string())?;
+                phase.done("support pass");
                 let results =
                     sc_print_glue::supports::model_results(&scene, &structure, &settings);
                 Ok((
@@ -547,7 +596,11 @@ impl AutoSupportRun {
                     structure.columns.len(),
                     remaining.islands.len(),
                     support_result_text(&results),
-                    support_notice_text(&results),
+                    [support_notice_text(&results), plan_notice_text(structure.plan_report())]
+                        .into_iter()
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 ))
             }))
             .unwrap_or_else(|_| Err(crate::i18n::tr!("Support worker panicked").to_string()));
@@ -556,7 +609,10 @@ impl AutoSupportRun {
         let run = self.clone();
         self.timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(100),
+            // Checked often: the result is shown as soon as it is made (at
+            // 100 ms the wait was half a tenth of a second on average; the
+            // maintainer: Auto prepare as fast as PreForm).
+            Duration::from_millis(5),
             move || {
                 let outcome = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let Some(outcome) = outcome else {
@@ -575,6 +631,7 @@ impl AutoSupportRun {
                 }
                 match outcome {
                     Ok((scene, count, remaining, summary, notice)) => {
+                        let phase = crate::slice_run::Phases::start_named("supports");
                         if let Err(e) = run
                             .document
                             .apply_support_scene_scoped(&scene, &roots, selected)
@@ -582,6 +639,7 @@ impl AutoSupportRun {
                             ui.set_supports_error(apply_error_text(&e));
                             return;
                         }
+                        phase.done("apply");
                         run.lift_mm.set(settings.lift_mm);
                         if selected.is_none() {
                             *run.base.borrow_mut() =
@@ -601,6 +659,22 @@ impl AutoSupportRun {
                             ui.set_supports_error(crate::i18n::tr!(
                                 "Some islands remain; re-slice to inspect them."
                             ));
+                        }
+                        if from_prepare && selected.is_none() {
+                            run.document.prepare_layout.set(true);
+                            ui.invoke_arrange_requested();
+                            run.document.prepare_layout.set(false);
+                            phase.done("final arrange");
+                            // Turns and layout, supports and last layout: one Undo.
+                            if let Some(mark) = run.document.prepare_mark.take() {
+                                run.document.merge_history_since(mark);
+                            }
+                            // As Auto prepare left the plate.
+                            run.document.prepared.replace(Some((
+                                run.document.revision(),
+                                prepare_fingerprint(&run.document, ui.get_prepare_mode()),
+                                ui.get_plate_action_message(),
+                            )));
                         }
                     }
                     Err(e) => ui.set_supports_error(e.into()),
@@ -639,6 +713,45 @@ pub(crate) fn support_notice_text(
         )
         .to_string(),
     }
+}
+
+/// What Auto prepare's support planner wants the user to know: specks too
+/// small for a tip left unsupported, supports standing on the part where
+/// nothing else could reach, and layers that pull harder than their supports
+/// can hold in this pose. Empty when there is nothing to say (or the
+/// classic engine made the supports).
+pub(crate) fn plan_notice_text(report: Option<&sc_print_glue::supports::PlanReport>) -> String {
+    let Some(report) = report else {
+        return String::new();
+    };
+    let mut notes = Vec::new();
+    match report.too_small {
+        0 => {}
+        1 => notes.push(crate::i18n::tr!("One tiny speck is too small for a support tip and is left unsupported.").to_string()),
+        n => notes.push(
+            crate::i18n::tr!("{} tiny specks are too small for a support tip and are left unsupported.", n)
+                .to_string(),
+        ),
+    }
+    match report.on_part {
+        0 => {}
+        1 => notes.push(
+            crate::i18n::tr!("One support stands on the part, where nothing could reach from the plate.").to_string(),
+        ),
+        n => notes.push(
+            crate::i18n::tr!("{} supports stand on the part, where nothing could reach from the plate.", n)
+                .to_string(),
+        ),
+    }
+    if report.overloaded_layers > 0 {
+        notes.push(
+            crate::i18n::tr!(
+                "Some layers pull harder than their supports can hold in this pose: another orientation would print safer."
+            )
+            .to_string(),
+        );
+    }
+    notes.join(" ")
 }
 
 /// Name and world size (mm) of every model in `scene`, generated supports
@@ -720,6 +833,32 @@ pub(crate) fn too_big_text(models: &[(String, [f64; 3])], volume: [f64; 3]) -> O
     Some(
         crate::i18n::tr!(
             "{} is too big for this printer: {} x {} x {} mm on a {} x {} x {} mm build volume. Scale it down, split it, or pick a bigger printer.",
+            name,
+            size[0].round(),
+            size[1].round(),
+            size[2].round(),
+            volume[0].round(),
+            volume[1].round(),
+            volume[2].round()
+        )
+        .to_string(),
+    )
+}
+
+/// The message for a model that, as it sits, is wider, deeper or taller
+/// than the build volume, or `None` when every model fits as it sits.
+/// [`too_big_text`] lets through a model that would fit turned another way;
+/// by the time supports are made it is turned as it will print, and the
+/// supports of one hanging past the plate edge stand in mid-air (R327: a
+/// 299 mm part Auto orient could fit no way round ran its supports for over
+/// five minutes and 4 GB before anyone could see why).
+pub(crate) fn off_plate_text(models: &[(String, [f64; 3])], volume: [f64; 3]) -> Option<String> {
+    let (name, size) = models
+        .iter()
+        .find(|(_, size)| size.iter().zip(volume).any(|(side, room)| *side > room + 1e-6))?;
+    Some(
+        crate::i18n::tr!(
+            "{} does not fit the printer as it sits: {} x {} x {} mm on a {} x {} x {} mm build volume. Turn it to fit (Auto orient), scale it down or split it.",
             name,
             size[0].round(),
             size[1].round(),
@@ -1046,6 +1185,7 @@ fn apply_error_text(error: &crate::scene_document::EditRefused) -> slint::Shared
         crate::scene_document::EditRefused::Refused(err) => {
             crate::i18n::tr!("Could not apply the supports: {}", err)
         }
+        crate::scene_document::EditRefused::Stacked => stacked_text(),
     }
 }
 
@@ -1136,6 +1276,118 @@ fn painted_scene_edit(
 #[path = "tests_auto_support_run.rs"]
 mod tests;
 
+/// Auto prepare's support run for one part, worked out but never added: the
+/// room Fill plate leaves round each copy (Sleptic: Fill plate makes as many
+/// copies as Auto prepare keeps; it guessed the room with default settings,
+/// and Auto prepare's final arrange then fitted fewer). Read on the UI thread
+/// ([`SupportRoomJob::for_part`]), run on a worker ([`SupportRoomJob::run`]),
+/// with the same steps as [`AutoSupportRun::start`].
+pub(crate) struct SupportRoomJob {
+    source: Scene,
+    printer: sc_print_primitives::PrinterId,
+    resin: sc_print_primitives::MaterialId,
+    overrides: sc_print_profiles::SceneOverrides,
+    first_layer: Option<sc_print_primitives::PositiveFiniteMm>,
+    aa: sc_print_primitives::AaLevel,
+    settings: SupportSettings,
+    parts: sc_print_glue::supports::PartSettings,
+}
+
+/// What a [`SupportRoomJob`] reads from the window and the document, read on
+/// the UI thread; the job itself is then made on a worker
+/// ([`SupportRoomInputs::job`]), once Fill plate has turned the part there.
+pub(crate) struct SupportRoomInputs {
+    printer: sc_print_primitives::PrinterId,
+    resin: sc_print_primitives::MaterialId,
+    overrides: sc_print_profiles::SceneOverrides,
+    first_layer: Option<sc_print_primitives::PositiveFiniteMm>,
+    aa: sc_print_primitives::AaLevel,
+    user: SupportSettings,
+    mode: sc_print_profiles::orient::PrepareMode,
+}
+
+impl SupportRoomInputs {
+    pub(crate) fn read(document: &SceneDocument, ui: &MainWindow) -> Option<Self> {
+        let snapshot = document.preferences.borrow().as_ref().map(|bus| bus.current_values());
+        let printer = document.chosen_printer().or_else(|| snapshot.as_ref()?.default_printer.clone())?;
+        let resin = document.chosen_resin().or_else(|| snapshot.as_ref()?.default_resin.clone())?;
+        let user = settings(ui).ok()?;
+        Some(Self {
+            printer,
+            resin,
+            overrides: *document.process_overrides.borrow(),
+            first_layer: document.chosen_first_layer(),
+            aa: document.scene_aa.get().or(snapshot.map(|s| s.aa_level))?,
+            user,
+            mode: crate::layout_tools::prepare_mode(ui),
+        })
+    }
+
+    /// The job for `part` of `plate` (as Fill plate is about to copy it,
+    /// turned and in place), with Auto prepare's settings tuned to it for
+    /// the mode toggled.
+    pub(crate) fn job(self, plate: &Scene, part: sc_scene::NodeId, plate_mm2: f64) -> Option<SupportRoomJob> {
+        let mut source = plate.clone();
+        let leaves = source
+            .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+            .ok()?;
+        for id in leaves.into_iter().rev().filter(|&id| id != part) {
+            source.remove_leaf(id).ok()?;
+        }
+        let mesh = sc_scene::bake_leaf_to_world(&source, part).ok()?;
+        let (choice, parts) =
+            sc_print_glue::supports::choose_supports_for_parts_mode(&[(part, mesh)], plate_mm2, &self.user, self.mode);
+        Some(SupportRoomJob {
+            source,
+            printer: self.printer,
+            resin: self.resin,
+            overrides: self.overrides,
+            first_layer: self.first_layer,
+            aa: self.aa,
+            settings: choice.settings,
+            parts,
+        })
+    }
+}
+
+impl SupportRoomJob {
+    /// The supports' points (world, mm), raft included.
+    pub(crate) fn run(self) -> Result<Vec<glam::DVec3>, String> {
+        let source = repaired_support_source(&self.source);
+        let (printer, resin) = crate::slice_projection::load_chosen_profiles(&self.printer, &self.resin)
+            .map_err(|e| e.to_string())?;
+        let profile = sc_print_glue::slice_profile_for_selection(
+            &source,
+            &printer,
+            &resin,
+            self.overrides.layer_height_mm,
+            self.first_layer,
+            self.aa,
+            sc_sl1cer::profile::PackingMode::None,
+        )
+        .map_err(|e| e.to_string())?;
+        let profile = sc_print_glue::with_accuracy_for_selection(profile, &printer, &resin, &self.overrides);
+        let (scene, _, _) = sc_print_glue::supports::auto_supported_parts_analyzed_with_fallback(
+            &source,
+            &self.settings,
+            &self.parts,
+            &profile,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut points = Vec::new();
+        for id in support_ids(&scene) {
+            if let Ok(mesh) = sc_scene::bake_leaf_to_world(&scene, id) {
+                points.extend(mesh.vertices.iter().map(|v| {
+                    let c = v.coords();
+                    glam::DVec3::new(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]))
+                }));
+            }
+        }
+        Ok(points)
+    }
+}
+
 fn repaired_support_source(source: &Scene) -> Scene {
     let mut scene = source.clone();
     scene.repair_meshes(sc_mesh_core::indexed_mesh::RepairPasses::default_repair());
@@ -1184,4 +1436,9 @@ mod supports_printer_tests {
         let run = include_str!("auto_support_run.rs");
         assert!(run.contains(".supports_printer\n                            .replace(run.document.chosen_printer())"));
     }
+}
+
+/// Why an edit on a stacked plate was refused.
+pub(crate) fn stacked_text() -> slint::SharedString {
+    crate::i18n::tr!("This plate is stacked in tiers: unstack it first (More, Stack tiers).")
 }

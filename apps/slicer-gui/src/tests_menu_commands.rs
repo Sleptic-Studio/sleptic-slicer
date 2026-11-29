@@ -256,3 +256,27 @@ fn menus_hold_no_dead_items_and_match() {
     assert_eq!(titles(bar), titles(compact));
     assert_eq!(titles(bar).len(), 6, "File, Open Recent, Edit, View, Calibration, Help");
 }
+
+/// Dropdown entries are names only: a description in brackets after the
+/// name ("Lattice raft (least peel)") is cut off in the list, and a list
+/// under "Raft type" need not say "raft" on every entry.
+#[test]
+fn dropdown_entries_are_short_names() {
+    let main = include_str!("../ui/main-window.slint");
+    let mut checked = 0;
+    for line in main.lines().filter(|l| l.contains("ComboBox")) {
+        let Some(start) = line.find("model: [").or_else(|| line.find("model:[")) else {
+            continue;
+        };
+        let list = &line[start..line[start..].find(']').map_or(line.len(), |e| start + e)];
+        for entry in list.split("@tr(").skip(1) {
+            let text = entry.split('"').rev().nth(1).unwrap_or_default();
+            assert!(!text.contains('('), "dropdown entry with a description: {text:?}");
+            if line.contains("Raft type") {
+                assert!(!text.to_lowercase().contains("raft"), "raft type entry repeats \"raft\": {text:?}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 20, "{checked} entries checked");
+}

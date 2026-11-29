@@ -53,7 +53,13 @@ struct Support {
     geometry_stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     small: Option<bool>,
+    /// The stacking tier a support stands on, above the first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<u32>,
 }
+/// The comment line that puts a part on a stacking tier (print-glue's
+/// `scaffold::TIER_TAG`, which this crate cannot name).
+const TIER_LINE: &str = "sleptic:tier";
 #[derive(Default, Deserialize)]
 struct Contact {
     position: Option<[f32; 3]>,
@@ -141,7 +147,16 @@ pub(super) fn save(s: &Scene, p: &mut Package) -> Result<(), WriteThreeMfProject
             {
                 let raft = comment.starts_with("sc-generated-support-raft");
                 let text = comment.split_once('\n').map(|(_, v)| v).unwrap_or("");
-                let contact = toml_edit::de::from_str::<Contact>(text);
+                // A raised tier's line is not TOML: read it apart, or every
+                // support above the plate's tier was saved as neither a
+                // support nor a model and came back as a plain part
+                // (stacked Benchy, 2026-11-28: 808 false overlaps on reopen).
+                let tier = text.lines().find_map(|l| {
+                    l.trim().strip_prefix(TIER_LINE).and_then(|t| t.trim().parse::<u32>().ok())
+                });
+                let text: Vec<&str> =
+                    text.lines().filter(|l| !l.trim().starts_with(TIER_LINE)).collect();
+                let contact = toml_edit::de::from_str::<Contact>(&text.join("\n"));
                 if raft || contact.is_ok() {
                     let c = contact.unwrap_or_default();
                     if raft || (c.position.is_some() && c.normal.is_some()) {
@@ -158,6 +173,7 @@ pub(super) fn save(s: &Scene, p: &mut Package) -> Result<(), WriteThreeMfProject
                             owner_linear: c.owner_linear,
                             geometry_stale: comment.lines().any(|l| l == "geometry_stale = true"),
                             small: c.small,
+                            tier,
                         });
                     }
                 }
@@ -354,6 +370,9 @@ pub(super) fn restore(s: &mut Scene, p: &Package) {
                 .filter(|v| v.iter().flatten().all(|v| v.is_finite()))
             {
                 lines.push(format!("owner_linear = {v:?}"));
+            }
+            if let Some(t) = c.tier.filter(|&t| t > 1) {
+                lines.push(format!("{TIER_LINE} {t}"));
             }
             meta(s, id, Some(c.object_name), Some(lines.join("\n")));
         }

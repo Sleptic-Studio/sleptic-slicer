@@ -149,8 +149,8 @@ pub fn write_scene_slices(
         rel_type: START.into(),
         target: "/3D/3dmodel.model".into(),
     });
-    if let Some(mesh) = scene.merge_meshes().map_err(WriterError::SceneBakeFailed)? {
-        let rgb = sc_mesh_formats::preview::render_mesh(&mesh, 256, 256, [242; 3]);
+    // Drawn part by part, not merged (a 306-part stack: gigabytes).
+    if let Some(rgb) = sc_mesh_formats::preview::render_scene(scene, 256, 256, [242; 3]).map_err(WriterError::SceneBakeFailed)? {
         let mut bytes = vec![];
         crate::debug::png::encode(&mut bytes, 256, 256, true, &rgb, vec![], Format::ThreeMf)?;
         package.add_part(part("/Metadata/thumbnail.png")?, "image/png", bytes)?;

@@ -29,10 +29,13 @@ fn the_embedded_frames_keep_the_application_mark_and_transparency() {
     let image = selected_image(ICON_BYTES).unwrap();
     assert_eq!((image.width(), image.height()), (256, 256));
     let pixel = |x: usize, y: usize| &image.rgba_data()[(y * 256 + x) * 4..(y * 256 + x + 1) * 4];
+    // R293: the sand castle on its dark rounded square; outside the
+    // square's corners the icon is transparent.
     assert_eq!(pixel(0, 0)[3], 0);
-    assert!(pixel(128, 40)[2] > pixel(128, 40)[0]);
-    assert!(pixel(128, 40)[3] > 240);
-    assert_eq!(pixel(128, 85)[3], 0);
+    let crown = pixel(128, 55);
+    assert!(crown[0] > 200 && crown[1] < 80 && crown[3] > 240, "the red top tower: {crown:?}");
+    let square = pixel(40, 128);
+    assert!(square[0] < 70 && square[3] > 240, "the dark square: {square:?}");
     assert!(app_icon().is_some());
 }
 

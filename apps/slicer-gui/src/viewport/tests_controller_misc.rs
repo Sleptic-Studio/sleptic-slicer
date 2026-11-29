@@ -52,9 +52,12 @@ fn support_summary_identifies_the_selected_raft() {
     choice.lattice = true;
     choice.raft_share = 0.083;
     let summary = support_choice_text(&choice);
-    for fragment in ["mm tips", "lattice raft", "8%"] {
+    // Auto prepare's planner sizes tips part by part: the summary names the
+    // mode and what the plate shares.
+    for fragment in ["Functional", "mm shafts", "lattice raft", "8%"] {
         assert!(summary.contains(fragment), "{summary}");
     }
+    assert!(!summary.contains("mm tips"), "{summary}");
 }
 
 #[test]

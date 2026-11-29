@@ -102,10 +102,21 @@ pub fn slice_input_fingerprint(
         feed.u32s(mesh.faces.iter().flat_map(|face| face.vertices.map(|index| index.get())));
         feed.placement(scene.world_transform_of(part).map_err(Lookup)?);
     }
-    let LayerSchedule::Uniform(layers) = schedule;
-    feed.0.update([0u8]); // the uniform kind
-    feed.f64s([layers.layer_height().value(), layers.first_layer_height().value()]);
-    feed.u32s([layers.total_layers().get()]);
+    match schedule {
+        LayerSchedule::Uniform(layers) => {
+            feed.0.update([0u8]); // the uniform kind
+            feed.f64s([layers.layer_height().value(), layers.first_layer_height().value()]);
+            feed.u32s([layers.total_layers().get()]);
+        }
+        LayerSchedule::Variable(layers) => {
+            feed.0.update([1u8]); // variable layers (R282): every top counts
+            feed.f64s([layers.nominal().value()]);
+            feed.u32s([layers.tops_nm().len() as u32]);
+            for &top in layers.tops_nm() {
+                feed.0.update(top.to_le_bytes());
+            }
+        }
+    }
     Ok(SliceInputFingerprint(feed.0.finalize().into()))
 }
 /// Saved slices are kept only when `stored_token` is exactly the key the

@@ -39,7 +39,9 @@ impl std::fmt::Display for SliceMappingError {
 impl std::error::Error for SliceMappingError {}
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlateSlices {
-    pub contours: ContourStack,
+    /// Shared with the slice it was made from: a stacked plate's contours
+    /// run to gigabytes, and saving (or a recovery snapshot) copied them.
+    pub contours: std::sync::Arc<ContourStack>,
     pub slab_tops: Vec<f64>,
 }
 fn bits(p: &Point2D) -> (u64, u64) {

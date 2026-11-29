@@ -668,7 +668,9 @@ fn progress_and_mid_slice_cancellation_contract() {
     let mut reports = reports.into_inner().unwrap();
     assert!(reports.iter().all(|p| p.total == 8));
     reports.sort_by_key(|p| p.completed);
-    assert_eq!(reports.iter().map(|p| p.completed).collect::<Vec<_>>(), (1..=8).collect::<Vec<_>>());
+    let counts: Vec<u32> = reports.iter().map(|p| p.completed).collect();
+    assert!(counts.windows(2).all(|w| w[0] < w[1]), "a count reported twice: {counts:?}");
+    assert_eq!(counts.last(), Some(&8));
 
     let token = CancelToken::new();
     let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -761,3 +763,147 @@ fn an_eighth_inch_step_with_twentieth_millimetre_layers() {
         assert!(expected.contains(&area), "layer {index}: area {area}");
     }
 }
+
+/// R327: leaves are sliced in parallel. The result still lists them in
+/// scene order, each exactly as slicing that leaf alone gives it.
+#[test]
+fn leaves_sliced_together_come_back_in_order_as_sliced_alone() {
+    use sc_mesh_core::transform::{AffineTransform3D, Transform3D};
+    use sc_scene::{LeafPayload, Scene};
+    let mut scene = Scene::new();
+    for k in 0..12 {
+        let leaf = scene
+            .add_leaf(
+                None,
+                Transform3D::Affine(AffineTransform3D::from_translation([
+                    0.6 + 0.25 * f64::from(k),
+                    1.5,
+                    0.5 + 0.05 * f64::from(k),
+                ]))
+                .compose(&Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([0.2, 0.2, 1.0]))),
+                LeafPayload::Mesh(std::sync::Arc::new(sc_mesh_fixtures::unit_cube_mesh())),
+            )
+            .unwrap();
+        scene.add_root(leaf).unwrap();
+    }
+    let together = slice_scene(&scene, &profile(16)).unwrap();
+    let ids = sliceable_leaves(&scene).unwrap();
+    assert_eq!(together.iter().map(|l| l.leaf()).collect::<Vec<_>>(), ids);
+    for (sliced, &id) in together.iter().zip(&ids) {
+        assert_eq!(sliced.stack(), &slice_leaf(&scene, id, &profile(16)).unwrap());
+    }
+}
+
+// Copies of one part (the same mesh, placed differently) have the same
+// faces: their checks and topology are made once, a mirrored copy's (its
+// faces wound the other way) once more, and every copy is sliced exactly
+// as it is alone.
+#[test]
+fn copies_of_one_mesh_check_their_faces_once() {
+    use sc_mesh_core::transform::{AffineTransform3D, Transform3D};
+    use sc_scene::{LeafPayload, Scene};
+    let cube = std::sync::Arc::new(sc_mesh_fixtures::unit_cube_mesh());
+    let other = std::sync::Arc::new(sc_mesh_fixtures::unit_cube_mesh());
+    let mut scene = Scene::new();
+    let root = scene.add_group(None, Transform3D::Identity);
+    scene.add_root(root).unwrap();
+    let place = |x: f64, mirror: bool| {
+        let mut t = AffineTransform3D::from_translation([x, 0.5, 0.5]);
+        if mirror {
+            t = t.compose(&AffineTransform3D::from_non_uniform_scale([-1.0, 1.0, 1.0]));
+        }
+        Transform3D::Affine(t)
+    };
+    for (mesh, x, mirror) in [(&cube, 0.5, false), (&cube, 1.7, false), (&cube, 2.9, true), (&other, 3.4, false)] {
+        let leaf = scene.add_leaf(None, place(x, mirror), LeafPayload::Mesh(mesh.clone())).unwrap();
+        scene.add_child(root, leaf).unwrap();
+    }
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let (leaves, checks) = pool.install(|| {
+        FACE_CHECKS.with(|n| n.set(0));
+        SCRATCHES_MADE.with(|n| n.set(0));
+        let leaves = slice_scene(&scene, &profile(8)).unwrap();
+        // One thread slices the parts one after another in one scratch.
+        assert_eq!(SCRATCHES_MADE.with(|n| n.get()), 1, "each part took fresh working storage");
+        (leaves, FACE_CHECKS.with(|n| n.get()))
+    });
+    assert_eq!(checks, 3, "faces checked {checks} times for 4 leaves of 2 meshes, one copy mirrored");
+    assert_eq!(leaves.len(), 4);
+    for leaf in &leaves {
+        assert!(!leaf.tolerant());
+        let alone = slice_leaf(&scene, leaf.leaf(), &profile(8)).unwrap();
+        assert_eq!(leaf.stack(), &alone, "a copy sliced differently than alone");
+        assert!(leaf.stack().layers().iter().all(|l| l.polygons().len() == 1));
+    }
+}
+
+// A part a few layers tall in a tall print is sliced on its own layers
+// only: the empty ones below and above are made directly and counted at
+// once (a 306-part stack ran 12 million layer jobs, nearly all empty, each
+// on one shared counter). Its stack and the progress total are as before.
+#[test]
+fn a_short_part_in_a_tall_print_is_sliced_on_its_own_layers() {
+    let mut mesh = sc_mesh_fixtures::unit_cube_mesh();
+    for v in &mut mesh.vertices {
+        let [x, y, z] = v.coords();
+        // 0.3 mm tall, from z 1.0: layers 10 to 12 of 40.
+        *v = sc_mesh_core::Vertex::new([x + 0.5, y + 0.5, 1.0 + (z + 0.5) * 0.3]);
+    }
+    let scene = sc_scene::Scene::from(mesh);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let last = std::sync::atomic::AtomicU32::new(0);
+    let SliceOutcome::Completed(leaves) = slice_scene_with_fallback(
+        &scene,
+        &profile(40),
+        &CancelToken::new(),
+        |p| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            last.fetch_max(p.completed, std::sync::atomic::Ordering::Relaxed);
+        },
+        false,
+    )
+    .unwrap() else {
+        panic!("sliced")
+    };
+    let layers = leaves[0].stack().layers();
+    assert_eq!(layers.len(), 40);
+    let lit: Vec<usize> = (0..40).filter(|&i| !layers[i].polygons().is_empty()).collect();
+    assert_eq!(lit, vec![10, 11, 12]);
+    for (i, layer) in layers.iter().enumerate() {
+        assert_eq!(layer.z_mm(), profile(40).schedule().iter_z().nth(i).unwrap());
+    }
+    assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), 40);
+    let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(calls <= 6, "{calls} progress reports for a part 3 layers tall");
+}
+
+// A thread keeps its rasterizing storage from one layer to the next (each
+// layer's was fresh from the heap, and with every core rasterizing the
+// threads queued on it), and a raster handed back gives its runs' storage
+// to the next one; every layer is the raster it was.
+#[test]
+fn rasterizing_reuses_the_threads_storage() {
+    use crate::raster::scanline::SCRATCH_MADE;
+    let map = PixelMap::new(
+        PositiveFiniteMm::new(40.).unwrap(),
+        PositiveFiniteMm::new(40.).unwrap(),
+        PixelResolution::new(40, 40).unwrap(),
+        Mirror::default(),
+    );
+    let big = ContourLayer::new(0.1, vec![Polygon::new(rectangle(-15., -15., 15., 15.), vec![]).unwrap()]);
+    let small = ContourLayer::new(0.2, vec![Polygon::new(rectangle(-2., -3., 4., 1.), vec![]).unwrap()]);
+    std::thread::spawn(move || {
+        let first = [rasterize_layer(&big, &map, AaLevel::Off, 0.0), rasterize_layer(&small, &map, AaLevel::X4, 0.0)];
+        assert_eq!(SCRATCH_MADE.with(|n| n.get()), 1, "a layer made its storage again");
+        for raster in first.iter().cloned() {
+            raster::recycle(raster);
+        }
+        let again = [rasterize_layer(&big, &map, AaLevel::Off, 0.0), rasterize_layer(&small, &map, AaLevel::X4, 0.0)];
+        assert_eq!(pixels(&first[0]), pixels(&again[0]));
+        assert_eq!(pixels(&first[1]), pixels(&again[1]));
+        assert_eq!(first[0].runs(), again[0].runs());
+    })
+    .join()
+    .unwrap();
+}
+

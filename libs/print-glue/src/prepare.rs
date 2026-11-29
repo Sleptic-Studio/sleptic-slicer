@@ -111,7 +111,9 @@ pub fn slice_profile_for_scene(
     aa_level: AaLevel,
     packing_mode: PackingMode,
 ) -> Result<SliceProfile, UnsliceableScene> {
-    let Some(extent) = scene.aabb().map_err(UnsliceableScene::Aabb)? else {
+    // The real vertices, not each part's box rotated: a tilted part's
+    // rotated box reaches above it and left layers that cure nothing.
+    let Some(extent) = scene.tight_aabb().map_err(UnsliceableScene::Aabb)? else {
         return Err(UnsliceableScene::NoGeometry);
     };
     let [_, _, highest] = extent.max().coords();

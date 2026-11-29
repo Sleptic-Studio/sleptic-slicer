@@ -61,6 +61,12 @@ impl RleRunAccumulator {
         RleRunAccumulator::default()
     }
 
+    /// An empty accumulator writing into `runs`' storage.
+    pub fn reusing(mut runs: Vec<RleRun>) -> RleRunAccumulator {
+        runs.clear();
+        RleRunAccumulator { runs }
+    }
+
     /// Adds `length` pixels of grey `value`.
     pub fn push(&mut self, value: u8, length: u32) {
         let mut left = length;

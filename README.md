@@ -16,7 +16,7 @@ orients them, generates supports, slices them into layers and exports a job
 your printer can run. It is built to be clear for newcomers and complete for
 experienced resin printers.
 
-> **Status:** beta (0.5.0). Windows is the platform it is built and tested
+> **Status:** beta (0.6.0). Windows is the platform it is built and tested
 > on today; expect rough edges and please report them.
 
 ## About Sleptic

@@ -180,7 +180,10 @@ fn support_settings_parser() -> impl Parser<SupportSettings> {
     let b5 = long("support-solid-raft").help("Solid raft").switch();
     let b6 = long("support-skate-raft").help("Skate raft (default: false)").switch();
     let b7 = long("support-no-raft").help("Disable raft (default: false)").switch();
-    let g4 = construct!(b1, b2, b3, b4, b5, b6, b7);
+    let b8 = long("support-dimple-raft")
+        .help("Dimple raft: solid on top, square contacts between vented grooves (default: false)")
+        .switch();
+    let g4 = construct!(b1, b2, b3, b4, b5, b6, b7, b8);
 
     construct!(g1, g2, g3, g4)
         .map(|(a, b, c, d)| {
@@ -207,6 +210,7 @@ fn support_settings_parser() -> impl Parser<SupportSettings> {
             s.lattice_raft = d.3 && !d.4;
             s.skate_raft = d.5;
             s.raft = !d.6;
+            s.dimple_raft = d.7 && !d.3;
             s
         })
         .parse(|s| s.validate().map(|()| s).map_err(|e| e.to_string()))
@@ -234,7 +238,15 @@ fn slice_parser() -> impl Parser<Command> {
         let name = match s.as_str() { "0" => "off", "2" => "x2", "4" => "x4", "8" => "x8", _ => &s };
         name.parse::<AaLevel>()
     }).fallback(AaLevel::Off);
-    let layers = construct!(layer_height, first_layer_height, aa);
+    let variable_layers = long("variable-layers")
+        .help("Variable layer height: the surface error a sloped surface may show, mm (0.02 balanced; off unless given)")
+        .argument::<PositiveFiniteMm>("MM")
+        .optional();
+    let variable_layer_min = long("variable-layer-min")
+        .help("The thinnest variable layer, mm (default a fifth of the layer height)")
+        .argument::<PositiveFiniteMm>("MM")
+        .optional();
+    let layers = construct!(layer_height, first_layer_height, aa, variable_layers, variable_layer_min);
 
     let verbose = short('v').long("verbose").help("Detailed diagnostics").switch();
     let enable_repair = long("repair").help("Enable repair").req_flag(true);
@@ -272,6 +284,8 @@ fn slice_parser() -> impl Parser<Command> {
             layer_height: ly.0,
             first_layer_height: ly.1,
             aa: ly.2,
+            variable_layers: ly.3,
+            variable_layer_min: ly.4,
             verbose: dg.0,
             no_auto_place: pl.2,
             repair: dg.1,

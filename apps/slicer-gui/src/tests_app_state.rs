@@ -594,3 +594,16 @@ fn queued_load_keeps_its_slot_when_a_recent_file_listener_closes_the_window() {
     assert!(app.main_windows.borrow().is_empty());
     assert_eq!(pending.take(), Some(path));
 }
+
+/// A test build named at build time ("Local") says so in its title, so it
+/// is never mistaken for the real app; the real app keeps its name.
+#[test]
+fn a_named_test_build_shows_its_name_in_the_title() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = MainWindow::new().unwrap();
+    assert_eq!(window.get_shown_title().as_str(), "Sleptic Slicer");
+    window.set_brand("Local".into());
+    assert_eq!(window.get_shown_title().as_str(), "Local Slicer");
+    window.set_project_title("goblin.3mf".into());
+    assert_eq!(window.get_shown_title().as_str(), "goblin.3mf - Local Slicer");
+}

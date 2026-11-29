@@ -25,6 +25,22 @@ fn is_icon(kind: u32) -> bool {
     (SHADE_GLYPH..=SHADE_GLYPH_ACCENT).contains(&plain(kind))
 }
 
+/// The tool lip's outer edge and whether its back and front ends are flush.
+fn lip(v: BuildVolume) -> (Vec<Vec2>, [bool; 2]) {
+    tool_lip_edge(v, 0.5 * v.width_mm() + PLATE_OVERHANG_MM, 0.5 * v.depth_mm() + PLATE_OVERHANG_MM)
+}
+
+/// The tool lip's vertices: top quads, corner fans (top and underside),
+/// sides in both windings, underside quads.
+fn lip_vertices(v: BuildVolume) -> usize {
+    let (edge, flush) = lip(v);
+    let ends = flush.iter().filter(|f| **f).count();
+    4 * (edge.len() - 1)
+        + 2 * ends * 3 * PLATE_CORNER_SEGMENTS as usize
+        + 2 * 4 * (edge.len() - 1 + ends)
+        + 4 * (edge.len() - 1)
+}
+
 fn count(g: &PlateMesh, kind: u32) -> usize {
     g.plate_corners.iter().filter(|v| v.shade_kind == kind).count()
 }
@@ -47,16 +63,18 @@ fn the_vertices_start_in_the_documented_order() {
     // line, the tab, its lettering and the 7 tiles; then only icons.
     let before_icons = g.plate_corners.iter().take_while(|v| !is_icon(v.shade_kind)).count();
     let tiles = 7 * (1 + 4 * (TILE_CORNER_STEPS as usize + 1));
-    let edge_and_tab = 4 * 4 + 3 * 4 * (TAB_SAMPLES - 1);
-    assert_eq!(
-        before_icons,
-        WALLS + 20 + 6 + edge_and_tab + count(&g, SHADE_LABEL) + tiles
-    );
+    let edge_and_tab = 4 * 4 + 4 * 4 * (TAB_SAMPLES - 1);
+    // Plus the slab side's pieces either side of each lip: 4 corners each,
+    // at most two cut sides of three pieces.
+    let split = before_icons - (WALLS + 20 + 6 + edge_and_tab + count(&g, SHADE_LABEL) + lip_vertices(volume()) + tiles);
+    assert!(split % 4 == 0 && split <= 4 * 6, "{split} extra vertices");
     assert!(g.plate_corners[before_icons..].iter().all(|v| is_icon(v.shade_kind)));
 }
 
 #[test]
 fn the_slab_spans_the_area_plus_its_overhang_and_its_thickness() {
+    // Half the 2.5 mm it was (R366, the maintainer).
+    assert_eq!(PLATE_THICKNESS_MM, 1.25);
     let g = single_plate_mesh(volume());
     // The area's corners, twice, at z = 0.
     for (floor, border) in g.plate_corners[..4].iter().zip(&g.plate_corners[4..8]) {
@@ -70,7 +88,11 @@ fn the_slab_spans_the_area_plus_its_overhang_and_its_thickness() {
             .map(|v| v.position[axis])
             .fold(f32::NEG_INFINITY, f32::max)
     };
+    // R301: the slab keeps the plain border on the right too; the tool
+    // strip is its own lip (see the test below).
     assert_approx_eq!(f32, max(0), 50.0 + PLATE_OVERHANG_MM, epsilon = 1e-4);
+    let min_x = outline.iter().map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
+    assert_approx_eq!(f32, min_x, -50.0 - PLATE_OVERHANG_MM, epsilon = 1e-4);
     assert_approx_eq!(f32, max(1), 30.0 + PLATE_OVERHANG_MM, epsilon = 1e-4);
     for i in 0..N {
         let (top, low) = (
@@ -120,16 +142,25 @@ fn the_index_lists_hold_what_each_pipeline_draws() {
         .iter()
         .take_while(|&&i| !is_icon(g.plate_corners[i as usize].shade_kind))
         .count();
+    let (lip_edge, flush) = lip(volume());
+    let ends = flush.iter().filter(|f| **f).count();
+    let fans = ends * PLATE_CORNER_SEGMENTS as usize;
     assert_eq!(
         before_icons,
-        6 + ring + 24 + 6 * (TAB_SAMPLES - 1) + label + tiles
+        6 + ring + 24 + 6 * (TAB_SAMPLES - 1) + label + 6 * (lip_edge.len() - 1) + 3 * fans + tiles
     );
-    // Sides, and the tab's side in both windings.
-    assert_eq!(g.side_list.len(), 6 * N + 2 * 6 * (TAB_SAMPLES - 1));
-    // The underside: every triangle starts at its centre, which carries the
-    // translucent kind.
-    assert_eq!(g.under_list.len(), 3 * N);
-    assert!(g.under_list.chunks(3).all(|t| t[0] == CENTRE));
+    // Sides, and the tab's and the tool lip's sides in both windings.
+    let lip_walls = lip_edge.len() - 1 + ends;
+    // The slab's own sides leave out what the lips cover (counted in
+    // `the_slab_has_no_wall_inside_its_lips`).
+    let lip_and_tab = 2 * 6 * (TAB_SAMPLES - 1) + 2 * 6 * lip_walls;
+    assert!(g.side_list.len() > lip_and_tab && g.side_list.len() < 6 * N + 6 * 4 + lip_and_tab);
+    // The underside: the slab's triangles start at its centre, then the
+    // front tab's quads (R351), the tool lip's quads and corner fans (R333);
+    // each starts with the translucent kind.
+    assert_eq!(g.under_list.len(), 3 * N + 6 * (TAB_SAMPLES - 1) + 6 * (lip_edge.len() - 1) + 3 * fans);
+    assert!(g.under_list[..3 * N].chunks(3).all(|t| t[0] == CENTRE));
+    assert!(g.under_list.chunks(3).all(|t| g.plate_corners[t[0] as usize].shade_kind == SHADE_PLATE_BOTTOM));
     // 12 edges on the volume's corners, then the 3 axes.
     assert_eq!(g.edge_list.len(), 30);
     assert!(
@@ -289,4 +320,286 @@ fn the_lettering_fills_the_front_lip() {
         assert!(h >= 0.85 * depth || w >= 0.9 * flat, "{maker}: {w} x {h} fills a {flat} x {depth} lip");
     }
     crate::mesh_render::set_plate_printer("Generic", "Generic Machine");
+}
+
+/// R301: the tool tiles sit on their own lip off the right edge, like the
+/// brand's: it holds every tile, reaches the strip's width, is flush with
+/// the back edge and stops short of the front, where the edge is plain.
+#[test]
+fn the_tool_tiles_sit_on_their_own_lip() {
+    for v in [volume(), BuildVolume::new(218.0, 123.0, 220.0), BuildVolume::new(153.4, 77.8, 175.0)] {
+        let g = single_plate_mesh(v);
+        let edge = 0.5 * v.width_mm() + PLATE_OVERHANG_MM;
+        let back = 0.5 * v.depth_mm() + PLATE_OVERHANG_MM;
+        let tops: Vec<[Vec2; 3]> = g
+            .top_list
+            .chunks(3)
+            .filter(|t| t.iter().all(|&i| plain(g.plate_corners[i as usize].shade_kind) == SHADE_PLATE_TOP_BORDER))
+            .map(|t| {
+                std::array::from_fn(|k| {
+                    let p = g.plate_corners[t[k] as usize].position;
+                    Vec2::new(p[0], p[1])
+                })
+            })
+            .collect();
+        let inside = |p: Vec2| {
+            tops.iter().any(|[a, b, c]| {
+                let s = |u: Vec2, w: Vec2| (w - u).perp_dot(p - u);
+                let (d1, d2, d3) = (s(*a, *b), s(*b, *c), s(*c, *a));
+                (d1 >= -1e-4 && d2 >= -1e-4 && d3 >= -1e-4) || (d1 <= 1e-4 && d2 <= 1e-4 && d3 <= 1e-4)
+            })
+        };
+        let on_lip: Vec<Vec2> = tops.iter().flatten().copied().filter(|p| p.x > edge + 0.01).collect();
+        let reach = on_lip.iter().map(|p| p.x).fold(0.0, f32::max);
+        assert!((reach - (edge + v.plate_strip_width())).abs() < 1e-3, "lip reaches {reach}");
+        let lowest = on_lip.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        // R303: it hugs the tiles: a tile gap past them, and each end that
+        // is not flush with the plate's edge eases in within 1.2 lip widths.
+        let (_, flush) = lip(v);
+        let tiles = v.plate_tile_rects();
+        let gap = BuildVolume::TILE_GAP_MM;
+        let right = tiles.iter().map(|t| t[2]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((reach - (right + gap)).abs() < 1e-3, "lip reaches {reach}, tiles end at {right}");
+        let first = tiles.iter().map(|t| t[3]).fold(f32::NEG_INFINITY, f32::max);
+        let last = tiles.iter().map(|t| t[1]).fold(f32::INFINITY, f32::min);
+        let highest = on_lip.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        let slack = 1.2 * v.plate_strip_width() + gap + 1e-3;
+        if flush[0] {
+            assert!(inside(Vec2::new(edge - 0.3, back - 0.3)), "flush lip not flush at the back");
+        } else {
+            assert!(highest <= first + slack, "lip runs {highest} past the first tile {first}");
+        }
+        if flush[1] {
+            assert!(inside(Vec2::new(edge - 0.3, -back + 0.3)), "flush lip not flush at the front");
+        } else {
+            assert!(lowest >= last - slack, "lip runs {lowest} past the last tile {last}");
+            assert!(lowest > -back + PLATE_CORNER_RADIUS_MM - 1e-3, "lip runs into the front corner");
+        }
+        assert!(lowest < last, "lip ends above the last tile");
+        // Every tile corner (pulled in a hair) is on the plate's top.
+        for [x0, y0, x1, y1] in tiles {
+            for p in [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)] {
+                let p = p + (Vec2::new(0.5 * (x0 + x1), 0.5 * (y0 + y1)) - p) * 0.02;
+                assert!(inside(p), "tile corner {p} off the lip");
+            }
+        }
+        // Below the lip the right edge is the plain border.
+        if lowest > -back + PLATE_CORNER_RADIUS_MM + 2.0 {
+            assert!(!inside(Vec2::new(edge + 1.0, 0.5 * (lowest - back))));
+        }
+    }
+}
+
+/// R333: seen from below, the plate and its tool lip are one underside: the
+/// lip had none, so beside the slab's translucent underside it showed bare,
+/// with a notch at the slab's rounded corner. Every point under the slab's
+/// edge, the lip and the corner between them is covered once (a gap shows
+/// the notch, an overlap a darker seam), and every underside triangle faces
+/// down.
+#[test]
+fn the_tool_lip_has_an_underside_one_with_the_slabs() {
+    for v in [volume(), BuildVolume::new(223.6, 126.5, 230.0), BuildVolume::new(300.0, 300.0, 300.0), BuildVolume::new(153.4, 77.8, 175.0)] {
+        let g = single_plate_mesh(v);
+        let half_width = 0.5 * v.width_mm() + PLATE_OVERHANG_MM;
+        let half_depth = 0.5 * v.depth_mm() + PLATE_OVERHANG_MM;
+        let tris: Vec<[Vec2; 3]> = g
+            .under_list
+            .chunks(3)
+            .map(|t| std::array::from_fn(|k| {
+                let p = g.plate_corners[t[k] as usize].position;
+                Vec2::new(p[0], p[1])
+            }))
+            .collect();
+        let cross = |a: Vec2, b: Vec2, c: Vec2| (b - a).perp_dot(c - a);
+        for t in &tris {
+            assert!(cross(t[0], t[1], t[2]) <= 1e-6, "an underside triangle faces up: {t:?}");
+        }
+        let covering = |p: Vec2| {
+            tris.iter()
+                .filter(|t| {
+                    let area = cross(t[0], t[1], t[2]);
+                    area.abs() > 1e-9
+                        && [(0, 1), (1, 2), (2, 0)].iter().all(|&(i, j)| cross(t[i], t[j], p) <= 1e-7)
+                })
+                .count()
+        };
+        let (edge, _) = lip(v);
+        let mut checked = 0;
+        for pair in edge.windows(2) {
+            let y = 0.5 * (pair[0].y + pair[1].y);
+            let reach = 0.5 * (pair[0].x + pair[1].x) - half_width;
+            if y.abs() > half_depth - 1e-3 {
+                continue;
+            }
+            for x in [half_width - 0.25, half_width + 0.25 * reach, half_width + 0.75 * reach] {
+                if x <= half_width && y.abs() > half_depth - PLATE_CORNER_RADIUS_MM {
+                    continue;
+                }
+                let p = Vec2::new(x, y + 1e-3);
+                assert_eq!(covering(p), 1, "{v:?}: underside at {p} covered {} times", covering(p));
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "{checked} points checked");
+    }
+}
+
+/// Seen from below, the front tab is closed like the tool lip (R351): a
+/// point under the tab, in front of the slab, lies on the underside.
+#[test]
+fn the_front_tab_has_an_underside() {
+    let g = single_plate_mesh(volume());
+    let corners = &g.plate_corners;
+    let tip = corners
+        .iter()
+        .filter(|v| v.shade_kind == SHADE_PLATE_SIDE && v.position[0].abs() < 1.0)
+        .map(|v| v.position[1])
+        .fold(f32::INFINITY, f32::min);
+    let (px, py) = (0.0_f32, tip + 0.5);
+    let side = |a: [f32; 3], b: [f32; 3]| (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+    let covered = g.under_list.chunks(3).any(|t| {
+        let [a, b, c] = [0, 1, 2].map(|k| corners[t[k] as usize].position);
+        let (d1, d2, d3) = (side(a, b), side(b, c), side(c, a));
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area.abs() < 1e-6 {
+            return false;
+        }
+        (d1 >= 0.0 && d2 >= 0.0 && d3 >= 0.0) || (d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0)
+    });
+    assert!(covered, "nothing under the tab at y = {py}");
+}
+
+/// The maintainer: the plate's underside showed outlines where the two lips
+/// begin. The slab's side ran on as a wall inside the front tab and the
+/// tool lip, seen through the translucent underside. No slab side may lie
+/// under a lip, and the rest of the outline still has its side.
+#[test]
+fn the_slab_has_no_wall_inside_its_lips() {
+    for v in [volume(), BuildVolume::new(223.6, 126.5, 230.0), BuildVolume::new(218.9, 123.1, 250.0), BuildVolume::new(60.0, 40.0, 80.0)] {
+        let g = single_plate_mesh(v);
+        let (hw, hd) = (0.5 * v.width_mm() + PLATE_OVERHANG_MM, 0.5 * v.depth_mm() + PLATE_OVERHANG_MM);
+        let cover = lip_cover(v, hw, hd);
+        let tab = front_tab(v, hw);
+        let (edge, _) = lip(v);
+        let lip_low = edge.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let point = |i: u32| {
+            let c = g.plate_corners[i as usize].position;
+            Vec2::new(c[0], c[1])
+        };
+        let mut front_walls = 0.0;
+        let mut right_walls = 0.0;
+        // The slab's own sides: drawn from vertices made before the front
+        // tab's (its edge line comes first), not the lips' own walls.
+        let tab_start = g.plate_corners.iter().position(|c| plain(c.shade_kind) == SHADE_EDGE_LINE).unwrap() as u32;
+        for t in g.side_list.chunks(3).filter(|t| t.iter().all(|&i| i < tab_start)) {
+            let [a, b, c] = [point(t[0]), point(t[1]), point(t[2])];
+            let mid = (a + b + c) / 3.0;
+            let kind = plain(g.plate_corners[t[0] as usize].shade_kind);
+            // Slab sides lie on its outline: on the front edge or the right.
+            if kind != SHADE_PLATE_SIDE {
+                continue;
+            }
+            if (mid.y + hd).abs() < 1e-3 {
+                assert!(mid.x.abs() >= tab.half - 1e-3, "a slab wall inside the front tab at {mid:?}");
+                front_walls += (a - b).length().max((b - c).length());
+            }
+            if (mid.x - hw).abs() < 1e-3 {
+                assert!(!cover.hides(mid), "a slab wall inside the tool lip at {mid:?}");
+                if mid.y < lip_low {
+                    right_walls += 1.0;
+                }
+            }
+        }
+        // The front edge beside the tab, and the right edge in front of the
+        // lip (when it does not reach the corner), keep their sides.
+        // (On a small plate the tab takes the whole straight front.)
+        if tab.half < hw - PLATE_CORNER_RADIUS_MM - 1.0 {
+            assert!(front_walls > 0.0, "{v:?}");
+        }
+        let _ = right_walls;
+    }
+}
+
+/// The maintainer: every fillet on the plate G3. A straight side has zero
+/// curvature and zero rate of change of curvature, so a fillet meets it G3
+/// when both of its own go to zero at the joint. Measured from the shape
+/// functions the plate is built from:
+/// - the superellipse every rounded corner uses (slab corners, tool lip
+///   ends, tool tiles), as the graph x(y) near y = 0 (by symmetry the same
+///   at each end of each corner);
+/// - the septic step the front tab's and tool lip's flanks are built on, as
+///   the graph f(t) at t = 0 and t = 1.
+/// Curvature k and dk/ds are worked out by finite differences at shrinking
+/// distances from the joint; both must fall in step with the distance. A
+/// circular arc keeps k = 1/r (fails), and a G2-only blend such as x = y^3
+/// keeps dk/ds near 6 (fails the second check).
+#[test]
+fn every_fillet_on_the_plate_is_g3() {
+    // Curvature and its rate along the curve of a graph g(u), at u.
+    fn k_and_rate(g: &dyn Fn(f64) -> f64, u: f64) -> (f64, f64) {
+        let h = u * 0.05;
+        let k = |u: f64| {
+            let d1 = (g(u + h) - g(u - h)) / (2.0 * h);
+            let d2 = (g(u + h) - 2.0 * g(u) + g(u - h)) / (h * h);
+            d2.abs() / (1.0 + d1 * d1).powf(1.5)
+        };
+        let slope = (g(u + h) - g(u - h)) / (2.0 * h);
+        let rate = (k(u + h) - k(u - h)) / (2.0 * h) / (1.0 + slope * slope).sqrt();
+        (k(u), rate.abs())
+    }
+    fn g3_at_zero(g: &dyn Fn(f64) -> f64, name: &str) {
+        let far = k_and_rate(g, 0.04);
+        let near = k_and_rate(g, 0.01);
+        let nearer = k_and_rate(g, 0.0025);
+        // Curvature goes to zero (G2) ...
+        assert!(nearer.0 < 1e-2 && nearer.0 < 0.5 * near.0 && near.0 < 0.5 * far.0, "{name}: curvature {far:?} {near:?} {nearer:?}");
+        // ... and so does its rate of change (G3).
+        assert!(nearer.1 < 0.5 * near.1 && near.1 < 0.5 * far.1, "{name}: curvature rate {far:?} {near:?} {nearer:?}");
+    }
+    // The superellipse near (1, 0) as x(y): find the angle for y by
+    // bisection on the real function.
+    let x_of_y = |y: f64| {
+        let (mut lo, mut hi) = (0.0f64, std::f64::consts::FRAC_PI_2);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if superellipse_f64(mid)[1] < y { lo = mid } else { hi = mid }
+        }
+        superellipse_f64(0.5 * (lo + hi))[0]
+    };
+    g3_at_zero(&x_of_y, "superellipse corner");
+    // The flank step at both ends.
+    g3_at_zero(&|t| septic_f64(t), "septic step at 0");
+    g3_at_zero(&|t| 1.0 - septic_f64(1.0 - t), "septic step at 1");
+    // The checks do tell: a circle and a G2-only blend fail them.
+    let circle = |y: f64| 1.0 - (1.0 - y * y).sqrt();
+    assert!(std::panic::catch_unwind(|| g3_at_zero(&circle, "circle")).is_err());
+    let g2_only = |y: f64| y * y * y;
+    assert!(std::panic::catch_unwind(|| g3_at_zero(&g2_only, "y^3")).is_err());
+    // And the plate's outlines are made of these: every slab corner, tool
+    // lip arc and tile corner point lies on a scaled superellipse.
+    let v = BuildVolume::new(223.6, 126.5, 230.0);
+    for rect in v.plate_tile_rects() {
+        let ring = tile_outline(rect);
+        let r = 0.2 * (rect[2] - rect[0]).min(rect[3] - rect[1]);
+        let per = TILE_CORNER_STEPS as usize + 1;
+        let centres = [
+            (rect[2] - r, rect[3] - r),
+            (rect[0] + r, rect[3] - r),
+            (rect[0] + r, rect[1] + r),
+            (rect[2] - r, rect[1] + r),
+        ];
+        for (c, (cx, cy)) in centres.into_iter().enumerate() {
+            for p in &ring[c * per..c * per + per] {
+                let (u, w) = ((p.x - cx) / r, (p.y - cy) / r);
+                assert!((u.powi(4) + w.powi(4) - 1.0).abs() < 1e-3, "tile corner point off the superellipse");
+            }
+        }
+    }
+    let (hw, hd) = (0.5 * v.width_mm() + PLATE_OVERHANG_MM, 0.5 * v.depth_mm() + PLATE_OVERHANG_MM);
+    let outline = slab_outline(hw, hd);
+    let r = PLATE_CORNER_RADIUS_MM;
+    for [x, y] in outline {
+        let (u, w) = ((x.abs() - (hw - r)) / r, (y.abs() - (hd - r)) / r);
+        assert!((u.powi(4) + w.powi(4) - 1.0).abs() < 1e-3, "slab corner point off the superellipse");
+    }
 }

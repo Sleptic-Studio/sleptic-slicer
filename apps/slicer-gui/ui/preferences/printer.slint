@@ -127,12 +127,32 @@ export component PrinterPage inherits PreferencesPage {
         HorizontalLayout {
             alignment: start;
             spacing: 6px;
-            for maker[i] in root.makers: Button {
-                text: maker;
-                primary: root.maker-shown == i;
-                clicked => {
-                    root.maker-shown = i;
-                    root.maker-picked(i);
+            // Each tab as wide as its name (R293: fixed-width buttons cut the
+            // brands to "Anyc..." and "Cre...").
+            for maker[i] in root.makers: Rectangle {
+                width: maker-text.preferred-width + 24px;
+                height: 32px;
+                border-radius: 16px;
+                accessible-role: tab;
+                accessible-label: maker;
+                accessible-item-selected: root.maker-shown == i;
+                accessible-action-default => { root.maker-shown = i; root.maker-picked(i); }
+                background: root.maker-shown == i ? ShellTheme.accent : maker-touch.has-hover ? ShellTheme.field : transparent;
+                border-width: root.maker-shown == i ? 0px : 1px;
+                border-color: ShellTheme.border;
+                maker-text := Text {
+                    text: maker;
+                    color: root.maker-shown == i ? ShellTheme.accent-text : ShellTheme.text;
+                    font-weight: root.maker-shown == i ? 700 : 400;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+                maker-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.maker-shown = i;
+                        root.maker-picked(i);
+                    }
                 }
             }
         }

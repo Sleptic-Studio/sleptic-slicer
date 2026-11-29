@@ -91,11 +91,11 @@ fn slices() -> PlateSlices {
     ];
     let p = Polygon::new(ClosedRing::new(points), vec![]).unwrap();
     PlateSlices {
-        contours: ContourStack::new(vec![
+        contours: Arc::new(ContourStack::new(vec![
             ContourLayer::new(0.025, vec![p]),
             ContourLayer::new(0.075, vec![]),
         ])
-        .unwrap(),
+        .unwrap()),
         slab_tops: vec![0.05, 0.1],
     }
 }
@@ -516,11 +516,11 @@ fn slice_mapping_dedup_signed_zero_and_independent_holes() {
         Point2D::new(1.0, 0.0),
     ]);
     let s = PlateSlices {
-        contours: ContourStack::new(vec![ContourLayer::new(
+        contours: Arc::new(ContourStack::new(vec![ContourLayer::new(
             0.1,
             vec![Polygon::new_unchecked(outer, vec![hole])],
         )])
-        .unwrap(),
+        .unwrap()),
         slab_tops: vec![0.2],
     };
     let m = slices::to_model(&s).unwrap();
@@ -681,7 +681,7 @@ fn large_persisted_slices_report_intermediate_serialization_and_keep_scene_xml_i
     )
     .unwrap();
     let slices = PlateSlices {
-        contours,
+        contours: Arc::new(contours),
         slab_tops: (0..n).map(|i| (i + 1) as f64 * 0.05).collect(),
     };
     let mut out = vec![];
@@ -819,7 +819,7 @@ fn project_measurements() {
     let one = slices();
     let n = 10000;
     let data = PlateSlices {
-        contours: ContourStack::new(
+        contours: Arc::new(ContourStack::new(
             (0..n)
                 .map(|i| {
                     ContourLayer::new(
@@ -829,7 +829,7 @@ fn project_measurements() {
                 })
                 .collect(),
         )
-        .unwrap(),
+        .unwrap()),
         slab_tops: (0..n).map(|i| (i + 1) as f64 * 0.05).collect(),
     };
     let start = std::time::Instant::now();
@@ -938,4 +938,44 @@ fn project_writer_error_messages_cover_each_variant() {
     }
     let error = E::Payload(toml_edit::ser::to_string(&Refuse).unwrap_err());
     assert_eq!(error.to_string(), format!("3MF project writer: failed to serialize the project part: {}", error.source().unwrap()));
+}
+
+// Regression (stacked Benchy, 2026-11-28): a support on a raised stacking
+// tier ends its comment with the tier line, which is not TOML, so the save
+// kept it as neither support nor model. Reopened, every raised tier's
+// supports were plain parts: 808 false "overlapping models" errors and a
+// slice that ran for over ten minutes. Raft and contact keep their tier.
+#[test]
+fn supports_on_a_raised_tier_stay_supports_with_their_tier() {
+    let mut s = scene();
+    let model = leaves(&s)[0];
+    let mesh = s.mesh_at_leaf(model).unwrap().clone();
+    let contact = format!(
+        "sc-generated-support\nposition = [1.0, 2.0, 3.0]\nnormal = [0.0, 0.0, 1.0]\nowner = {}\nsleptic:tier 3",
+        model.get()
+    );
+    let raft = format!("sc-generated-support-raft\nowner = {}\nsleptic:tier 2", model.get());
+    let mut added = Vec::new();
+    for comment in [contact, raft] {
+        let id = s
+            .add_leaf(
+                Some(SceneMetadata { name: Some("support".into()), comment: Some(comment) }),
+                Transform3D::Identity,
+                LeafPayload::Mesh(Arc::new(mesh.clone())),
+            )
+            .unwrap();
+        s.add_root(id).unwrap();
+        added.push(id);
+    }
+    let loaded = load(save(&s, &ProjectPayload::default(), None, None));
+    let ids = leaves(&loaded.scene);
+    assert_eq!(ids.len(), 3);
+    let comment = |i: usize| loaded.scene.node(ids[i]).unwrap().meta.as_ref().unwrap().comment.clone().unwrap();
+    let c = comment(1);
+    assert!(c.starts_with("sc-generated-support\nposition = [1.0, 2.0, 3.0]"), "{c}");
+    assert!(c.contains(&format!("owner = {}", ids[0].get())), "{c}");
+    assert!(c.ends_with("\nsleptic:tier 3"), "{c}");
+    let r = comment(2);
+    assert!(r.starts_with("sc-generated-support-raft\nowner = "), "{r}");
+    assert!(r.ends_with("\nsleptic:tier 2"), "{r}");
 }

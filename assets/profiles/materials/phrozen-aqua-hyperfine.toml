@@ -1,0 +1,100 @@
+[identity]
+id = "phrozen-aqua-hyperfine"
+brand = "Phrozen"
+family = "standard"
+name = "Aqua Hyperfine"
+profile_version = "1.1.0"
+
+[intent]
+target_layer_height_mm = 0.03
+
+[defaults]
+density_g_ml = 1.1
+bottom_layer_count = 5
+price_per_liter = 42.0
+support_overhang_angle_deg = 45.0
+
+[defaults.scale_compensation_pct]
+x = 0.0
+y = 0.0
+z = 0.0
+
+[per_printer.generic-machine]
+light_off_delay_s = 7.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 25.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mega-8k-ctb]
+light_off_delay_s = 7.5
+normal_exposure_sec = 2.3
+bottom_exposure_sec = 35.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 45.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mega-8k-s-ctb]
+light_off_delay_s = 7.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 15.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-12k-ctb]
+light_off_delay_s = 7.5
+normal_exposure_sec = 2.15
+bottom_exposure_sec = 30.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-4k-ctb]
+light_off_delay_s = 17.0
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 30.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-8k-ctb]
+light_off_delay_s = 7.5
+normal_exposure_sec = 2.15
+bottom_exposure_sec = 30.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-4k-ctb]
+light_off_delay_s = 13.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 20.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-8k-ctb]
+light_off_delay_s = 4.0
+normal_exposure_sec = 1.75
+bottom_exposure_sec = 25.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-8k-s-ctb]
+light_off_delay_s = 4.0
+normal_exposure_sec = 1.5
+bottom_exposure_sec = 8.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-ctb]
+light_off_delay_s = 13.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 20.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0

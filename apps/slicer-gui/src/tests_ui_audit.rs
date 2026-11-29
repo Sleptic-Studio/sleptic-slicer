@@ -59,6 +59,7 @@ fn find_tool(ui: &MainWindow, label: &str) -> ElementHandle {
 /// fails when a new toolbar button is added without a check.
 const NOT_CLICKED: &[(&str, &str)] = &[
     ("Add model", "opens the native file dialog"),
+    ("Add plate", "clicked in the one-plate run's plate-tabs step"),
     ("Edit printer profile", "opens the printer editor window"),
     ("Edit resin profile", "opens the material editor window"),
     ("Preferences", "opens a separate window"),
@@ -72,6 +73,10 @@ const NOT_CLICKED: &[(&str, &str)] = &[
         "result depends on the search; covered by orient tests",
     ),
     ("Auto orient options", "opens the options popover"),
+    (
+        "Auto prepare mode: Functional",
+        "More's row under 1,700 px; opens the mode menu, chosen in a_narrow_window_chooses_the_auto_prepare_mode_in_more",
+    ),
     (
         "Arrange (A)",
         "no-op for a centred single part; covered by layout tests",
@@ -92,10 +97,6 @@ const NOT_CLICKED: &[(&str, &str)] = &[
         "lives in More tools; covered by plate alignment tests",
     ),
     (
-        "Drop to plate",
-        "lives in More tools; covered by plate alignment tests",
-    ),
-    (
         "Cut",
         "opens the model tools panel (same panel as Cut / model tools)",
     ),
@@ -106,6 +107,10 @@ const NOT_CLICKED: &[(&str, &str)] = &[
     (
         "Islands & risks check",
         "starts a slice; covered by slice tests",
+    ),
+    (
+        "Stack tiers",
+        "opens the Stack tiers panel and works out the stack on a thread; covered by the_tool_stacks_and_unstacks_the_plate",
     ),
 ];
 
@@ -123,7 +128,9 @@ enum Effect {
     Shrinks,
     /// The first object-list row's visibility flips.
     Visibility,
-    /// The plate tabs viewer hides; the same button shows it again.
+    /// The plate tabs viewer hides; the same button shows it again. With
+    /// one plate there is no such button: Add plate adds one, shows the
+    /// tabs, and the toggle appears over it (R334).
     PlateTabs,
 }
 
@@ -171,6 +178,13 @@ const CONTROLS: &[Control] = &[
         label: "Hollow / Drain holes",
         precondition: "selected model on unlocked plate",
         effect: Effect::Panel(1),
+        undo: "activate again",
+    },
+    Control {
+        id: "variable-layers",
+        label: "Variable layer height",
+        precondition: "selected model on unlocked plate",
+        effect: Effect::Panel(3),
         undo: "activate again",
     },
     Control {
@@ -317,7 +331,17 @@ fn r25_real_window_action_audit() {
                         ctrl.on_select_by_index(0);
                     }
                     assert!(!control.precondition.is_empty() && !control.undo.is_empty());
-                    let element = find_tool(&ui, control.label);
+                    // R334: with one plate there is no plate tabs button, only
+                    // Add plate in its place.
+                    let label = if matches!(control.effect, Effect::PlateTabs) && plates == 1 {
+                        for tabs in ["Hide plate tabs", "Show plate tabs"] {
+                            assert!(ElementHandle::find_by_accessible_label(&ui, tabs).next().is_none(), "{tabs} with one plate");
+                        }
+                        "Add plate"
+                    } else {
+                        control.label
+                    };
+                    let element = find_tool(&ui, label);
                     assert_ne!(
                         element.accessible_enabled(),
                         Some(false),
@@ -341,6 +365,7 @@ fn r25_real_window_action_audit() {
                                 match flag {
                                     0 => ui.get_supports_tool_active(),
                                     1 => ui.get_hollow_tool_active(),
+                                    3 => ui.get_variable_tool_active(),
                                     _ => ui.get_model_tools_active(),
                                 },
                                 "{}",
@@ -361,6 +386,14 @@ fn r25_real_window_action_audit() {
                             control.id
                         ),
                         Effect::Grows => {
+                            // Fill plate works its turn out on a worker.
+                            for _ in 0..400 {
+                                if !ui.get_making_supports() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(10));
+                            }
                             assert!(
                                 doc.read_scene(|s| s.graph().roots().len()).unwrap() > roots,
                                 "{}",
@@ -389,6 +422,28 @@ fn r25_real_window_action_audit() {
                                 control.id
                             );
                             find(&ui, control.label).invoke_accessible_default_action();
+                        }
+                        Effect::PlateTabs if plates == 1 => {
+                            use slint::Model;
+                            assert_eq!(ui.get_plate_ids().row_count(), 2, "{}: a plate is added", control.id);
+                            assert!(ui.get_plate_tabs_visible(), "{}: its tabs show", control.id);
+                            // The tabs toggle now takes the top spot; Add
+                            // plate moves down under it.
+                            let (tabs, add) = (find(&ui, "Hide plate tabs"), find(&ui, "Add plate"));
+                            assert!(
+                                add.absolute_position().y >= tabs.absolute_position().y + tabs.size().height,
+                                "{}: Add plate sits under the tabs toggle",
+                                control.id
+                            );
+                            assert_eq!(add.absolute_position().x, tabs.absolute_position().x);
+                            // The toggle hides and shows the tabs, adds none.
+                            find(&ui, "Hide plate tabs").invoke_accessible_default_action();
+                            assert!(!ui.get_plate_tabs_visible(), "{}", control.id);
+                            find(&ui, "Show plate tabs").invoke_accessible_default_action();
+                            assert!(ui.get_plate_tabs_visible(), "{}", control.id);
+                            assert_eq!(ui.get_plate_ids().row_count(), 2, "{}", control.id);
+                            doc.set_active_plate(1);
+                            ctrl.on_select_by_index(0);
                         }
                         Effect::PlateTabs => {
                             assert!(!ui.get_plate_tabs_visible(), "{}", control.id);
@@ -543,7 +598,7 @@ fn r26_plate_tiles_leave_drags_to_the_viewport() {
     let _ = wiring::connect_main_window_actions(&ui, ctrl.clone(), PreferenceHub::new(preferences()));
     doc.take_mesh_scene(sc_scene::Scene::new(), "tiles.3mf".into());
     ctrl.switch_section(WorkspaceSection::Transform);
-    // One "Add plate" tile (slot 6) covering 100..120 px.
+    // One plate resin tile (slot 6, R337) covering 100..120 px.
     ui.set_plate_overlays(
         Rc::new(slint::VecModel::from(vec![PlateOverlay {
             id: 1,
@@ -560,7 +615,11 @@ fn r26_plate_tiles_leave_drags_to_the_viewport() {
     ctrl.set_plate_tile_hits_for_test(vec![
         [(100., 100.), (120., 100.), (120., 120.), (100., 120.)].map(|(x, y)| glam::Vec2::new(x, y)),
     ]);
-    let plates = || doc.read_scene(|s| s.graph().plates().order.len()).unwrap();
+    // The tile runs when it asks for the resin chooser.
+    let opened = Rc::new(std::cell::Cell::new(0));
+    let asked = opened.clone();
+    ui.on_chooser_open_requested(move |kind| asked.set(kind));
+    let plates = || if opened.get() == 2 { 2 } else { 1 };
     let at = |x, y| ScreenPoint::new(x, y);
     let none = PointerModifiers::default;
 
@@ -756,7 +815,11 @@ fn r45_cured_layer_is_uv_pink_and_deepens_with_exposure() {
     assert!(ui.contains("property <color> cure: #4b0082.mix(#a259ff, root.layer-cure-shade);"));
     // R47: glow: LCD-black backdrop, halo strokes, lit edge; 3D halo blends.
     assert!(ui.contains("background: #07060c;"));
-    assert!(ui.contains("stroke: #b07bff.with-alpha(halo.a);"));
+    assert!(ui.contains("stroke: #b07bff.with-alpha(halo.a * glow-strength);"));
+    // R286: the glow narrows when zoomed out (no blob of small parts) and
+    // fades when zoomed in (edges read as plain colour).
+    assert!(ui.contains("property <float> glow-width: Math.max(0.4, Math.min(1, root.preview-zoom));"));
+    assert!(ui.contains("property <float> glow-strength: Math.max(0.25, Math.min(1, 1.5 / root.preview-zoom));"));
     // Sleptic: no white outline through the part; the glow stays violet.
     assert!(!ui.contains("#e6d6ff"));
     assert!(!include_str!("mesh_render/shaders/cap.wgsl").contains("0.93, 0.85, 1.0"));
@@ -971,7 +1034,7 @@ fn r98_settings_sidebar_has_orca_style_tabs() {
         }
     }
     let tabs = tabs_by_label;
-    assert_eq!(labels, ["Quality", "Exposure", "Lift", "Supports", "Others"]);
+    assert_eq!(labels, ["Quality", "Exposure", "Lift", "Supports", "Hollow", "Others"]);
     assert!(count("Printer") > 0 && count("Resin") > 0, "printer and resin pickers");
     // R99: the material block reads "Resin" and both pickers have a picture.
     assert_eq!(count("Material"), 0);
@@ -994,8 +1057,11 @@ fn r98_settings_sidebar_has_orca_style_tabs() {
     ui.set_settings_level(0);
     assert!(count("Support spacing") > 0);
     assert_eq!(count("Tip length"), 0, "Simple hides the tip fields");
+    // R293: Hollow has the hollow and drain settings, at every level.
     tabs[4].invoke_accessible_default_action();
     assert_eq!(count("Support spacing"), 0);
+    assert!(count("Wall thickness") > 0 && count("Drain diameter") > 0, "Hollow holds its settings");
+    tabs[5].invoke_accessible_default_action();
     assert!(count("Arrange gap") > 0, "Others holds the arrange gap, at every level");
 }
 
@@ -1031,24 +1097,32 @@ fn r101_more_rows_open_the_full_catalog_chooser() {
     let first_choice = |ui: &MainWindow| ui.get_chooser_rows().iter().position(|row| row.heading.is_empty()).unwrap();
     let in_use = doc.chosen_printer();
     if in_use.is_some() {
-        assert!(ui.get_chooser_brand() > 0, "it opens on the brand of the printer in use");
+        assert!(ui.get_chooser_brand() > 1, "it opens on the brand of the printer in use");
     }
-    ui.invoke_chooser_brand_picked(0);
+    // R293: "Your printers", "All", then each maker.
+    let brands: Vec<String> = ui.get_chooser_brands().iter().map(|b| b.to_string()).collect();
+    assert_eq!(&brands[..2], ["Your printers", "All"]);
+    ui.invoke_chooser_brand_picked(1);
     assert_eq!(choices(&ui), printers, "every printer is listed under All");
     assert!(ui.get_chooser_rows().row_data(0).unwrap().heading.contains("Anycubic"), "grouped under brand headings");
     assert_eq!(ui.get_printer_choice(), before, "the More row is not a choice");
 
-    // The brand list: "All", then each maker; picking one shows only its printers.
-    let brands: Vec<String> = ui.get_chooser_brands().iter().map(|b| b.to_string()).collect();
-    assert_eq!(brands[0], "All");
+    // A brand shows its series as cards; a card opens only that series.
     let elegoo = brands.iter().position(|b| b.eq_ignore_ascii_case("Elegoo")).expect("Elegoo is a brand");
     ui.invoke_chooser_brand_picked(elegoo as i32);
-    let headings: Vec<String> =
-        ui.get_chooser_rows().iter().filter(|r| !r.heading.is_empty()).map(|r| r.heading.to_string()).collect();
-    assert!(headings.contains(&"Mars".to_owned()) && headings.contains(&"Saturn".to_owned()), "{headings:?}");
-    ui.invoke_chooser_picked(0);
-    assert_eq!(ui.get_chooser_kind(), 1, "a heading is not a choice");
-    ui.invoke_chooser_brand_picked(0);
+    let cards: Vec<String> =
+        ui.get_chooser_rows().iter().filter(|r| r.group).map(|r| r.label.to_string()).collect();
+    assert!(cards.contains(&"Mars".to_owned()) && cards.contains(&"Saturn".to_owned()), "{cards:?}");
+    assert!(ui.get_chooser_rows().iter().all(|r| r.group), "only series cards");
+    let mars = cards.iter().position(|c| c == "Mars").unwrap();
+    ui.invoke_chooser_picked(mars as i32);
+    assert_eq!(ui.get_chooser_kind(), 1, "a series card opens the series, it does not choose");
+    assert!(ui.get_chooser_group_name().contains("Mars"));
+    let rows: Vec<String> = ui.get_chooser_rows().iter().map(|r| r.label.to_string()).collect();
+    assert!(!rows.is_empty() && rows.iter().all(|l| l.contains("Mars")), "{rows:?}");
+    ui.invoke_chooser_group_back();
+    assert!(ui.get_chooser_rows().iter().all(|r| r.group), "back to the series");
+    ui.invoke_chooser_brand_picked(1);
 
     ui.set_chooser_search("saturn 4".into());
     ui.invoke_chooser_search_edited("saturn 4".into());
@@ -1070,14 +1144,19 @@ fn r101_more_rows_open_the_full_catalog_chooser() {
     let more = ui.get_resin_choices().row_count() - 1;
     ui.invoke_resin_picked(more as i32);
     assert_eq!(ui.get_chooser_kind(), 2);
+    ui.invoke_chooser_brand_picked(1);
     let at = first_choice(&ui);
     assert!(at > 0, "resins are grouped too");
     assert!(!ui.get_chooser_rows().row_data(at).unwrap().in_list);
     ui.invoke_chooser_star(at as i32);
     assert!(ui.get_chooser_rows().row_data(at).unwrap().in_list, "the star adds it");
     assert_eq!(bus.current_values().favourite_resins.len(), 1);
-    ui.invoke_chooser_star(at as i32);
+    // R293: "Your resins" lists what you chose, to take one out at once.
+    ui.invoke_chooser_brand_picked(0);
+    assert_eq!(ui.get_chooser_rows().row_count(), 1);
+    ui.invoke_chooser_star(0);
     assert!(bus.current_values().favourite_resins.is_empty(), "and removes it again");
+    assert_eq!(ui.get_chooser_rows().row_count(), 0);
 }
 
 // R102: Home leads with the printer and resin the app is set up for (with
@@ -1179,6 +1258,99 @@ fn r105_raft_type_is_one_choice() {
         0,
         "no separate lattice checkbox"
     );
+}
+
+// Auto prepare's mode: the button names the mode in use, its arrow opens the
+// three modes, picking one ticks it and renames the button, and Auto prepare
+// orients and supports for it (docs/AUTO_PREPARE_MODES.md).
+#[test]
+fn auto_prepare_picks_its_mode_from_the_button() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1920., 1080.));
+    ui.show().unwrap();
+    assert_eq!(ui.get_prepare_mode(), 0);
+    let chooser = find(&ui, "Auto prepare mode");
+    assert_eq!(chooser.accessible_description().unwrap_or_default(), "Functional");
+    assert!(find(&ui, "Auto prepare").accessible_label().is_some());
+    ui.set_scene_present(true);
+    chooser.invoke_accessible_default_action();
+    for (title, index) in [("Artistic", 2), ("Hybrid", 1), ("Functional", 0)] {
+        let row = find(&ui, title);
+        assert!(row.accessible_description().is_some_and(|d| !d.is_empty()), "{title} says what it is for");
+        row.invoke_accessible_default_action();
+        assert_eq!(ui.get_prepare_mode(), index, "{title}");
+        assert_eq!(
+            layout_tools::prepare_mode_of(ui.get_prepare_mode()),
+            [
+                sc_print_profiles::orient::PrepareMode::Functional,
+                sc_print_profiles::orient::PrepareMode::Hybrid,
+                sc_print_profiles::orient::PrepareMode::Artistic
+            ][index as usize]
+        );
+        assert_eq!(find(&ui, "Auto prepare mode").accessible_description().unwrap_or_default(), title);
+        find(&ui, "Auto prepare mode").invoke_accessible_default_action();
+    }
+    // Auto prepare hands the mode to both orient and the supports.
+    let source = include_str!("viewport/controller.rs");
+    let compact: String = source.split_whitespace().collect();
+    assert!(compact.contains("context.mode=crate::layout_tools::prepare_mode(ui);"));
+    assert!(compact.contains("choose_supports_for_parts_mode(&parts,plate,&user,mode)"));
+}
+
+/// Below 1700 px Auto prepare has no room for its mode part: the mode is
+/// chosen from More instead, which names the mode in use.
+#[test]
+fn a_narrow_window_chooses_the_auto_prepare_mode_in_more() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1600., 900.));
+    ui.show().unwrap();
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Auto prepare mode").next().is_none());
+    find(&ui, "More tools").invoke_accessible_default_action();
+    find(&ui, "Auto prepare mode: Functional").invoke_accessible_default_action();
+    find(&ui, "Artistic").invoke_accessible_default_action();
+    assert_eq!(ui.get_prepare_mode(), 2);
+    find(&ui, "More tools").invoke_accessible_default_action();
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Auto prepare mode: Artistic").next().is_some());
+}
+
+/// The toolbar fits between the settings sidebar and the objects panel at
+/// every width from the smallest window (1100 px): tools without room move
+/// into More. (Auto prepare's mode part, shown at every width, covered the
+/// objects panel's title at 1280, 1400 and 1600 px; under 1280 px the
+/// toolbar ran under the panel until six tools moved into More, R347.)
+#[test]
+fn the_toolbar_fits_between_the_panels() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.show().unwrap();
+    for width in [1100., 1180., 1279., 1280., 1399., 1400., 1499., 1500., 1599., 1600., 1699., 1700., 1920.] {
+        ui.window().set_size(slint::LogicalSize::new(width, 900.));
+        let (add, more) = (find(&ui, "Add model"), find(&ui, "More tools"));
+        let left = add.absolute_position().x;
+        let right = more.absolute_position().x + more.size().width;
+        let (from, to) = (ui.get_settings_width(), width - ui.get_right_panel_space());
+        assert!(left >= from && right <= to, "{width} px: tools {left}..{right}, room {from}..{to}");
+    }
+}
+
+/// R347: in the smallest window (1100 px) the tools the toolbar has no room
+/// for are all still there, in More.
+#[test]
+fn a_small_window_keeps_every_tool_in_more() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1100., 800.));
+    ui.show().unwrap();
+    let moved = ["Fill plate", "Place on face", "Hollow / Drain holes", "Variable layer height", "Measure"];
+    for label in moved {
+        assert!(ElementHandle::find_by_accessible_label(&ui, label).next().is_none(), "{label} still on the toolbar");
+    }
+    find(&ui, "More tools").invoke_accessible_default_action();
+    for label in moved.into_iter().chain(["Cut", "Split", "Boolean"]) {
+        assert!(ElementHandle::find_by_accessible_label(&ui, label).next().is_some(), "{label} missing from More");
+    }
 }
 
 // R106: Auto prepare's tuned support settings live inside the app: the
@@ -1295,10 +1467,15 @@ Lid"));
 #[test]
 fn r113_plate_selection_and_corner_buttons() {
     let mesh = include_str!("mesh_render/shaders/mesh_render.wgsl");
-    assert!(mesh.contains("SELECTION_TINT: vec3<f32> = vec3<f32>(0.26, 0.53, 0.95)"));
-    assert!(mesh.contains("mix(own, mix(own, SELECTION_TINT, 0.42), f32(v.state.x))"));
+    // R311: a selected part keeps its resin's colour; only the outline
+    // shows the selection (no tint, sand or otherwise).
+    assert!(!mesh.contains("SELECTION_TINT") && !mesh.contains("v.state.x"));
+    assert!(mesh.contains("var colour = own;"));
     let outline = include_str!("mesh_render/shaders/outline.wgsl");
-    assert!(outline.contains("const REACH: i32 = 2;"), "outline at least 4 px");
+    // R313: a thin blue line outside the part only, never over it.
+    assert!(outline.contains("const RADIUS_SQ: i32 = 4;"), "about a 2 px line");
+    assert!(outline.contains("vec4<f32>(0.184, 0.506, 0.969, 1.0)"), "selection blue");
+    assert!(outline.contains("if (mark_at(here, last) != 0u) {\n        discard;"), "never over the part");
     let plate = include_str!("mesh_render/shaders/plate.wgsl");
     assert!(plate.contains("case TILE_DANGER: { return opaque(DELETE_RED); }") && plate.contains("BOLD_PITCH_MM: f32 = 50.0"));
     let main = include_str!("../ui/main-window.slint");
@@ -1346,4 +1523,658 @@ fn r118_menu_titles_do_not_follow_toggles() {
         .collect();
     assert!(flipping.is_empty(), "{flipping:?}");
     assert!(!menu.contains("root.parts-panel-shown\n                    ?"));
+}
+
+/// Slint fits a stroked path into its size less the stroke width, moved in
+/// by half of it (i-slint-core items/path.rs). A path drawn in plate or
+/// screen units that keeps the plain size therefore shrinks towards the
+/// centre: the 2D layer's glow sat off its part, more the farther the part
+/// stood from the plate's centre. Every such path must be one stroke larger,
+/// starting half a stroke before its parent.
+#[test]
+fn stroked_paths_in_plate_or_screen_units_are_one_stroke_larger() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/main-window.slint")).unwrap();
+    let mut bad = Vec::new();
+    for (at, block) in source.match_indices("Path {").map(|(i, _)| (i, &source[i..(i + 900).min(source.len())])) {
+        let body = &block[..block.find("\n        }").unwrap_or(block.len())];
+        let scaled = body.contains("viewbox-width: root.") || body.contains("viewbox-width: parent.width")
+            || body.contains("viewbox-width: self.width");
+        let stroke = body
+            .split("stroke-width:")
+            .nth(1)
+            .map(|rest| rest.trim_start().split("px").next().unwrap_or("0").trim().to_string());
+        let stroked = stroke.as_deref().is_some_and(|w| w.parse::<f64>().is_ok_and(|w| w > 0.0) || w.contains('.'));
+        let stroked = stroked || body.contains("stroke-width: halo.w");
+        if scaled && stroked && !body.contains("x: -") {
+            bad.push(source[..at].lines().count() + 1);
+        }
+    }
+    assert!(bad.is_empty(), "stroked paths keeping their parent's size at lines {bad:?}");
+}
+
+/// R291, R355: the Variable layer height tool works as Orca's: opening it
+/// shows the model's graph, Adaptive saves the model's own curve, a stroke
+/// on the graph is one undoable edit, Smooth blurs the curve and Reset
+/// turns the model off again.
+#[test]
+fn variable_layer_panel_works_like_orcas() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1600., 1000.));
+    let doc = scene_document::SceneDocument::new();
+    let ctrl = Rc::new(viewport::ViewController::new(
+        &ui,
+        doc.clone(),
+        Rc::new(pending_load::WaitingFile::new()),
+        mesh_render::DeviceLoss::default(),
+    ));
+    ctrl.listen_to_document();
+    let bus = PreferenceHub::new(preferences());
+    let _ = wiring::connect_main_window_actions(&ui, ctrl.clone(), bus.clone());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+    let catalog = Rc::new(std::cell::RefCell::new(Rc::new(profile_catalog::InstalledProfiles::scan_libraries(
+        &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+    ))));
+    let _settings = slice_panel::SliceProfileControls::attach_slice_profile_controls(&ui, catalog, bus, doc.clone());
+    let graph = sc_scene_edit::SceneFragment::from_leaf_snapshot(
+        std::sync::Arc::new(sc_mesh_fixtures::unit_cube_mesh()),
+        sc_mesh_core::transform::Transform3D::Identity,
+    )
+    .into_scene();
+    doc.take_mesh_scene(graph, "vlh.stl".into());
+    doc.choose_printer(Some("elegoo-mars-4-goo".parse().unwrap()));
+    doc.choose_resin(Some("elegoo-standard".parse().unwrap()));
+    ctrl.switch_section(WorkspaceSection::Transform);
+    ctrl.on_select_by_index(0);
+    ui.show().unwrap();
+    find_tool(&ui, "Variable layer height").invoke_accessible_default_action();
+    assert!(ui.get_variable_tool_active());
+    let marked = || {
+        let id = doc.main_chosen_node().unwrap();
+        doc.read_scene(|s| variable_layers_tool::is_on(s.graph(), id)).unwrap()
+    };
+    let curve = || {
+        let id = doc.main_chosen_node().unwrap();
+        doc.read_scene(|s| sc_print_glue::layer_profile::profile_of(s.graph(), id)).unwrap()
+    };
+    assert!(!marked());
+    // R355: opening the tool shows the model's graph (flat at the print's
+    // height: nothing drawn yet) and the plate's layer count.
+    let rows: Vec<f32> = slint::Model::iter(&ui.get_vlh_rows()).collect();
+    assert!(!rows.is_empty() && rows.iter().all(|&r| r == 1.0), "{rows:?}");
+    assert!(!ui.get_vlh_has_curve());
+    assert!(ui.get_vlh_layers_text().contains("layers on this plate"), "{}", ui.get_vlh_layers_text());
+    find(&ui, "Adaptive").invoke_accessible_default_action();
+    assert!(marked(), "Adaptive turns the model on");
+    assert!(curve().is_some(), "Adaptive saves the model's own curve");
+    assert!(ui.get_vlh_has_curve());
+    // A stroke on the graph: right drag thins the middle, saved as one
+    // edit when the button is let go; undo takes the whole stroke back.
+    let before = curve().unwrap();
+    ui.invoke_vlh_paint(0.5, 1);
+    ui.invoke_vlh_paint(0.52, 1);
+    assert_eq!(curve().unwrap(), before, "nothing saved mid-stroke");
+    ui.invoke_vlh_paint_end();
+    let painted = curve().unwrap();
+    assert!(painted.height_at(0.5) < before.height_at(0.5), "{} vs {}", painted.height_at(0.5), before.height_at(0.5));
+    ctrl.undo();
+    assert_eq!(curve().unwrap(), before, "undo takes the stroke back");
+    ctrl.redo();
+    ui.set_vlh_radius(7);
+    ui.set_vlh_keep_min(true);
+    find(&ui, "Smooth").invoke_accessible_default_action();
+    let smoothed = curve().unwrap();
+    assert!(smoothed.heights_mm.iter().zip(&painted.heights_mm).all(|(a, b)| a <= b), "keep min");
+    assert_ne!(smoothed, painted);
+    // The tool never touches the plate-wide settings.
+    assert_eq!(doc.process_overrides.borrow().variable_layer_smooth_radius, None);
+    find(&ui, "Reset").invoke_accessible_default_action();
+    assert!(!marked(), "Reset turns the model off");
+    assert_eq!(curve(), None);
+    find(&ui, "Done").invoke_accessible_default_action();
+    assert!(!ui.get_variable_tool_active());
+}
+
+/// R293: supports are drawn in the chosen resin's colour (they print in
+/// it), only a little lighter; they were always near-white.
+#[test]
+fn supports_are_drawn_in_the_resin_colour() {
+    let shader = include_str!("mesh_render/shaders/mesh_render.wgsl");
+    assert!(shader.contains("own = mix(scene.resin.rgb, vec3<f32>(1.0), SUPPORT_LIGHTEN);"));
+    assert!(!shader.contains("SUPPORT_WHITE"));
+}
+
+/// R293: the main window's check boxes and sliders follow the workspace's
+/// accent (the std ones stay Slint's blue in yellow Preview and red Device).
+#[test]
+fn check_boxes_and_sliders_follow_the_area_colour() {
+    let ui = include_str!("../ui/main-window.slint");
+    let std_import = ui.lines().find(|l| l.contains("from \"std-widgets.slint\"")).unwrap();
+    assert!(!std_import.contains("CheckBox") && !std_import.contains("Slider"), "{std_import}");
+    assert!(ui.contains("import { CheckBox, Slider } from \"accent-widgets.slint\";"));
+    let widgets = include_str!("../ui/accent-widgets.slint");
+    assert!(widgets.contains("background: root.checked ? ShellTheme.accent : transparent;"));
+}
+
+/// R300: section headings and the Preferences gear are neutral; blue stays
+/// for navigation and selection only, so the sand theme is not blue again.
+#[test]
+fn r300_section_icons_and_gear_are_neutral() {
+    let ui = include_str!("../ui/main-window.slint");
+    let section_icons = ui
+        .lines()
+        .filter(|l| l.contains("Image { source: root.icon; width: 1") && l.contains("height: 1"))
+        .collect::<Vec<_>>();
+    assert!(section_icons.len() >= 2, "section icon lines not found");
+    for line in section_icons {
+        assert!(!line.contains("icon-tint(0)"), "section icon still blue: {line}");
+    }
+    let gear = ui.lines().find(|l| l.contains("icons/gear.svg") && l.contains("Preferences")).unwrap();
+    assert!(gear.contains("tint: -1"), "gear still blue: {gear}");
+}
+
+/// R302: Home's two action cards wear the sand accent, not blue.
+#[test]
+fn r302_home_action_cards_are_sand() {
+    let hub = include_str!("../ui/hub-pages.slint");
+    let cards: Vec<&str> = hub.lines().filter(|l| l.contains("ActionCard { tint:")).collect();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|l| l.contains("tint: 3;")), "{cards:?}");
+    assert!(include_str!("../ui/theme.slint").contains("if tint == 3 { return accent; }"));
+}
+
+/// R304: the Home tab is sand (the castle's colour), not blue, and its
+/// icon is centred: an icon-only tab has no empty text taking spacing.
+#[test]
+fn r304_home_tab_is_sand_and_centred() {
+    let ui = include_str!("../ui/main-window.slint");
+    let home = ui.lines().find(|l| l.contains("WorkTab { icon: @image-url(\"icons/home.svg\")")).unwrap();
+    assert!(home.contains("tint: ShellTheme.accent;"), "{home}");
+    assert!(ui.contains("property <int> accent-area: root.hub-page == 1 ? 4"));
+    assert!(include_str!("../ui/theme.slint").contains("area == 4 ? accent"));
+    assert!(ui.contains("if root.caption != \"\": Text {\n            text: root.caption;"));
+}
+
+/// R305, R306, R310: the chooser lists the products sold under each resin
+/// kind and a click uses one at once; the round swatch beside the dropdown
+/// then offers only the colours that product is sold in, and the model is
+/// drawn in the one picked.
+#[test]
+fn r310_a_resins_colours_are_its_products_only() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1440., 900.));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+    let catalog = Rc::new(std::cell::RefCell::new(Rc::new(profile_catalog::InstalledProfiles::scan_libraries(
+        &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+    ))));
+    let bus = PreferenceHub::new(preferences());
+    let doc = scene_document::SceneDocument::new();
+    let _bridge = slice_panel::SliceProfileControls::attach_slice_profile_controls(&ui, catalog, bus, doc.clone());
+    ui.show().unwrap();
+    let rgb = |c: slint::Color| [c.red(), c.green(), c.blue()];
+    let swatch_names = |ui: &MainWindow| -> Vec<String> {
+        ui.get_resin_color_rows().iter().map(|r| r.name.to_string()).collect()
+    };
+    let open_abs_like = |ui: &MainWindow| -> Vec<ChooserRow> {
+        ui.invoke_resin_picked(ui.get_resin_choices().row_count() as i32 - 1);
+        let brands: Vec<String> = ui.get_chooser_brands().iter().map(|b| b.to_string()).collect();
+        let anycubic = brands.iter().position(|b| b == "Anycubic").unwrap();
+        ui.invoke_chooser_brand_picked(anycubic as i32);
+        let rows: Vec<ChooserRow> = ui.get_chooser_rows().iter().collect();
+        let card = rows.iter().position(|r| r.group && r.label == "ABS-like").expect("an ABS-like card");
+        ui.invoke_chooser_picked(card as i32);
+        ui.get_chooser_rows().iter().collect()
+    };
+
+    // More resins... > Anycubic > ABS-like: the products, as a printer
+    // series lists its models.
+    let rows = open_abs_like(&ui);
+    let products: Vec<&str> = rows.iter().filter(|r| r.heading.is_empty()).map(|r| r.label.as_str()).collect();
+    assert_eq!(products, ["ABS-Like Resin 2.0", "ABS-Like Resin 3.0", "ABS-Like Resin Pro 2"]);
+    assert!(rows.iter().all(|r| r.picture.size().width > 0 || !r.heading.is_empty()), "each shows the bottle");
+    let pro2 = rows.iter().position(|r| r.label == "ABS-Like Resin Pro 2").unwrap();
+    ui.invoke_chooser_picked(pro2 as i32);
+    assert_eq!(ui.get_chooser_kind(), 0, "a product is used at once");
+    assert_eq!(doc.chosen_resin().unwrap().as_str(), "anycubic-abs-like");
+    assert_eq!(ui.get_resin_color_label(), "ABS-Like Resin Pro 2");
+
+    // The swatch's list: Pro 2's twelve colours and nothing else.
+    let names = swatch_names(&ui);
+    assert_eq!(names.len(), 12, "{names:?}");
+    assert!(names.contains(&"Purple".to_owned()) && names.contains(&"Blue".to_owned()));
+    let purple = names.iter().position(|n| n == "Purple").unwrap();
+    ui.invoke_resin_color_picked(purple as i32);
+    assert_eq!(rgb(ui.get_resin_color()), [0x8a, 0x7c, 0xb8], "the model is drawn in Pro 2 Purple");
+    let rows: Vec<ResinColorRow> = ui.get_resin_color_rows().iter().collect();
+    assert_eq!(rows.iter().filter(|r| r.current).map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Purple"]);
+    // R313: no "back to the usual colour" row; picking Gray is the way back.
+    let gray = names.iter().position(|n| n == "Gray").unwrap();
+    ui.invoke_resin_color_picked(gray as i32);
+    assert_eq!(rgb(ui.get_resin_color()), [0x7e, 0x93, 0xa7]);
+    assert_eq!(ui.get_resin_color_label(), "ABS-Like Resin Pro 2");
+    assert!(!include_str!("../ui/main-window.slint").contains("usual colour"));
+
+    // Another product: its own colours; a colour it is not sold in falls
+    // back to its first.
+    ui.invoke_resin_color_picked(purple as i32);
+    let rows = open_abs_like(&ui);
+    let v2 = rows.iter().position(|r| r.label == "ABS-Like Resin 2.0").unwrap();
+    ui.invoke_chooser_picked(v2 as i32);
+    assert_eq!(ui.get_resin_color_label(), "ABS-Like Resin 2.0");
+    assert!(!swatch_names(&ui).contains(&"Purple".to_owned()), "2.0 is not sold in Purple");
+    assert_eq!(rgb(ui.get_resin_color()), [0x7e, 0x93, 0xa7]);
+    resin_colors::set("anycubic-abs-like", None);
+    // R310: the round swatch, not a list of every product's colours.
+    let ui_text = include_str!("../ui/main-window.slint");
+    assert!(ui_text.contains("resin-swatch := Rectangle") && !ui_text.contains("colour-button := Rectangle"));
+    assert!(!ui_text.contains("chooser-colour-step"));
+}
+
+/// R312: the window tells the 3D view when the resin's colour (or its
+/// translucency) changes, so the models are redrawn in it at once.
+#[test]
+fn r312_a_new_resin_colour_asks_the_view_for_a_frame() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let asked = Rc::new(std::cell::Cell::new(0));
+    let count = asked.clone();
+    ui.on_viewport_look_changed(move || count.set(count.get() + 1));
+    ui.set_resin_color(slint::Color::from_rgb_u8(0x82, 0x5d, 0xc7));
+    ui.set_resin_clear(true);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(asked.get(), 2);
+    assert!(include_str!("wiring.rs").contains("on_viewport_look_changed || ctrl.look_changed();"));
+}
+
+/// R314: Sleptic's built-in "Default" resins are offered nowhere: not in
+/// the dropdown, not in the chooser (no "Default" brand), and a built-in
+/// resin in use gives way to a real one of the same kind.
+#[test]
+fn r314_the_builtin_resins_are_not_offered() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1440., 900.));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+    let catalog = Rc::new(std::cell::RefCell::new(Rc::new(profile_catalog::InstalledProfiles::scan_libraries(
+        &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+    ))));
+    let bus = PreferenceHub::new(preferences());
+    let doc = scene_document::SceneDocument::new();
+    doc.choose_resin(Some(sc_print_primitives::MaterialId::new("abs-like-405").unwrap()));
+    let _bridge = slice_panel::SliceProfileControls::attach_slice_profile_controls(&ui, catalog, bus, doc.clone());
+    ui.show().unwrap();
+    let chosen = doc.chosen_resin().unwrap();
+    assert_ne!(chosen.as_str(), "abs-like-405", "a real resin instead");
+    assert!(chosen.as_str().contains("abs-like"), "of the same kind: {chosen:?}");
+    let labels: Vec<String> = ui.get_resin_choices().iter().map(|s| s.to_string()).collect();
+    assert!(labels.iter().all(|l| !l.starts_with("Default")), "{labels:?}");
+    ui.invoke_resin_picked(ui.get_resin_choices().row_count() as i32 - 1);
+    let brands: Vec<String> = ui.get_chooser_brands().iter().map(|b| b.to_string()).collect();
+    assert!(!brands.iter().any(|b| b == "Default"), "{brands:?}");
+    ui.invoke_chooser_brand_picked(1);
+    assert!(ui.get_chooser_rows().iter().all(|r| !r.label.contains("405nm") && !r.heading.contains("Default")));
+}
+
+/// R323: starring one product of a resin stars that product only. The
+/// products of one resin (Anycubic ABS-Like 2.0, 3.0, Pro 2) share a
+/// profile, so starring one used to show its siblings starred too; now
+/// starring another moves the star to it, and the dropdown names it.
+#[test]
+fn r323_a_star_marks_one_product_not_its_siblings() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1440., 900.));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+    let catalog = Rc::new(std::cell::RefCell::new(Rc::new(profile_catalog::InstalledProfiles::scan_libraries(
+        &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+    ))));
+    let bus = PreferenceHub::new(preferences());
+    let doc = scene_document::SceneDocument::new();
+    let _bridge = slice_panel::SliceProfileControls::attach_slice_profile_controls(&ui, catalog, bus.clone(), doc);
+    ui.show().unwrap();
+    let open_abs_like = |ui: &MainWindow| -> Vec<ChooserRow> {
+        ui.invoke_resin_picked(ui.get_resin_choices().row_count() as i32 - 1);
+        let brands: Vec<String> = ui.get_chooser_brands().iter().map(|b| b.to_string()).collect();
+        ui.invoke_chooser_brand_picked(brands.iter().position(|b| b == "Anycubic").unwrap() as i32);
+        let rows: Vec<ChooserRow> = ui.get_chooser_rows().iter().collect();
+        ui.invoke_chooser_picked(rows.iter().position(|r| r.group && r.label == "ABS-like").unwrap() as i32);
+        ui.get_chooser_rows().iter().collect()
+    };
+    let starred = |ui: &MainWindow| -> Vec<String> {
+        ui.get_chooser_rows().iter().filter(|r| r.in_list).map(|r| r.label.to_string()).collect()
+    };
+    let rows = open_abs_like(&ui);
+    let pro2 = rows.iter().position(|r| r.label == "ABS-Like Resin Pro 2").unwrap();
+    ui.invoke_chooser_star(pro2 as i32);
+    assert_eq!(starred(&ui), ["ABS-Like Resin Pro 2"], "only the product starred");
+    let v3 = rows.iter().position(|r| r.label == "ABS-Like Resin 3.0").unwrap();
+    ui.invoke_chooser_star(v3 as i32);
+    assert_eq!(starred(&ui), ["ABS-Like Resin 3.0"], "the star moves to the other product");
+    ui.invoke_chooser_star(v3 as i32);
+    assert!(starred(&ui).is_empty(), "and comes off again");
+    assert!(bus.current_values().favourite_resins.is_empty());
+    ui.invoke_chooser_star(v3 as i32);
+    let labels: Vec<String> = ui.get_resin_choices().iter().map(|s| s.to_string()).collect();
+    assert!(labels.contains(&"Anycubic ABS-Like Resin 3.0".to_owned()), "{labels:?}");
+    resin_colors::set("anycubic-abs-like", None);
+}
+
+/// R336: the plate tabs' previews draw the parts in the selected resin's
+/// colour, not one sand for every resin, and are drawn again when the resin
+/// colour changes (Home's recent-file card takes the same colour on save).
+#[test]
+fn plate_previews_take_the_resin_colour() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let doc = scene_document::SceneDocument::new();
+    let ctrl = Rc::new(viewport::ViewController::new(
+        &ui,
+        doc.clone(),
+        Rc::new(pending_load::WaitingFile::new()),
+        mesh_render::DeviceLoss::default(),
+    ));
+    let _ = wiring::connect_main_window_actions(&ui, ctrl.clone(), PreferenceHub::new(preferences()));
+    for rgb in [[180u8, 30, 40], [30, 120, 200]] {
+        ui.set_resin_color(slint::Color::from_rgb_u8(rgb[0], rgb[1], rgb[2]));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ctrl.resin_rgb(), rgb);
+        assert_eq!(ctrl.plate_thumbnail_rgb(), Some(rgb), "previews redrawn in the new resin colour");
+    }
+}
+
+/// R337: with plates on different resins the sidebar names the plate whose
+/// resin it shows, each plate tab gets its resin's colour dot, and "Use for
+/// all plates" puts this plate's resin on every plate.
+#[test]
+fn plates_on_different_resins_show_it_and_can_be_made_alike() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let doc = scene_document::SceneDocument::new();
+    let ctrl = Rc::new(viewport::ViewController::new(
+        &ui,
+        doc.clone(),
+        Rc::new(pending_load::WaitingFile::new()),
+        mesh_render::DeviceLoss::default(),
+    ));
+    ctrl.listen_to_document();
+    let _ = wiring::connect_main_window_actions(&ui, ctrl.clone(), PreferenceHub::new(preferences()));
+    doc.take_mesh_scene(sc_scene::Scene::new(), "plates.3mf".into());
+    let resin = |s: &str| Some(sc_print_primitives::MaterialId::new(s).unwrap());
+    doc.choose_resin(resin("elegoo-standard"));
+    assert_eq!(ui.get_resin_plate_label(), "", "one plate: plain \"Resin\"");
+    doc.add_plate();
+    assert_eq!(ui.get_resin_plate_label(), "Plate 2");
+    assert!(!ui.get_plate_resins_differ());
+    doc.choose_resin(resin("phrozen-aqua-grey-4k"));
+    assert!(ui.get_plate_resins_differ());
+    let colours = ui.get_plate_resin_colors();
+    assert_eq!(colours.row_count(), 2);
+    assert_ne!(colours.row_data(0), colours.row_data(1), "each tab's dot in its plate's resin colour");
+    ElementHandle::find_by_accessible_label(&ui, "Use this resin for all plates")
+        .next()
+        .expect("Use for all plates offered")
+        .invoke_accessible_default_action();
+    assert!(!ui.get_plate_resins_differ());
+    assert_eq!(doc.plate_resins(), vec![resin("phrozen-aqua-grey-4k"); 2]);
+}
+
+// R338: every resin in the chooser has a "..." button beside its star whose
+// menu tunes the resin's settings for the printer in use. The panel lists
+// the seven settings with the values it prints with now; a field that is
+// not a number is refused with its name, and nothing is saved.
+#[test]
+fn r338_a_resins_menu_opens_its_tuning_panel() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1440., 900.));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+    let catalog = Rc::new(std::cell::RefCell::new(Rc::new(
+        profile_catalog::InstalledProfiles::scan_libraries(
+            &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+        ),
+    )));
+    let bus = PreferenceHub::new(preferences());
+    let doc = scene_document::SceneDocument::new();
+    let bridge =
+        slice_panel::SliceProfileControls::attach_slice_profile_controls(&ui, catalog, bus.clone(), doc.clone());
+    ui.show().unwrap();
+    doc.choose_printer(Some("anycubic-photon-mono-m7-pro-pwsz".parse().unwrap()));
+
+    bridge.open_chooser(2);
+    ui.invoke_chooser_brand_picked(1);
+    ui.set_chooser_search("craftsman".into());
+    ui.invoke_chooser_search_edited("craftsman".into());
+    let rows = ui.get_chooser_rows();
+    let at = rows.iter().position(|r| r.heading.is_empty() && r.label.contains("Craftsman")).expect("listed");
+    let label = rows.row_data(at).unwrap().label.to_string();
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, &format!("Settings for {label}")).count(),
+        1,
+        "the resin has its ... button"
+    );
+    ui.invoke_chooser_tune(at as i32);
+    assert!(ui.get_tune_open());
+    assert!(ui.get_tune_title().contains("Craftsman"), "{}", ui.get_tune_title());
+    assert!(ui.get_tune_subtitle().contains("M7 Pro"), "{}", ui.get_tune_subtitle());
+    let fields: Vec<String> = ui.get_tune_rows().iter().map(|r| r.label.to_string()).collect();
+    assert_eq!(
+        fields,
+        ["Exposure", "Bottom exposure", "Bottom layers", "Light-off delay", "Lift distance", "Lift speed", "Retract speed"]
+    );
+    assert!(ui.get_tune_rows().iter().all(|r| !r.value.is_empty()), "every field shows its value");
+    ui.invoke_tune_edited(0, "fast".into());
+    ui.invoke_tune_save();
+    assert!(ui.get_tune_open(), "a bad field keeps the panel open");
+    assert!(ui.get_tune_message().contains("Exposure"), "{}", ui.get_tune_message());
+
+    // Printers have no such menu.
+    ui.set_tune_open(false);
+    bridge.open_chooser(1);
+    ui.invoke_chooser_brand_picked(1);
+    let printer = ui.get_chooser_rows().iter().find(|r| r.heading.is_empty()).unwrap().label.to_string();
+    assert_eq!(ElementHandle::find_by_accessible_label(&ui, &format!("Settings for {printer}")).count(), 0);
+}
+
+/// R344: the plate's fifth tile adds a plate (it opened the plate's
+/// settings, which stay in the plate's right-click menu), as the Add plate
+/// button beside the view does, and says so on hover.
+#[test]
+fn r344_the_plate_tile_adds_a_plate() {
+    use crate::viewport::ScreenPoint;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let doc = scene_document::SceneDocument::new();
+    let ctrl = Rc::new(viewport::ViewController::new(
+        &ui,
+        doc.clone(),
+        Rc::new(pending_load::WaitingFile::new()),
+        mesh_render::DeviceLoss::default(),
+    ));
+    let _ = wiring::connect_main_window_actions(&ui, ctrl.clone(), PreferenceHub::new(preferences()));
+    doc.take_mesh_scene(sc_scene::Scene::new(), "tiles.3mf".into());
+    ctrl.switch_section(WorkspaceSection::Transform);
+    ui.set_plate_overlays(
+        Rc::new(slint::VecModel::from(vec![PlateOverlay {
+            id: 1,
+            index: 1,
+            slot: 5,
+            x: 100.,
+            y: 100.,
+            w: 20.,
+            h: 20.,
+            ..Default::default()
+        }]))
+        .into(),
+    );
+    ctrl.set_plate_tile_hits_for_test(vec![
+        [(100., 100.), (120., 100.), (120., 120.), (100., 120.)].map(|(x, y)| glam::Vec2::new(x, y)),
+    ]);
+    let plates = || doc.read_scene(|s| s.graph().plates().order.len()).unwrap_or(0);
+    assert_eq!(plates(), 1);
+    let at = |x, y| ScreenPoint::new(x, y);
+    ctrl.on_pointer_down(at(110., 110.), PointerModifiers::default());
+    ctrl.on_pointer_up(at(111., 110.), PointerModifiers::default());
+    assert_eq!(plates(), 2, "the tile adds a plate");
+    assert!(ui.get_plate_tabs_visible(), "the new plate's tab is in view");
+    let source = include_str!("../ui/main-window.slint");
+    assert!(source.contains(r#"tile.slot == 5 ? @tr("Add plate")"#));
+    assert!(!source.contains(r#"@tr("Plate {} settings", tile.index)"#));
+}
+
+/// R356: adding a plate, or deleting one, leaves the camera where the user
+/// put it; the view used to jump home every time the plate count changed.
+#[test]
+fn adding_or_deleting_a_plate_keeps_the_view() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let doc = scene_document::SceneDocument::new();
+    let ctrl = Rc::new(viewport::ViewController::new(
+        &ui,
+        doc.clone(),
+        Rc::new(pending_load::WaitingFile::new()),
+        mesh_render::DeviceLoss::default(),
+    ));
+    ctrl.listen_to_document();
+    let graph = sc_scene_edit::SceneFragment::from_leaf_snapshot(
+        std::sync::Arc::new(sc_mesh_fixtures::unit_cube_mesh()),
+        sc_mesh_core::transform::Transform3D::Identity,
+    )
+    .into_scene();
+    doc.take_mesh_scene(graph, "plates.stl".into());
+    ctrl.put_viewport_for_test(800.0, 600.0);
+    // A view the user zoomed into, off the plate's middle.
+    ctrl.set_camera_for_test(glam::Vec3::new(30.0, -20.0, 5.0), 40.0);
+    let view = ctrl.camera_for_test();
+    assert!(view.is_some());
+    doc.add_plate();
+    assert_eq!(slint::Model::row_count(&ui.get_plate_ids()), 2);
+    assert_eq!(ctrl.camera_for_test(), view, "adding a plate");
+    ctrl.remove_active_plate(false);
+    assert_eq!(slint::Model::row_count(&ui.get_plate_ids()), 1);
+    assert_eq!(ctrl.camera_for_test(), view, "deleting a plate");
+}
+
+/// R357: the 2D layer view has no Fit button; a Home icon where Prepare's
+/// sits (bottom left) puts the layer back unzoomed and centred.
+#[test]
+fn the_2d_layer_view_homes_from_the_bottom_left() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1600., 1000.));
+    ui.set_section(WorkspaceSection::Slice);
+    ui.set_preview_3d(false);
+    ui.set_preview_sim(false);
+    ui.show().unwrap();
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Fit").next().is_none(),
+        "the Fit button is gone"
+    );
+    let homes: Vec<_> = ElementHandle::find_by_accessible_label(&ui, "Home view").collect();
+    assert_eq!(homes.len(), 1, "only the 2D view's Home (the 3D cube is hidden)");
+    let (at, size) = (homes[0].absolute_position(), homes[0].size());
+    assert!(at.x < ui.get_settings_width() + 60.0 && at.y > 700.0, "bottom left: {at:?}");
+    assert_eq!((size.width, size.height), (28.0, 28.0));
+    ui.set_preview_zoom(3.0);
+    ui.set_preview_pan_x(40.0);
+    ui.set_preview_pan_y(-25.0);
+    homes[0].invoke_accessible_default_action();
+    assert_eq!((ui.get_preview_zoom(), ui.get_preview_pan_x(), ui.get_preview_pan_y()), (1.0, 0.0, 0.0));
+}
+
+/// R358: hiding the object panel in Prepare hid Preview's print statistics
+/// too, while Preview's layer slider stayed laid out beside that panel.
+/// Preview's panel now always shows; Prepare's still hides.
+#[test]
+fn hiding_the_object_list_leaves_previews_panel() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1600., 1000.));
+    ui.set_scene_present(true);
+    ui.show().unwrap();
+    ui.set_section(WorkspaceSection::Prepare);
+    ui.set_parts_panel_shown(false);
+    assert_eq!(ui.get_right_panel_space(), 0.0, "Prepare's list hides");
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Show object panel (Ctrl+L)").next().is_some());
+    ui.set_section(WorkspaceSection::Slice);
+    assert_eq!(ui.get_right_panel_space(), 284.0, "Preview keeps its panel");
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Show object panel (Ctrl+L)").next().is_none());
+    // Back in Prepare, the list is still hidden as the user left it.
+    ui.set_section(WorkspaceSection::Prepare);
+    assert_eq!(ui.get_right_panel_space(), 0.0);
+    assert!(!ui.get_parts_panel_shown());
+}
+
+/// The maintainer: "get rid of everything called Drop to plate"; parts
+/// settle on the plate by themselves, so the button did nothing. It is in
+/// no menu, panel or context menu.
+#[test]
+fn there_is_no_drop_to_plate() {
+    for source in [
+        include_str!("../ui/main-window.slint"),
+        include_str!("../ui/mesh-viewer.slint"),
+        include_str!("../ui/transform-panel.slint"),
+    ] {
+        assert!(!source.contains("Drop to plate") && !source.contains("drop-to-plate"));
+    }
+}
+
+/// A repaint builds only the cut image on screen (`shown_cut`), so a button
+/// that switches the preview to the 3D view or the simulation must ask for
+/// the layer again: otherwise the view comes up with the image of whatever
+/// layer it last showed.
+#[test]
+fn every_preview_view_button_asks_for_the_layer_again() {
+    let ui = include_str!("../ui/main-window.slint");
+    let switches: Vec<&str> = ui
+        .lines()
+        .filter(|l| l.contains("clicked =>") && (l.contains("root.preview-3d = ") || l.contains("root.preview-sim = true")))
+        .collect();
+    assert!(switches.len() >= 6, "the view buttons were found: {switches:#?}");
+    for line in switches {
+        assert!(line.contains("root.layer-picked()"), "a view switch that does not repaint the layer: {line}");
+    }
+}
+
+/// The 2D layer path is simplified for the zoom shown, so a zoom change must
+/// reach Rust (through `layer-picked`) or zooming in would show the coarse
+/// path made for the fitted view.
+#[test]
+fn a_zoom_change_asks_for_the_layer_again() {
+    let ui = include_str!("../ui/main-window.slint");
+    assert!(ui.contains("changed preview-zoom => { root.layer-picked(); }"));
+}
+
+/// A uniform scale is one edit (one undo step), not one per axis.
+#[test]
+fn a_uniform_scale_commits_once() {
+    let ui = include_str!("../ui/main-window.slint");
+    assert_eq!(ui.matches("root.object-transform-committed(true, 3, t);").count(), 2, "both transform panels");
+    assert!(!ui.contains("root.object-transform-committed(true, 1, t);"), "no per-axis uniform commits");
+}
+
+/// The executable asks Windows for the segment heap: with the default heap,
+/// freeing a large slice took 27 s and an Auto prepare beside it 28 s
+/// instead of 2.5 (the app grew slower over a session until restarted).
+#[test]
+fn the_app_runs_on_the_segment_heap() {
+    let build = include_str!("../build.rs");
+    assert!(build.contains("<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>"));
+    assert!(build.contains("res.set_manifest(SEGMENT_HEAP_MANIFEST);"));
+}
+
+/// The app allocates through mimalloc (measured faster than the Windows
+/// heaps, see main.rs), and its licence is one the notices allow.
+#[test]
+fn the_app_allocates_through_mimalloc() {
+    let main = include_str!("main.rs");
+    assert!(main.contains("#[global_allocator]\nstatic GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;"));
+    let deny = include_str!("../../../deny.toml");
+    assert!(deny.contains("\"MIT\""), "mimalloc is MIT");
 }

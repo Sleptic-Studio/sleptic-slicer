@@ -814,14 +814,14 @@ fn a_scene_built_for_another_device_is_not_installed() {
     assert!(renderer.shown_bounds().is_some());
 }
 
-/// Pixels in the outline's #2f81f7, which neither the parts' tint nor the
-/// plate comes near.
+/// Pixels in the outline's #2f81f7 (R313: blue again), which neither the
+/// parts nor the plate come near.
 fn outline_pixels(bytes: &[u8]) -> usize {
     bytes
         .as_chunks::<4>()
         .0
         .iter()
-        .filter(|p| p[0] < 70 && (110..150).contains(&p[1]) && p[2] > 225)
+        .filter(|p| (30..70).contains(&p[0]) && (110..150).contains(&p[1]) && (230..=255).contains(&p[2]))
         .count()
 }
 
@@ -852,4 +852,247 @@ fn the_selected_part_is_outlined() {
     }
     assert_eq!(counts[0], 0, "no outline without a selection: {counts:?}");
     assert!(counts[1] >= 40, "an outline round the selection: {counts:?}");
+}
+
+/// R309: a face square to the view shows the resin's own colour. The old
+/// lighting multiplied the sRGB colour by a world-fixed light (most of what
+/// one looks at was in its shadow), so Anycubic's Light Beige #F0BF9B came
+/// out a muddy (196, 156, 127).
+#[test]
+fn a_face_towards_the_view_shows_the_resins_colour() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut renderer = renderer(&pair);
+    let (scene, _) = triangle([0., 0., 10.], 1);
+    renderer.prepare_scene(&scene).unwrap();
+    let beige = [0xf0, 0xbf, 0x9b];
+    renderer.look().expect("a look").model_color = model_shade(beige);
+    // From straight above, so the flat triangle faces the camera.
+    let (lo, hi) = renderer.shown_bounds().expect("installed bounds");
+    let mut camera = ViewCamera::new((lo + hi) * 0.5, 5.0);
+    camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+    let texture = renderer
+        .draw_frame(Some(view(&scene, None, None, None)), BED, &camera, 256, 256)
+        .unwrap()
+        .unwrap();
+    let bytes = pixels(&pair, &texture);
+    let mut part: Vec<[u8; 4]> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .filter(|p| i32::from(p[0]) - i32::from(p[2]) > 40)
+        .collect();
+    assert!(part.len() > 100, "the part is in view: {}", part.len());
+    part.sort_by_key(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]));
+    let middle = part[part.len() / 2];
+    for c in 0..3 {
+        let off = (i32::from(middle[c]) - i32::from(beige[c])).abs();
+        assert!(off <= 14, "channel {c}: {middle:?} against {beige:?}");
+    }
+}
+
+/// R313: the outline lies outside the part and never over it, so a small
+/// or detailed part seen from far away is not turned into outline: every
+/// pixel of the part is the same selected or not.
+#[test]
+fn the_outline_never_covers_the_part() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut renderer = renderer(&pair);
+    let (scene, id) = triangle([0., 0., 10.], 1);
+    renderer.prepare_scene(&scene).unwrap();
+    renderer.look().expect("a look").model_color = model_shade([0xf0, 0xbf, 0x9b]);
+    let (lo, hi) = renderer.shown_bounds().expect("installed bounds");
+    let mut camera = ViewCamera::new((lo + hi) * 0.5, 5.0);
+    camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+    let mut shots = Vec::new();
+    for selected in [None, Some(id)] {
+        let texture = renderer
+            .draw_frame(Some(view(&scene, selected, None, None)), BED, &camera, 256, 256)
+            .unwrap()
+            .unwrap();
+        shots.push(pixels(&pair, &texture));
+    }
+    let (plain, selected) = (shots[0].as_chunks::<4>().0, shots[1].as_chunks::<4>().0);
+    let part: Vec<usize> = (0..plain.len()).filter(|&i| i32::from(plain[i][0]) - i32::from(plain[i][2]) > 40).collect();
+    assert!(part.len() > 100);
+    let covered = part.iter().filter(|&&i| plain[i] != selected[i]).count();
+    assert_eq!(covered, 0, "{covered} of {} part pixels changed by the outline", part.len());
+    assert!(outline_pixels(&shots[1]) >= 40, "the outline still shows");
+}
+
+/// R315: clear resin is seen through: the same part in Clear (#dbe7ee)
+/// shows the dark plate behind it, where it used to be an opaque white.
+#[test]
+fn a_clear_resin_shows_what_is_behind_it() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut renderer = renderer(&pair);
+    let (scene, _) = triangle([0., 0., 0.5], 1);
+    renderer.prepare_scene(&scene).unwrap();
+    let (lo, hi) = renderer.shown_bounds().expect("installed bounds");
+    let mut camera = ViewCamera::new((lo + hi) * 0.5, 5.0);
+    camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+    let mut shots = Vec::new();
+    for clear in [false, true] {
+        let look = renderer.look().expect("a look");
+        look.model_color = model_shade([0xdb, 0xe7, 0xee]);
+        look.model_clear = clear;
+        let texture = renderer
+            .draw_frame(Some(view(&scene, None, None, None)), BED, &camera, 256, 256)
+            .unwrap()
+            .unwrap();
+        shots.push(pixels(&pair, &texture));
+    }
+    let (solid, glass) = (shots[0].as_chunks::<4>().0, shots[1].as_chunks::<4>().0);
+    let part: Vec<usize> = (0..solid.len()).filter(|&i| solid[i][..3].iter().all(|&c| c > 170)).collect();
+    assert!(part.len() > 100, "the part is in view: {}", part.len());
+    let mean = |px: &[[u8; 4]]| part.iter().map(|&i| f64::from(px[i][1])).sum::<f64>() / part.len() as f64;
+    assert!(mean(solid) > 190.0, "opaque Clear is near white: {}", mean(solid));
+    assert!(mean(glass) < 150.0, "clear lets the plate show through: {}", mean(glass));
+    assert!(glass.iter().all(|p| p[3] == 255), "the image itself stays opaque");
+}
+
+/// R316: a clear print reads as one body. Surfaces inside it (a shell
+/// inside the model, a support's cone inside its pillar) used to show
+/// through as extra see-through layers; two clear triangles one over the
+/// other now look exactly like the top one alone.
+#[test]
+fn a_clear_print_shows_only_its_nearest_surface() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut shots = Vec::new();
+    for stacked in [false, true] {
+        let mut renderer = renderer(&pair);
+        // The lower one drawn first, as an inner shell may be: depth alone
+        // does not hide it then.
+        let (mut scene, root) = empty();
+        if stacked {
+            append(&mut scene, root, [0., 0., 0.5], 1);
+        }
+        append(&mut scene, root, [0., 0., 0.7], 1);
+        renderer.prepare_scene(&scene).unwrap();
+        let look = renderer.look().expect("a look");
+        look.model_color = model_shade([0xdb, 0xe7, 0xee]);
+        look.model_clear = true;
+        // One camera for both: framing each scene on its own bounds would
+        // move the view.
+        let mut camera = ViewCamera::new(Vec3::new(0.33, 0.33, 0.7), 5.0);
+        camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+        let texture = renderer
+            .draw_frame(Some(view(&scene, None, None, None)), BED, &camera, 256, 256)
+            .unwrap()
+            .unwrap();
+        shots.push(pixels(&pair, &texture));
+    }
+    let differ = shots[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(shots[1].as_chunks::<4>().0)
+        .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 3))
+        .count();
+    assert!(differ < 20, "{differ} pixels show the surface underneath");
+}
+
+/// R355: while the variable layer height tool is open, a model where the
+/// layers are thin is drawn bluer; with no shading it keeps its colour.
+#[test]
+fn thin_layers_shade_the_model_blue() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut renderer = renderer(&pair);
+    let (scene, _) = triangle([0., 0., 0.5], 1);
+    renderer.prepare_scene(&scene).unwrap();
+    let (lo, hi) = renderer.shown_bounds().expect("installed bounds");
+    let mut camera = ViewCamera::new((lo + hi) * 0.5, 5.0);
+    camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+    let mut shots = Vec::new();
+    for shaded in [false, true] {
+        let look = renderer.look().expect("a look");
+        look.model_color = model_shade([0xdb, 0xe7, 0xee]);
+        // 0.01 mm layers everywhere up to 2 mm (the triangle is at 0.5).
+        look.layer_shading = shaded.then(|| {
+            let tops: Vec<i64> = (1..=200).map(|i| i * 10_000).collect();
+            Box::new(LayerShading {
+                top_mm: 2.0,
+                height_mm: 0.05,
+                min_mm: 0.01,
+                hover_mm: -1.0,
+                samples: crate::variable_layers_tool::shading_samples(&tops, 2.0),
+            })
+        });
+        let texture = renderer
+            .draw_frame(Some(view(&scene, None, None, None)), BED, &camera, 256, 256)
+            .unwrap()
+            .unwrap();
+        shots.push(pixels(&pair, &texture));
+    }
+    let (plain, blue) = (shots[0].as_chunks::<4>().0, shots[1].as_chunks::<4>().0);
+    let part: Vec<usize> = (0..plain.len()).filter(|&i| plain[i][..3].iter().all(|&c| c > 170)).collect();
+    assert!(part.len() > 100, "the part is in view: {}", part.len());
+    let lean = |px: &[[u8; 4]]| {
+        part.iter().map(|&i| f64::from(px[i][2]) - f64::from(px[i][0])).sum::<f64>() / part.len() as f64
+    };
+    assert!(lean(blue) > lean(plain) + 40.0, "blue minus red: {} shaded, {} plain", lean(blue), lean(plain));
+}
+
+/// Uploading a scene again (every layout or stack edit does) draws the
+/// buffers the scene before made for the same geometry instead of making
+/// them again; new geometry still gets its own, and the drawing is the same.
+#[test]
+fn a_new_upload_draws_the_old_scenes_buffers_it_still_needs() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut renderer = renderer(&pair);
+    let (mut scene, _) = triangle([0.; 3], 1);
+    let root = scene.roots()[0];
+    append(&mut scene, root, [10., 0., 0.], 2);
+    scene_upload::BUFFERS_MADE.with(|n| n.set(0));
+    renderer.prepare_scene(&scene).unwrap();
+    let first = scene_upload::BUFFERS_MADE.with(|n| n.get());
+    assert!(first >= 1);
+    let camera = camera(&renderer);
+    let drawn = frame(&mut renderer, Some(view(&scene, None, None, None)), &camera);
+    let before = pixels(&pair, &drawn);
+    renderer.prepare_scene(&scene).unwrap();
+    assert_eq!(scene_upload::BUFFERS_MADE.with(|n| n.get()), first, "the same geometry was uploaded again");
+    let drawn = frame(&mut renderer, Some(view(&scene, None, None, None)), &camera);
+    assert!(before == pixels(&pair, &drawn), "the drawing changed");
+    append(&mut scene, root, [20., 0., 0.], 3);
+    renderer.prepare_scene(&scene).unwrap();
+    assert_eq!(scene_upload::BUFFERS_MADE.with(|n| n.get()), first + 1, "new geometry needs its own buffers");
+}
+
+/// A frame writes only the part entries that changed since the last one
+/// (every frame wrote every part's 4 KB entry: 10 MB a frame for a 306-part
+/// stack); changing the selection writes the parts it changes.
+#[test]
+fn a_frame_writes_only_the_part_entries_that_changed() {
+    let Some(pair) = gpu(Profile::Normal) else {
+        return;
+    };
+    let mut renderer = renderer(&pair);
+    let (mut scene, first) = triangle([0.; 3], 1);
+    let root = scene.roots()[0];
+    append(&mut scene, root, [10., 0., 0.], 1);
+    renderer.prepare_scene(&scene).unwrap();
+    let camera = camera(&renderer);
+    let count = || ENTRY_WRITES.with(|n| n.get());
+    let start = count();
+    let drawn = frame(&mut renderer, Some(view(&scene, None, None, None)), &camera);
+    let before = pixels(&pair, &drawn);
+    assert_eq!(count() - start, 2, "a new table takes every entry");
+    let drawn = frame(&mut renderer, Some(view(&scene, None, None, None)), &camera);
+    assert_eq!(count() - start, 2, "an unchanged frame wrote its entries again");
+    assert!(before == pixels(&pair, &drawn));
+    frame(&mut renderer, Some(view(&scene, Some(first), None, None)), &camera);
+    assert_eq!(count() - start, 3, "selecting one part rewrites that part only");
 }

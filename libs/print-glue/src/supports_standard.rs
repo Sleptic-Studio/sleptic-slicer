@@ -50,8 +50,14 @@ pub(super) struct Free {
     /// Index into the caller's contacts.
     pub(super) contact: usize,
     point: DVec3,
-    /// Unit axis of the tip, from the surface towards the joint.
-    dir: DVec3,
+    /// The surface's outward normal at the contact.
+    normal: DVec3,
+    /// Its tip, mm (R347: a tip per contact).
+    tip_mm: f64,
+    /// Whether its support keeps [`super::CROWD_GAP_MM`] from the parts past
+    /// its tip's cone (the planner's contacts, R349), or may come as close as
+    /// before (manual supports; an island's last resort).
+    pub(super) keep_gap: bool,
     joint: DVec3,
     /// The top of the pillar: the joint, or the lower end of an angled arm
     /// that carries the tip clear of the part.
@@ -67,6 +73,9 @@ pub(super) struct Built {
     /// XY, shaft bottom, shaft top, diameter: what bracing needs.
     pub(super) shaft: ([f64; 2], f64, f64, f64),
     pub(super) paths: Vec<BranchPath>,
+    /// Its tips' wider bases (TIP_TAPER), one piece per tip: the caller adds
+    /// each that passes its touching check, last.
+    pub(super) extras: Vec<IndexedMesh>,
 }
 
 /// The tip for `point` and a clear pillar under it, or `None` when the part
@@ -83,6 +92,7 @@ pub(super) fn head(
     settings: &SupportSettings,
     floor: f64,
     plate: Option<[f64; 2]>,
+    keep_gap: bool,
 ) -> Option<Free> {
     let p = DVec3::from_array(point.position.map(f64::from));
     let n = DVec3::from_array(point.normal.map(f64::from)).normalize_or_zero();
@@ -102,10 +112,11 @@ pub(super) fn head(
         flat.normalize() * tilt.sin() - DVec3::Z * tilt.cos()
     };
     let mut tried = [Some(along), Some(DVec3::NEG_Z)];
-    if along.z < -1.0 + 1e-9 {
+    // Straight down only where the surface faces down enough (R348).
+    if along.z < -1.0 + 1e-9 || DVec3::NEG_Z.dot(n) < super::MIN_TIP_FACING {
         tried[1] = None;
     }
-    let under = |at: DVec3| heights.any(tris, at.x, at.y, &|h| h > floor + 1e-5 && h < at.z - 1e-3);
+    let under = |at: DVec3| heights.any_between(tris, at.x, at.y, floor + 1e-5, at.z - 1e-3);
     for dir in tried.into_iter().flatten() {
         let joint = p + dir * tip_length;
         // A model under the joint: the pillar would stand on it or run
@@ -115,13 +126,15 @@ pub(super) fn head(
         }
         let mut diameter = wanted;
         loop {
-            if tip_clear(solid, p, n, dir, joint, diameter / 2.0)
-                && pillar_clear(solid, joint, bottom, diameter / 2.0)
+            if tip_clear(solid, p, n, dir, joint, diameter / 2.0, settings.tip_contact_diameter_mm / 2.0, keep_gap)
+                && pillar_clear(solid, joint, bottom, diameter / 2.0, keep_gap)
             {
                 return Some(Free {
                     contact,
                     point: p,
-                    dir,
+                    normal: n,
+                    tip_mm: settings.tip_contact_diameter_mm,
+                    keep_gap,
                     joint,
                     knee: joint,
                     diameter,
@@ -154,9 +167,9 @@ pub(super) fn head(
     // that cannot leave from one joint may leave from the other (R89).
     let fixed: Vec<(DVec3, DVec3)> = [along, DVec3::NEG_Z]
         .into_iter()
-        .filter(|dir| dir.dot(n) >= 0.15)
+        .filter(|dir| dir.dot(n) >= super::MIN_TIP_FACING)
         .map(|dir| (dir, p + dir * tip_length))
-        .filter(|&(dir, joint)| tip_clear(solid, p, n, dir, joint, arm))
+        .filter(|&(dir, joint)| tip_clear(solid, p, n, dir, joint, arm, settings.tip_contact_diameter_mm / 2.0, keep_gap))
         .collect();
     for angle in angles {
         let tan = angle.to_radians().tan();
@@ -180,7 +193,7 @@ pub(super) fn head(
                 // tip itself leans the way the arm goes.
                 let toward = (h - DVec3::Z).normalize();
                 let tips: Vec<(DVec3, DVec3, Option<usize>)> = if fixed.is_empty() {
-                    if toward.dot(n) < 0.15 {
+                    if toward.dot(n) < super::MIN_TIP_FACING {
                         continue;
                     }
                     vec![(toward, p + toward * tip_length, None)]
@@ -202,12 +215,23 @@ pub(super) fn head(
                     {
                         continue;
                     }
+                    // An arm this way already known to run into the part
+                    // short of this knee rules it out without asking what is
+                    // under it (the same answer: either test alone drops the
+                    // knee; the maintainer: Auto prepare twice as fast, the
+                    // same result).
+                    if let Some(k) = k
+                        && !clear_to[k][step].is_nan()
+                        && (knee - joint).length() > clear_to[k][step]
+                    {
+                        continue;
+                    }
                     if under(knee) {
                         continue;
                     }
                     if let Some(k) = k {
                         if clear_to[k][step].is_nan() {
-                            clear_to[k][step] = clear_length(solid, joint, way, longest, arm);
+                            clear_to[k][step] = clear_length(solid, joint, way, longest, arm, keep_gap);
                         }
                         if (knee - joint).length() > clear_to[k][step] {
                             continue;
@@ -218,17 +242,19 @@ pub(super) fn head(
                     // last. The ball rounding the knee is as wide as the
                     // pillar, all round it, so it keeps the pillar's gap too
                     // (R89).
-                    if !leg_clear(solid, joint, knee, arm)
+                    if !leg_clear(solid, joint, knee, arm, keep_gap)
                         || solid.near(knee, wanted / 2.0 + COLUMN_GAP_MM)
-                        || !pillar_clear(solid, knee, bottom, wanted / 2.0)
-                        || (k.is_none() && !tip_clear(solid, p, n, dir, joint, arm))
+                        || !pillar_clear(solid, knee, bottom, wanted / 2.0, keep_gap)
+                        || (k.is_none() && !tip_clear(solid, p, n, dir, joint, arm, settings.tip_contact_diameter_mm / 2.0, keep_gap))
                     {
                         continue;
                     }
                     return Some(Free {
                         contact,
                         point: p,
-                        dir,
+                        normal: n,
+                        tip_mm: settings.tip_contact_diameter_mm,
+                        keep_gap,
                         joint,
                         knee,
                         diameter: wanted,
@@ -248,21 +274,32 @@ fn clear_length(
     dir: DVec3,
     max: f64,
     radius: f64,
+    keep_gap: bool,
 ) -> f64 {
     let step = (radius * 0.45).max(0.05);
+    // The samples, summed as they always were, and the first near a part.
+    let mut samples = Vec::new();
     let mut t = 0.0;
     while t <= max {
-        let gap = if t < 2.0 * radius {
-            radius * 0.9
-        } else {
-            radius + COLUMN_GAP_MM
-        };
-        if solid.near(from + dir * t, gap) {
-            return (t - step).max(0.0);
-        }
+        samples.push(t);
         t += step;
     }
-    f64::INFINITY
+    if samples.is_empty() {
+        return f64::INFINITY;
+    }
+    let gap = |t: f64| {
+        if t >= 2.0 * radius {
+            radius + COLUMN_GAP_MM
+        } else if keep_gap {
+            radius + super::CROWD_GAP_MM
+        } else {
+            radius * 0.9
+        }
+    };
+    match super::first_near(solid, 0, samples.len() - 1, &|i| from + dir * samples[i], &|i| gap(samples[i])) {
+        Some(i) => (samples[i] - step).max(0.0),
+        None => f64::INFINITY,
+    }
 }
 
 /// The diameter of a tree's branches and of angled arms.
@@ -280,23 +317,37 @@ fn tip_clear(
     dir: DVec3,
     joint: DVec3,
     radius: f64,
+    tip_radius: f64,
+    keep_gap: bool,
 ) -> bool {
     let away = dir.dot(n).max(0.2);
     let length = (joint - p).length();
+    // The samples every 0.1 mm from half way, summed as they always were.
+    let mut samples = Vec::new();
     let mut s = length * 0.5;
     while s <= length + 1e-9 {
-        if solid.near(p + dir * s, (0.9 * s * away).min(radius + COLUMN_GAP_MM)) {
-            return false;
-        }
+        samples.push(s);
         s += 0.1;
     }
-    true
+    if samples.is_empty() {
+        return true;
+    }
+    // Past the cone's first 70%, it keeps the gap from every part (R349:
+    // steep cones ran along the surface they held, 0.04 mm off it).
+    let check = |s: f64| {
+        if keep_gap && s >= length * super::CONE_SHARE {
+            tip_radius + (radius - tip_radius).max(0.0) * s / length + super::CROWD_GAP_MM
+        } else {
+            (0.9 * s * away).min(radius + COLUMN_GAP_MM)
+        }
+    };
+    super::clear_run(solid, 0, samples.len() - 1, &|i| p + dir * samples[i], &|i| check(samples[i]))
 }
 
 /// Whether the pillar from `top` down to `bottom` keeps clear of the models.
 /// Just under its top it is as close to the held surface as the tip was;
 /// below that it keeps the full gap.
-fn pillar_clear(solid: &crate::hollow::Tree, top: DVec3, bottom: f64, radius: f64) -> bool {
+fn pillar_clear(solid: &crate::hollow::Tree, top: DVec3, bottom: f64, radius: f64, keep_gap: bool) -> bool {
     let full = top.z - 2.0 * radius;
     (full <= bottom
         || bar_clear(
@@ -305,11 +356,14 @@ fn pillar_clear(solid: &crate::hollow::Tree, top: DVec3, bottom: f64, radius: f6
             [top.x, top.y, full],
             radius + COLUMN_GAP_MM,
         ))
+        // Its top, under the tip's cone, keeps the gap too (R349: it was let
+        // as close to the part as nine tenths of its radius, and a pillar
+        // under a steep tip touched the surface it held).
         && bar_clear(
             solid,
             [top.x, top.y, full.max(bottom)],
             top.to_array(),
-            radius * 0.9,
+            if keep_gap { radius + super::CROWD_GAP_MM } else { radius * 0.9 },
         )
 }
 
@@ -383,6 +437,14 @@ fn junction(
     if na.contacts + nb.contacts > MAX_TREE_CONTACTS {
         return None;
     }
+    // Balanced trees (R346): two nodes join only when neither holds more
+    // than twice the other's contacts, so tips pair off into Ys and Ys into
+    // trunks, as Lychee and Chitubox grow them. A lone tip joining a big
+    // junction ran a long limb to just under it, and a run of those fanned
+    // many tips out of one point like a broom.
+    if na.contacts.max(nb.contacts) > 2 * na.contacts.min(nb.contacts) {
+        return None;
+    }
     // The trunk grows with the contacts it carries, from the shaft diameter
     // to the largest column. Its tips are far weaker than it is (eight
     // 0.4 mm tips have less section than one 1.2 mm pillar), so adding the
@@ -423,10 +485,11 @@ fn junction(
 
 /// A branch from `from` down to `to`: clear of the models, a little closer
 /// where it leaves the joint under the part.
-fn leg_clear(solid: &crate::hollow::Tree, from: DVec3, to: DVec3, radius: f64) -> bool {
+fn leg_clear(solid: &crate::hollow::Tree, from: DVec3, to: DVec3, radius: f64, keep_gap: bool) -> bool {
     let length = (to - from).length();
     let near = from + (to - from) * (2.0 * radius / length).min(1.0);
-    bar_clear(solid, from.to_array(), near.to_array(), radius * 0.9)
+    let start = if keep_gap { radius + super::CROWD_GAP_MM } else { radius * 0.9 };
+    bar_clear(solid, from.to_array(), near.to_array(), start)
         && bar_clear(
             solid,
             near.to_array(),
@@ -468,9 +531,10 @@ pub(super) fn grow(
             if !nodes[merge.a].alive || !nodes[merge.b].alive {
                 continue;
             }
+            let keeps = |i: usize| nodes[i].leaf.map_or(free.iter().any(|f| f.keep_gap), |leaf| free[leaf].keep_gap);
             if [merge.a, merge.b]
                 .iter()
-                .any(|&i| !leg_clear(solid, nodes[i].pos, merge.at, nodes[i].limb(branch) / 2.0))
+                .any(|&i| !leg_clear(solid, nodes[i].pos, merge.at, nodes[i].limb(branch) / 2.0, keeps(i)))
             {
                 continue;
             }
@@ -522,6 +586,58 @@ pub(super) fn grow(
         let mut parts = Vec::new();
         let mut contacts = Vec::new();
         let mut paths = Vec::new();
+        // Where a leaf's tip ends: the radius its cone, the ball under it and
+        // whatever arrives there meet at (R104). Shared by the leaf, the
+        // branch arriving at it and a pillar under it, so the surfaces meet
+        // without a step (R348: a branch arriving full width at a smaller
+        // ball left its flat end sticking out past the joint, a gap).
+        let elbow_of = |leaf: usize| (free[leaf].knee - free[leaf].joint).length() > 1e-6;
+        // Each leaf's tip base, worked out once for the tree: as planned, or
+        // wider where it clears the parts (TIP_TAPER, `built_tip_end`), with
+        // what its base joins below: the arm of an elbow, the pillar under a
+        // lone tip, or the branch from the node it hangs off.
+        let mut parent = vec![usize::MAX; nodes.len()];
+        let mut walk = vec![root];
+        let mut next = 0;
+        while next < walk.len() {
+            let i = walk[next];
+            next += 1;
+            for &child in &nodes[i].children {
+                parent[child] = i;
+                walk.push(child);
+            }
+        }
+        let mut ends = std::collections::HashMap::new();
+        for &i in &walk {
+            let Some(leaf) = nodes[i].leaf else {
+                continue;
+            };
+            let f = &free[leaf];
+            let own_tip = if f.tip_mm == settings.tip_contact_diameter_mm {
+                *settings
+            } else {
+                super::tip_settings(settings, f.tip_mm)
+            };
+            let radius = if i == root { nodes[i].diameter / 2.0 } else { nodes[i].limb(branch) / 2.0 };
+            let tip_length = (f.joint - f.point).length();
+            let neck = if elbow_of(leaf) { radius.min(branch / 2.0) } else { radius };
+            // The ball still stays clear of the surface the tip holds (a
+            // 3 mm pillar's ball reached into the part).
+            let cap = tip_length * 0.6;
+            let planned = super::tip_end_radius(&own_tip, tip_length, neck).min(cap);
+            let member = if elbow_of(leaf) {
+                super::Member::Bar { to: f.knee, radius: neck }
+            } else if i == root {
+                super::Member::Shoulder { down: DVec3::NEG_Z, radius }
+            } else {
+                super::Member::Bar { to: nodes[parent[i]].pos, radius }
+            };
+            ends.insert(leaf, (planned, super::built_tip_end(&own_tip, planned, cap, f.point, f.joint, member, solid)));
+        }
+        // Where a leaf's tip ends as planned: the radius its cone, the ball
+        // under it and whatever arrives there meet at (R104).
+        let leaf_end = |leaf: usize, _radius: f64| -> f64 { ends[&leaf].0 };
+        let mut extras = Vec::new();
         let mut stack = vec![root];
         while let Some(i) = stack.pop() {
             let node = &nodes[i];
@@ -534,9 +650,15 @@ pub(super) fn grow(
             };
             if let Some(leaf) = node.leaf {
                 let f = &free[leaf];
+                // This contact's own tip, when it is not the part's (R347).
+                let own_tip = if f.tip_mm == settings.tip_contact_diameter_mm {
+                    *settings
+                } else {
+                    super::tip_settings(settings, f.tip_mm)
+                };
+                let settings = &own_tip;
                 contacts.push(f.contact);
-                let tip_length = (f.joint - f.point).length();
-                let elbow = (f.knee - f.joint).length() > 1e-6;
+                let elbow = elbow_of(leaf);
                 // Under the tip: the pillar's width, or the arm's when an
                 // arm carries it sideways first.
                 let neck = if elbow {
@@ -545,17 +667,12 @@ pub(super) fn grow(
                     radius
                 };
                 // The cone, its ball and an arm leaving it meet at one radius
-                // (R104: the cone ended wider than its ball, a lip). The
-                // ball still stays clear of the surface the tip holds (a
-                // 3 mm pillar's ball reached into the part).
-                let end = super::tip_end_radius(settings, tip_length, neck).min(tip_length * 0.6);
-                parts.push(tube(
-                    f.point - f.dir * settings.contact_depth_mm,
-                    settings.tip_contact_diameter_mm / 2.0,
-                    f.joint,
-                    end,
-                )?);
+                // (R104: the cone ended wider than its ball, a lip).
+                let end = leaf_end(leaf, radius);
+                parts.push(super::contact_tip(f.point, f.normal, f.joint, end, settings, Some(solid))?);
                 parts.push(ball(f.joint.to_array(), end)?);
+                // Its wider base where that clears the parts (TIP_TAPER).
+                extras.extend(super::tip_extras(f.point, f.joint, settings, end, ends[&leaf].1)?);
                 if elbow {
                     parts.push(tube(f.joint, end, f.knee, neck)?);
                     // The arm is a member like a branch (R91).
@@ -579,7 +696,12 @@ pub(super) fn grow(
             for &child in &node.children {
                 let from = nodes[child].pos;
                 let limb = nodes[child].limb(branch) / 2.0;
-                parts.push(tube(node.pos, limb, from, limb)?);
+                // Into a leaf's joint the branch narrows to its ball (R348).
+                let at_child = match nodes[child].leaf {
+                    Some(l) if !elbow_of(l) => leaf_end(l, limb),
+                    _ => limb,
+                };
+                parts.push(tube(node.pos, limb, from, at_child)?);
                 let delta = from - node.pos;
                 paths.push(BranchPath {
                     length_mm: delta.length(),
@@ -622,11 +744,24 @@ pub(super) fn grow(
         // A thickened pillar narrows back to its own width under the joint.
         let own = nodes[root].diameter / 2.0;
         let taper = (top.z - 2.0 * (radius - own)).max(foot_top);
-        let mut rings = vec![(floor, base), (foot_top, radius)];
+        let mut rings = crate::supports::foot_rings(floor, base, foot_top, radius);
         if radius > own + 1e-9 && taper > foot_top + 1e-6 {
             rings.push((taper, radius));
         }
-        rings.push((top.z, if taper > foot_top + 1e-6 { own } else { radius }));
+        let width = if taper > foot_top + 1e-6 { own } else { radius };
+        // Under a lone tip the pillar narrows at 45 degrees to the tip's
+        // ball, so the two meet without a flat shelf (R348).
+        let end = match nodes[root].leaf {
+            Some(l) if !elbow_of(l) => leaf_end(l, own).min(width),
+            _ => width,
+        };
+        let shoulder = top.z - (width - end);
+        if end < width - 1e-6 && shoulder > rings.last().map_or(f64::NEG_INFINITY, |r| r.0) + 1e-6 {
+            rings.push((shoulder, width));
+            rings.push((top.z, end));
+        } else {
+            rings.push((top.z, width));
+        }
         let vertices = rings
             .iter()
             .flat_map(|&(z, r)| {
@@ -648,13 +783,14 @@ pub(super) fn grow(
             mesh: merge_meshes(parts.iter()).ok_or(SupportError::UnrepresentableGeometry)?,
             shaft: ([top.x, top.y], foot_top, top.z, radius * 2.0),
             paths,
+            extras: std::mem::take(&mut extras),
         });
     }
     Ok(built)
 }
 
 /// A closed round bar from `from` (radius `r0`) to `to` (radius `r1`).
-fn tube(from: DVec3, r0: f64, to: DVec3, r1: f64) -> Result<IndexedMesh, SupportError> {
+pub(super) fn tube(from: DVec3, r0: f64, to: DVec3, r1: f64) -> Result<IndexedMesh, SupportError> {
     let sides = super::sides_for(r0.max(r1));
     let w = (to - from).normalize_or_zero();
     if w == DVec3::ZERO {
@@ -676,4 +812,37 @@ fn tube(from: DVec3, r0: f64, to: DVec3, r1: f64) -> Result<IndexedMesh, Support
         })
         .collect();
     closed_rings(vertices, sides)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(x: f64, contacts: usize) -> Node {
+        Node {
+            pos: DVec3::new(x, 0.0, 20.0),
+            diameter: 1.0,
+            children: Vec::new(),
+            contacts,
+            leaf: (contacts == 1).then_some(0),
+            alive: true,
+        }
+    }
+
+    /// R346: a lone tip does not join a junction holding three or more
+    /// contacts (a run of those fanned tips out of one point); tips pair
+    /// off, and pairs join pairs.
+    #[test]
+    fn trees_pair_off_instead_of_fanning_out() {
+        let settings = SupportSettings::default();
+        let joins = |a: usize, b: usize| {
+            let nodes = [node(0.0, a), node(2.0, b)];
+            junction(&nodes, 0, 1, &settings, 0.0).is_some()
+        };
+        assert!(joins(1, 1), "two tips pair off");
+        assert!(joins(1, 2), "a tip joins a pair");
+        assert!(joins(2, 2) && joins(2, 4), "pairs join pairs");
+        assert!(!joins(1, 3), "a tip does not join a junction of three");
+        assert!(!joins(1, 4) && !joins(2, 5), "or anything twice its size");
+    }
 }

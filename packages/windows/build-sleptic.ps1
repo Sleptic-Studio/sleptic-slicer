@@ -296,6 +296,12 @@ if ($LicenseConfig -notmatch '(?m)^text_file\s*=\s*"([^"]+)"') { throw 'Missing 
 $LicenseSource = Join-Path (Join-Path $RepoRoot 'apps\slicer-gui\assets\license') $Matches[1]
 Copy-Item $LicenseSource (Join-Path $ScriptDir 'license.txt') -Force
 
+# The third-party notices installed beside the binaries: every shipped crate's
+# licence texts, the C/C++ libraries bundled in them and the font. Refuses
+# to go on if a shipped crate has no licence text.
+& python -I (Join-Path $RepoRoot 'scripts\dev\third_party_notices.py') (Join-Path $Stage 'THIRD_PARTY_NOTICES.txt') --check
+if ($LASTEXITCODE -ne 0) { throw 'THIRD_PARTY_NOTICES could not be made: a shipped crate has no licence text.' }
+
 # --- Package -----------------------------------------------------------
 
 $Iscc = Find-Iscc

@@ -100,6 +100,7 @@ fn clean_exit_waits_for_in_flight_snapshot_before_deleting_recovery() {
     let file = Rc::new(RecoveryFile::claim(path.clone()).unwrap());
     let worker = std::thread::spawn(move || {
         fs::write(path, b"last snapshot").unwrap();
+        true
     });
     let autosave = Autosave {
         timer: slint::Timer::default(),
@@ -156,8 +157,9 @@ fn saving_invalidates_snapshot_immediately_but_keeps_live_lock() {
     let file = Rc::new(RecoveryFile::claim(path.clone()).unwrap());
     let worker = Rc::new(RefCell::new(Some(std::thread::spawn(move || {
         fs::write(path, b"old unsaved state").unwrap();
+        true
     }))));
-    let _subscription = watch_saved_document(&doc, &file, &worker);
+    let _subscription = watch_saved_document(&doc, &file, &worker, &Rc::default());
     doc.note_saved();
     assert!(!file.path.exists());
     assert!(worker.borrow().is_none());
@@ -264,4 +266,48 @@ fn second_process_preserves_live_lock_and_sweeps_it_after_death() {
     child.wait().unwrap();
     assert!(pending(dir.path()).is_empty());
     assert!(!lock.exists());
+}
+
+// A snapshot compresses on a small pool of its own (one that fell due
+// mid-slice took every core from the slice), and writes the same bytes as
+// on the shared pool.
+#[test]
+fn a_recovery_snapshot_is_written_on_its_own_small_pool_with_the_same_bytes() {
+    assert_eq!(on_recovery_pool(rayon::current_num_threads), RECOVERY_THREADS);
+    let dir = tempfile::tempdir().unwrap();
+    let doc = SceneDocument::new();
+    doc.take_mesh_scene(sc_scene::Scene::from(sc_mesh_fixtures::unit_cube_mesh()), PathBuf::from("cube.stl"));
+    let payload = doc.project_payload(None, None);
+    let shared = dir.path().join("shared.3mf");
+    let own = dir.path().join("own.3mf");
+    scene_save::ProjectSnapshot::of_document_without_slices(&doc, payload.clone(), shared.clone())
+        .unwrap()
+        .write(|_, _, _| {})
+        .unwrap();
+    let bundle = scene_save::ProjectSnapshot::of_document_without_slices(&doc, payload, own.clone()).unwrap();
+    on_recovery_pool(|| bundle.write(|_, _, _| {})).unwrap();
+    assert_eq!(fs::read(&shared).unwrap(), fs::read(&own).unwrap());
+}
+
+// A document unchanged since the last snapshot written is not written
+// again; a failed write, a removed snapshot or a change writes one.
+#[test]
+fn an_unchanged_document_is_not_snapshotted_again() {
+    let doc = SceneDocument::new();
+    doc.take_mesh_scene(sc_scene::Scene::from(sc_mesh_fixtures::unit_cube_mesh()), PathBuf::from("cube.stl"));
+    let key = || (doc.revision(), doc.project_payload(None, None));
+    let mut snapshots = Snapshots::default();
+    assert!(snapshots.worth_writing(&key()));
+    snapshots.started(key());
+    snapshots.ended(false);
+    assert!(snapshots.worth_writing(&key()), "a failed write counted as written");
+    snapshots.started(key());
+    snapshots.ended(true);
+    assert!(!snapshots.worth_writing(&key()), "the same document was written again");
+    snapshots.removed();
+    assert!(snapshots.worth_writing(&key()), "a removed snapshot counted as on disk");
+    snapshots.started(key());
+    snapshots.ended(true);
+    doc.choose_printer(Some("sleptic-diy-msla".parse().unwrap()));
+    assert!(snapshots.worth_writing(&key()), "a changed document was not written");
 }

@@ -113,5 +113,5 @@ pub(super) fn convert(record: MaterialRecord) -> Result<MaterialProfile, RecordP
         scale_compensation_pct,
         ..MaterialDefaults::default()
     };
-    Ok(MaterialProfile { extension: false, identity, intent, defaults, per_printer })
+    Ok(MaterialProfile { extension: false, identity, intent, defaults, per_printer, variants: Vec::new() })
 }

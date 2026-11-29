@@ -395,3 +395,145 @@ fn a_slanted_through_hole_closes() {
     assert!(closed_manifold(&result.mesh));
     assert!(result.saved_mm3 > 50.0, "{}", result.saved_mm3);
 }
+
+/// R282: automatic drain holes go through the cavity floor's own wall and
+/// stop just past the outside. They used to run down to the model's lowest
+/// point, cutting through any other part of the model below the cavity
+/// (here a thin plate 15 mm under the hollow cube's floor).
+#[test]
+fn drain_holes_stop_past_the_floor_wall() {
+    let mut source = cube();
+    let offset = source.vertices.len() as u32;
+    let plate = sc_scene::bake_mesh_to_world(
+        &sc_mesh_fixtures::unit_cube_mesh(),
+        &Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([30.0, 30.0, 2.0])),
+    )
+    .unwrap();
+    // The cube spans z -10..10; the plate -26..-24.
+    source.vertices.extend(plate.vertices.iter().map(|v| {
+        let mut p = v.coords();
+        p[2] -= 25.0;
+        sc_mesh_core::Vertex::new(p)
+    }));
+    source.faces.extend(plate.faces.iter().map(|f| {
+        sc_mesh_core::IndexedTriangle::from_raw_indices(f.normal, f.vertices.map(|v| u32::from(v) + offset))
+    }));
+    let hollowed = hollow(&source, 2.0).unwrap();
+    let holes = drain_holes(&source, &hollowed, 3.0);
+    assert_eq!(holes.len(), 2);
+    for hole in &holes {
+        let end = hole.position[2] - hole.depth_mm;
+        // Past the cube's bottom (z = -10), nowhere near the plate (top z = -24).
+        assert!(end < -10.0 && end > -12.0, "{hole:?}");
+    }
+    let drilled = drill_hollowed(hollowed, &holes);
+    assert!(drilled.skipped_holes.is_empty());
+    assert!(closed_manifold(&drilled.mesh));
+    // The plate is untouched: still 8 vertices at its corners.
+    let plate_corners = drilled
+        .mesh
+        .vertices
+        .iter()
+        .filter(|v| v.coords()[2] < -20.0)
+        .count();
+    assert_eq!(plate_corners, 8);
+}
+
+/// R282: a pocket too small to be worth draining stays solid instead of
+/// getting its own two drain holes (a pumpkin came out with 304 cavities).
+#[test]
+fn small_pockets_stay_solid() {
+    let mut source = cube();
+    let offset = source.vertices.len() as u32;
+    let small = sc_scene::bake_mesh_to_world(
+        &sc_mesh_fixtures::unit_cube_mesh(),
+        &Transform3D::Affine(AffineTransform3D::from_uniform_scale(6.0)),
+    )
+    .unwrap();
+    source.vertices.extend(small.vertices.iter().map(|v| {
+        let mut p = v.coords();
+        p[0] += 30.0;
+        sc_mesh_core::Vertex::new(p)
+    }));
+    source.faces.extend(small.faces.iter().map(|f| {
+        sc_mesh_core::IndexedTriangle::from_raw_indices(f.normal, f.vertices.map(|v| u32::from(v) + offset))
+    }));
+    let result = hollow(&source, 2.0).unwrap();
+    assert_eq!(result.suggested_holes.len(), 2, "{:?}", result.suggested_holes);
+    assert!(result.suggested_holes.iter().all(|p| p[0] < 15.0));
+    // No cavity wall inside the small cube: its 8 corners are all it has.
+    let near_small = result.mesh.vertices.iter().filter(|v| v.coords()[0] > 25.0).count();
+    assert_eq!(near_small, 8);
+}
+
+/// R282: parts that touch along an edge (an edge of four faces) still have a
+/// clear inside, so the model hollows instead of being refused as broken
+/// (a real figurine with 1,912 such edges and no open ones was refused).
+#[test]
+fn parts_touching_along_an_edge_still_hollow() {
+    let mut source = cube();
+    let offset = source.vertices.len() as u32;
+    let other = cube();
+    source.vertices.extend(other.vertices.iter().map(|v| {
+        let mut p = v.coords();
+        p[0] += 20.0;
+        p[1] += 20.0;
+        sc_mesh_core::Vertex::new(p)
+    }));
+    source.faces.extend(other.faces.iter().map(|f| {
+        sc_mesh_core::IndexedTriangle::from_raw_indices(f.normal, f.vertices.map(|v| u32::from(v) + offset))
+    }));
+    // Weld the shared corners so the touching edge is one edge.
+    let mut ids = std::collections::HashMap::new();
+    let mut vertices = Vec::new();
+    let remap: Vec<u32> = source
+        .vertices
+        .iter()
+        .map(|v| {
+            *ids.entry(v.coords().map(f32::to_bits)).or_insert_with(|| {
+                vertices.push(*v);
+                vertices.len() as u32 - 1
+            })
+        })
+        .collect();
+    source.faces = source
+        .faces
+        .iter()
+        .map(|f| sc_mesh_core::IndexedTriangle::from_raw_indices(f.normal, f.vertices.map(|v| remap[usize::from(v)])))
+        .collect();
+    source.vertices = vertices;
+    let errors = source.validated_faces().unwrap().validate_edge_manifold().unwrap_err();
+    assert!(!errors.is_empty(), "the two cubes share an edge");
+    let result = hollow(&source, 2.0).unwrap();
+    assert_eq!(result.suggested_holes.len(), 4);
+}
+
+/// R289 review: two cavities stacked one above the other each get their
+/// holes; only channels that would really meet (side by side AND at the same
+/// heights) block each other. Holes with no valid diameter are left out.
+#[test]
+fn stacked_cavities_both_drain() {
+    let mut source = cube();
+    let offset = source.vertices.len() as u32;
+    let other = cube();
+    // The second cube 25 mm higher: a 5 mm gap between them.
+    source.vertices.extend(other.vertices.iter().map(|v| {
+        let mut p = v.coords();
+        p[2] += 25.0;
+        sc_mesh_core::Vertex::new(p)
+    }));
+    source.faces.extend(other.faces.iter().map(|f| {
+        sc_mesh_core::IndexedTriangle::from_raw_indices(f.normal, f.vertices.map(|v| u32::from(v) + offset))
+    }));
+    let hollowed = hollow(&source, 2.0).unwrap();
+    let holes = drain_holes(&source, &hollowed, 3.0);
+    let upper = holes.iter().filter(|h| h.position[2] > 12.0).count();
+    let lower = holes.iter().filter(|h| h.position[2] < 0.0).count();
+    assert_eq!((lower, upper), (2, 2), "{holes:?}");
+    // The upper cube's holes end in the gap, above the lower cube.
+    assert!(holes.iter().filter(|h| h.position[2] > 12.0).all(|h| h.position[2] - h.depth_mm > 10.0));
+    let mut bad = holes[0].clone();
+    bad.diameter_mm = f64::NAN;
+    let drilled = drill_hollowed(hollowed, &[bad]);
+    assert_eq!(drilled.skipped_holes, vec![0]);
+}

@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sc_print_glue::{SlicedPlate, SlicingParams, slice_input_fingerprint};
 use sc_print_primitives::{AaLevel, MaterialId, PositiveFiniteMm, PrinterId};
@@ -86,6 +86,10 @@ impl SliceLayerProgress {
 /// the UI thread only shows it.
 pub(crate) struct CompletedSlice {
     merged_contours: ContourStack,
+    /// Each layer's area as a share of the largest ([`layer_areas`]), made
+    /// on the worker: over a 306-part stack's 2.3 million polygons it was a
+    /// pause of the window when the slice landed.
+    layer_areas: Vec<f32>,
     finished_layer_schedule: LayerSchedule,
     input_fingerprint: String,
     profile: SliceProfile,
@@ -473,7 +477,7 @@ impl SliceActionDriver {
         // the document's own choice is `None` while it uses the defaults.
         let (printer, resin) = (params.printer.clone(), params.resin.clone());
         let areas = self.window_handle.upgrade().map(|ui| {
-            let areas = layer_areas(&completed.merged_contours);
+            let areas = completed.layer_areas.clone();
             ui.set_layer_areas(ModelRc::new(VecModel::from(areas.clone())));
             crate::print_risks::publish(&ui, &completed.risks, &completed.profile);
             let islands: Vec<i32> = completed
@@ -488,7 +492,7 @@ impl SliceActionDriver {
         let (tolerant_leaves, dropped_fragments) =
             (completed.tolerant_leaves, completed.dropped_fragments);
         self.slice_scene_document.keep_slice(SliceResult {
-            merged: completed.merged_contours,
+            merged: Arc::new(completed.merged_contours),
             schedule: completed.finished_layer_schedule,
             token: completed.input_fingerprint,
             params,
@@ -646,7 +650,9 @@ fn run_slice_with_overrides(
     minimum_feature_mm: f64,
 ) -> Result<SliceWorkerOutcome, SliceFailure> {
     let (printer_profile, resin_profile) = load_chosen_profiles(printer, resin)?;
+    let phase = Phases::start();
     let repaired = repair_for_slice(scene);
+    phase.done("repair");
     let params = SlicingParams {
         process_overrides: *overrides,
         layer_height_request: overrides.layer_height_mm,
@@ -655,6 +661,7 @@ fn run_slice_with_overrides(
     };
     let run = sc_print_glue::PlateJob::new(&repaired, &printer_profile, &resin_profile, &params).slice(cancel, |p: SliceProgress| progress.record(p), true)
     .map_err(SliceFailure::from)?;
+    phase.done("slice geometry");
     let plate = match run {
         sc_print_glue::SliceRun::Cancelled => return Ok(SliceWorkerOutcome::Aborted),
         sc_print_glue::SliceRun::Completed(plate) => plate,
@@ -699,9 +706,11 @@ fn complete(
     minimum_feature_mm: f64,
 ) -> Result<CompletedSlice, Incomplete> {
     let profile = plate.profile().clone();
-    let schedule = *plate.schedule();
+    let schedule = plate.schedule().clone();
+    let phase = Phases::start();
     let placement = sc_print_glue::scene_placement_risks(sliced_scene, plate.leaves(), &profile)
         .map_err(|err| Incomplete::Placement(err.to_string()))?;
+    phase.done("placement risks");
     let tolerant_leaves = plate.leaves().iter().filter(|leaf| leaf.tolerant()).count();
     let dropped_fragments = plate
         .leaves()
@@ -711,6 +720,7 @@ fn complete(
     let merged = plate
         .merge()
         .map_err(|err| Incomplete::Merge(format!("{err:?}")))?;
+    phase.done("merge");
     let mut completed = capture_with_minimum(
         document_scene,
         schedule,
@@ -719,6 +729,7 @@ fn complete(
         minimum_feature_mm,
     )
     .map_err(Incomplete::Capture)?;
+    phase.done("fingerprint and analysis");
     completed.risks.extend(placement);
     completed
         .risks
@@ -755,15 +766,25 @@ fn capture_with_minimum(
     profile: SliceProfile,
     minimum_feature_mm: f64,
 ) -> Result<CompletedSlice, SliceFailure> {
-    let token = slice_input_fingerprint(scene, &schedule)
-        .map_err(|e| SliceFailure::because(Reason::InputKey, e))?
-        .to_token();
     let settings = sc_print_job::RiskSettings {
         minimum_feature_mm,
         ..Default::default()
     };
-    let analysis = sc_print_job::analyze_layers_with_settings(&merged, &profile, settings);
+    // The fingerprint (one thread hashing every mesh: 1.6 GB on a 306-part
+    // plate) is made beside the analysis rather than before it.
+    let (fingerprint, analysis) = std::thread::scope(|scope| {
+        let fingerprint = scope.spawn(|| slice_input_fingerprint(scene, &schedule));
+        #[cfg(test)]
+        BESIDE_ANALYSIS.with(|n| n.set(n.get() + 1));
+        let analysis = sc_print_job::analyze_layers_with_settings(&merged, &profile, settings);
+        (fingerprint.join().expect("the fingerprint thread does not panic"), analysis)
+    });
+    let token = fingerprint
+        .map_err(|e| SliceFailure::because(Reason::InputKey, e))?
+        .to_token();
+    let areas = layer_areas(&merged);
     Ok(CompletedSlice {
+        layer_areas: areas,
         merged_contours: merged,
         finished_layer_schedule: schedule,
         input_fingerprint: token,
@@ -774,6 +795,33 @@ fn capture_with_minimum(
         island_layers: analysis.islands.iter().map(|island| island.layer).collect(),
         risks: analysis.risks,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Analyses run with the fingerprint made beside them.
+    pub(crate) static BESIDE_ANALYSIS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Worker phase times, printed with `SLEPTIC_PROFILE_ANALYSIS` set.
+pub(crate) struct Phases(Option<Cell<Instant>>, &'static str);
+
+impl Phases {
+    fn start() -> Self {
+        Self::start_named("slice")
+    }
+
+    pub(crate) fn start_named(what: &'static str) -> Self {
+        Phases(std::env::var_os("SLEPTIC_PROFILE_ANALYSIS").map(|_| Cell::new(Instant::now())), what)
+    }
+
+    /// Prints the time since the last phase ended and starts the next.
+    pub(crate) fn done(&self, name: &str) {
+        if let Some(since) = &self.0 {
+            eprintln!("{} phase {name}: {:.2} s", self.1, since.get().elapsed().as_secs_f64());
+            since.set(Instant::now());
+        }
+    }
 }
 
 /// The layer Preview opens on: the highest one with any exposed area. The

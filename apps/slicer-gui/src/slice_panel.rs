@@ -18,7 +18,10 @@ use crate::profile_catalog::InstalledProfiles;
 use crate::scene_document::{SceneDocument, DocumentEvent, Watch};
 use crate::slice_selection::{FirstLayerEdit, first_layer_text, read_first_layer_edit};
 use crate::slice_selection::{DropdownRows, dropdown_rows, printer_choices, resin_choices};
-use crate::slice_selection::{ChooserLine, chooser_brands, chooser_lines, printer_items, resin_items};
+use crate::slice_selection::{
+    ChooserItem, ChooserLine, chooser_brands, chooser_group_lines, chooser_groups, chooser_lines, printer_items,
+    resin_items,
+};
 
 pub(crate) struct SliceProfileControls {
     profile_catalog_handle: Rc<RefCell<Rc<InstalledProfiles>>>,
@@ -32,12 +35,20 @@ pub(crate) struct SliceProfileControls {
     // The rows behind the full-catalog chooser (R101), in display order;
     // none for a heading.
     chooser_printers: RefCell<Vec<Option<PrinterId>>>,
-    chooser_resins: RefCell<Vec<Option<MaterialId>>>,
-    // The brands the chooser filters by, in its order ("All" is not one).
+    chooser_resins: RefCell<Vec<Option<ResinChoice>>>,
+    // The brands the chooser filters by, in its order ("Yours" and "All"
+    // are not ones).
     chooser_brands: RefCell<Vec<String>>,
+    // The brand's group (series or resin kind) open in the chooser (R293);
+    // none shows the brand's groups as cards.
+    chooser_group: RefCell<Option<String>>,
+    // Per chooser row: the group a series card opens.
+    chooser_group_rows: RefCell<Vec<Option<String>>>,
     // The resin whose support angle the Supports panel last took, so a
     // refresh does not overwrite the user's own edit of it.
     support_angle_resin: RefCell<Option<MaterialId>>,
+    // The resin open in the tuning panel (R338), with the texts as typed.
+    tuning: RefCell<Option<crate::resin_tuning::ResinTuning>>,
     // Held for as long as the window lives; dropping these controls ends
     // both subscriptions.
     profile_document_subscription: RefCell<Option<Watch>>,
@@ -66,7 +77,10 @@ impl SliceProfileControls {
             chooser_printers: RefCell::new(Vec::new()),
             chooser_resins: RefCell::new(Vec::new()),
             chooser_brands: RefCell::new(Vec::new()),
+            chooser_group: RefCell::new(None),
+            chooser_group_rows: RefCell::new(Vec::new()),
             support_angle_resin: RefCell::new(None),
+            tuning: RefCell::new(None),
             profile_document_subscription: RefCell::new(None),
             profile_preferences_subscription: RefCell::new(None),
         });
@@ -83,18 +97,6 @@ impl SliceProfileControls {
             let controls = Rc::clone(&controls);
             ui.on_resin_color_picked(move |index| controls.on_resin_color_picked(index));
         }
-        ui.set_resin_swatches(ModelRc::new(VecModel::from(
-            crate::resin_colors::SWATCHES
-                .iter()
-                .map(|(_, [r, g, b])| slint::Color::from_rgb_u8(*r, *g, *b))
-                .collect::<Vec<_>>(),
-        )));
-        ui.set_resin_swatch_names(ModelRc::new(VecModel::from(
-            crate::resin_colors::SWATCHES
-                .iter()
-                .map(|(name, _)| SharedString::from(crate::i18n::tr!("{} resin", *name).to_string()))
-                .collect::<Vec<_>>(),
-        )));
         {
             let controls = Rc::clone(&controls);
             ui.on_chooser_search_edited(move |_| controls.fill_chooser());
@@ -105,11 +107,44 @@ impl SliceProfileControls {
         }
         {
             let controls = Rc::clone(&controls);
+            ui.on_chooser_group_back(move || {
+                controls.chooser_group.replace(None);
+                controls.fill_chooser();
+            });
+        }
+        {
+            let controls = Rc::clone(&controls);
             ui.on_chooser_star(move |index| controls.on_chooser_star(index));
         }
         {
             let controls = Rc::clone(&controls);
             ui.on_chooser_open_requested(move |kind| controls.open_chooser(kind));
+        }
+        {
+            let controls = Rc::clone(&controls);
+            ui.on_chooser_tune(move |index| controls.on_chooser_tune(index));
+        }
+        {
+            let controls = Rc::clone(&controls);
+            ui.on_chooser_reset(move |index| controls.on_chooser_reset(index));
+        }
+        {
+            let controls = Rc::clone(&controls);
+            ui.on_tune_edited(move |index, text| {
+                if let Some(tuning) = controls.tuning.borrow_mut().as_mut()
+                    && let Some(value) = usize::try_from(index).ok().and_then(|i| tuning.values.get_mut(i))
+                {
+                    *value = text.to_string();
+                }
+            });
+        }
+        {
+            let controls = Rc::clone(&controls);
+            ui.on_tune_save(move || controls.on_tune_save());
+        }
+        {
+            let controls = Rc::clone(&controls);
+            ui.on_tune_reset(move || controls.on_tune_reset());
         }
         {
             let controls = Rc::clone(&controls);
@@ -226,9 +261,26 @@ impl SliceProfileControls {
                 .or_else(|| snapshot.default_resin.clone());
             self.slice_profile_document.fill_default_resin(effective);
         }
+        // R314: a built-in resin in use (a default from before, or the
+        // fallback) gives way to a real one.
+        if let Some(instead) = self
+            .slice_profile_document
+            .chosen_resin()
+            .and_then(|id| catalog.resin_instead_of_builtin(&id, &snapshot.favourite_resins))
+        {
+            self.slice_profile_document.choose_resin(Some(instead));
+        }
 
         let doc = &self.slice_profile_document;
-        let (printers, resins) = (printer_choices(catalog.printers()), resin_choices(catalog.resin_list()));
+        let (printers, mut resins) = (printer_choices(catalog.printers()), resin_choices(catalog.resin_list()));
+        // R323: "Anycubic ABS-Like Resin Pro 2", the product in use, where
+        // one resin profile covers several products.
+        for (id, caption) in &mut resins {
+            let product = crate::resin_colors::chosen_product_label(id.as_str());
+            if let Some(entry) = catalog.resin_list().iter().find(|r| &r.id == id).filter(|_| !product.is_empty()) {
+                *caption = format!("{} {}", entry.brand.trim(), product);
+            }
+        }
         let stars = (&snapshot.favourite_printers, &snapshot.favourite_resins);
         let defaults = (snapshot.default_printer.as_ref(), snapshot.default_resin.as_ref());
         let printer = dropdown_rows(&printers, stars.0, defaults.0, doc.chosen_printer().as_ref());
@@ -244,8 +296,13 @@ impl SliceProfileControls {
             .ok()
             .and_then(|i| resin.rows.get(i))
         {
-            // The models are drawn in this colour too (R121).
-            ui.set_resin_color(crate::resin_colors::body_color(option.id.as_str(), &option.caption));
+            // The models are drawn in this colour too (R121); the list is the
+            // products this resin is sold as and their colours (R305).
+            let id = option.id.as_str();
+            ui.set_resin_color(crate::resin_colors::body_color(id, &option.caption));
+            ui.set_resin_color_label(crate::resin_colors::chosen_product_label(id).into());
+            ui.set_resin_clear(crate::resin_colors::chosen(id).is_some_and(|(_, c)| c.clear));
+            ui.set_resin_color_rows(ModelRc::new(VecModel::from(resin_color_rows(id))));
         }
         // Each profile's own picture (R100); none leaves the drawn one.
         use crate::product_pictures::{Kind, picture};
@@ -368,17 +425,17 @@ impl SliceProfileControls {
         }
     }
 
-    /// The colour swatch beside the Resin dropdown: palette entry `index`
-    /// for the selected resin, or -1 to go back to its name's colour.
+    /// A colour in the sidebar's list (R305): the product and colour of the
+    /// selected resin the user has.
     fn on_resin_color_picked(&self, index: i32) {
         let Some(id) = self.slice_profile_document.chosen_resin() else {
             return;
         };
-        let rgb = usize::try_from(index)
-            .ok()
-            .and_then(|i| crate::resin_colors::SWATCHES.get(i))
-            .map(|(_, rgb)| *rgb);
-        crate::resin_colors::set(id.as_str(), rgb);
+        if let Some(pick) = usize::try_from(index).ok().and_then(|i| colour_pick_at(id.as_str(), i)) {
+            crate::resin_colors::set(id.as_str(), Some(pick));
+            // R341: a colour can print with its own settings.
+            self.slice_profile_document.resin_profile_changed();
+        }
         self.rebuild_slice_profile_options();
     }
 
@@ -392,32 +449,44 @@ impl SliceProfileControls {
         ui.set_chooser_kind(kind);
         // Open on the brand of what is in use, so its series are in view.
         let catalog = self.profile_catalog_handle.borrow().clone();
-        let current_brand = if kind == 1 {
+        // Open on the brand and series (or resin kind) of what is in use.
+        let (current_brand, current_group) = if kind == 1 {
             let current = self.slice_profile_document.chosen_printer();
-            catalog.printers().iter().find(|p| Some(&p.id) == current.as_ref()).map(|p| p.printer_maker.clone())
+            printer_items(catalog.printers())
+                .into_iter()
+                .find(|p| Some(&p.id) == current.as_ref())
+                .map(|p| (p.brand, p.group))
+                .unzip()
         } else {
             let current = self.slice_profile_document.chosen_resin();
-            catalog.resin_list().iter().find(|r| Some(&r.id) == current.as_ref()).map(|r| r.brand.clone())
+            resin_items(catalog.resin_list())
+                .into_iter()
+                .find(|r| Some(&r.id) == current.as_ref())
+                .map(|r| (r.brand, r.group))
+                .unzip()
         };
+        self.chooser_group.replace(current_group);
         let brands = if kind == 1 {
             chooser_brands(&printer_items(catalog.printers()))
         } else {
             chooser_brands(&resin_items(catalog.resin_list()))
         };
+        // 0 is "Yours", 1 "All", then the brands.
         let shown = current_brand
             .and_then(|brand| brands.iter().position(|b| b.eq_ignore_ascii_case(brand.trim())))
-            .map_or(0, |at| at + 1);
+            .map_or(1, |at| at + 2);
         ui.set_chooser_brand(i32::try_from(shown).unwrap_or(0));
         self.fill_chooser();
         self.rebuild_slice_profile_options();
     }
 
-    /// A brand in the chooser's list (0 for all of them).
+    /// A brand in the chooser's list (0 "Yours", 1 all of them).
     fn on_chooser_brand(&self, index: i32) {
         let Some(ui) = self.slice_profile_window.upgrade() else {
             return;
         };
         ui.set_chooser_brand(index);
+        self.chooser_group.replace(None);
         self.fill_chooser();
     }
 
@@ -445,78 +514,90 @@ impl SliceProfileControls {
         };
         let kind = ui.get_chooser_kind();
         let printers = printer_items(catalog.printers());
-        let resins = resin_items(catalog.resin_list());
+        // R305: the resins as the products they are sold as (Anycubic's
+        // ABS-like kind lists ABS-Like Resin 2.0, 3.0 and Pro 2, as a printer
+        // series lists its models); "Your resins" lists the profiles.
+        let resins = resin_product_items(catalog.resin_list());
+        let profiles = resin_profile_items(catalog.resin_list());
         let brands = if kind == 1 { chooser_brands(&printers) } else { chooser_brands(&resins) };
-        let mut brand_labels: Vec<SharedString> = vec![crate::i18n::tr!("All").to_string().into()];
+        let mut brand_labels: Vec<SharedString> = vec![
+            if kind == 1 { crate::i18n::tr!("Your printers") } else { crate::i18n::tr!("Your resins") }.to_string().into(),
+            crate::i18n::tr!("All").to_string().into(),
+        ];
         brand_labels.extend(brands.iter().map(|b| SharedString::from(b.as_str())));
         ui.set_chooser_brands(ModelRc::new(VecModel::from(brand_labels)));
-        // A search looks across every brand, so nothing it finds is hidden.
-        let brand = match (search.trim().is_empty(), usize::try_from(ui.get_chooser_brand())) {
-            (true, Ok(at)) if at > 0 => brands.get(at - 1).map(String::as_str),
-            _ => None,
-        };
-        if !search.trim().is_empty() {
-            ui.set_chooser_brand(0);
+        let searching = !search.trim().is_empty();
+        if searching {
+            ui.set_chooser_brand(1);
         }
-        let heading = |text: String| crate::ChooserRow {
-            heading: text.into(),
-            label: SharedString::default(),
-            picture: slint::Image::default(),
-            in_list: false,
-            current: false,
-        };
-        let mut rows = Vec::new();
-        if kind == 1 {
-            let current = self.slice_profile_document.chosen_printer();
-            let lines = chooser_lines(&printers, brand, |item| {
-                matches(&format!("{} {} {}", item.brand, item.group, item.label))
-            });
-            let mut ids = Vec::with_capacity(lines.len());
-            for line in lines {
-                match line {
-                    ChooserLine::Heading(text) => {
-                        rows.push(heading(text));
-                        ids.push(None);
-                    }
-                    ChooserLine::Choice { id, label } => {
-                        rows.push(crate::ChooserRow {
-                            heading: SharedString::default(),
-                            label: label.into(),
-                            picture: picture(Kind::Printer, id.as_str()).unwrap_or_default(),
-                            in_list: snapshot.favourite_printers.contains(&id),
-                            current: current.as_ref() == Some(&id),
-                        });
-                        ids.push(Some(id));
+        let at = usize::try_from(ui.get_chooser_brand()).unwrap_or(1);
+        // What the list shows (R293): your own choices, everything, a brand's
+        // groups as cards, or one group's items.
+        let view = match (searching, at) {
+            (true, _) | (false, 1) => ChooserView::Lines(None),
+            (false, 0) => ChooserView::Yours,
+            (false, n) => match brands.get(n - 2) {
+                None => ChooserView::Lines(None),
+                Some(brand) => {
+                    let groups =
+                        if kind == 1 { chooser_groups(&printers, brand).len() } else { chooser_groups(&resins, brand).len() };
+                    match self.chooser_group.borrow().clone() {
+                        Some(group) => ChooserView::Group(brand.clone(), group),
+                        // One group (or none named): its items at once.
+                        None if groups <= 1 => ChooserView::Lines(Some(brand.clone())),
+                        None => ChooserView::Groups(brand.clone()),
                     }
                 }
-            }
+            },
+        };
+        ui.set_chooser_group_name(match &view {
+            ChooserView::Group(brand, group) if !group.is_empty() => format!("{brand} \u{b7} {group}").into(),
+            ChooserView::Group(brand, _) => brand.as_str().into(),
+            _ => SharedString::default(),
+        });
+        let snapshot_printers = &snapshot.favourite_printers;
+        let snapshot_resins = &snapshot.favourite_resins;
+        let mut group_rows = Vec::new();
+        let rows = if kind == 1 {
+            let current = self.slice_profile_document.chosen_printer();
+            let (rows, ids) = chooser_view_rows(
+                &printers,
+                &view,
+                &matches,
+                |id| snapshot_printers.contains(id),
+                |id| current.as_ref() == Some(id),
+                |id| picture(Kind::Printer, id.as_str()).unwrap_or_default(),
+                &mut group_rows,
+                crate::i18n::tr!("{} printers"),
+            );
             *self.chooser_printers.borrow_mut() = ids;
+            rows
         } else {
             let current = self.slice_profile_document.chosen_resin();
-            let lines = chooser_lines(&resins, brand, |item| {
-                matches(&format!("{} {} {}", item.brand, item.group, item.label))
-            });
-            let mut ids = Vec::with_capacity(lines.len());
-            for line in lines {
-                match line {
-                    ChooserLine::Heading(text) => {
-                        rows.push(heading(text));
-                        ids.push(None);
-                    }
-                    ChooserLine::Choice { id, label } => {
-                        rows.push(crate::ChooserRow {
-                            heading: SharedString::default(),
-                            label: label.into(),
-                            picture: picture(Kind::Resin, id.as_str()).unwrap_or_default(),
-                            in_list: snapshot.favourite_resins.contains(&id),
-                            current: current.as_ref() == Some(&id),
-                        });
-                        ids.push(Some(id));
-                    }
-                }
+            let have = current.as_ref().and_then(|id| crate::resin_colors::chosen(id.as_str())).map(|(p, _)| p.name.clone());
+            let (rows, ids) = chooser_view_rows(
+                if matches!(view, ChooserView::Yours) { &profiles } else { &resins },
+                &view,
+                &matches,
+                |choice| snapshot_resins.contains(&choice.id) && is_product_in_use(choice),
+                |choice| {
+                    current.as_ref() == Some(&choice.id)
+                        && (choice.product.is_empty() || have.as_deref() == Some(choice.product.as_str()))
+                },
+                |choice| picture(Kind::Resin, choice.id.as_str()).unwrap_or_default(),
+                &mut group_rows,
+                crate::i18n::tr!("{} resins"),
+            );
+            // R338: say which resins the user tuned.
+            let libraries = sc_print_profiles::ProfileLibraries::platform_default();
+            let mut rows = rows;
+            for (row, id) in rows.iter_mut().zip(&ids) {
+                row.tuned = id.as_ref().is_some_and(|c| crate::resin_tuning::is_tuned(&libraries, &c.id));
             }
             *self.chooser_resins.borrow_mut() = ids;
-        }
+            rows
+        };
+        *self.chooser_group_rows.borrow_mut() = group_rows;
         *self.chooser_brands.borrow_mut() = brands;
         ui.set_chooser_rows(ModelRc::new(VecModel::from(rows)));
     }
@@ -526,7 +607,15 @@ impl SliceProfileControls {
         let Some(ui) = self.slice_profile_window.upgrade() else {
             return;
         };
-        // A heading is not a choice: the chooser stays open.
+        // A series card opens its series; a heading is not a choice.
+        if let Some(group) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.chooser_group_rows.borrow().get(i).cloned().flatten())
+        {
+            self.chooser_group.replace(Some(group));
+            self.fill_chooser();
+            return;
+        }
         if ui.get_chooser_kind() == 1 {
             let Some(id) = profile_id_at_picker_position(&self.chooser_printers.borrow(), index).flatten() else {
                 return;
@@ -534,11 +623,19 @@ impl SliceProfileControls {
             self.set_favourite_printer(&id, true);
             self.slice_profile_document.choose_printer(Some(id));
         } else {
-            let Some(id) = profile_id_at_picker_position(&self.chooser_resins.borrow(), index).flatten() else {
+            let Some(choice) = profile_id_at_picker_position(&self.chooser_resins.borrow(), index).flatten() else {
                 return;
             };
-            self.set_favourite_resin(&id, true);
-            self.slice_profile_document.choose_resin(Some(id));
+            // A product is the one the user has (R306); the colour is picked
+            // beside the dropdown (R310), kept when this product is sold in
+            // it, else the product's first.
+            use_product(&choice);
+            self.set_favourite_resin(&choice.id, true);
+            if !self.slice_profile_document.choose_resin(Some(choice.id)) {
+                // The same resin in another product (R341: it can print
+                // with its own settings).
+                self.slice_profile_document.resin_profile_changed();
+            }
         }
         ui.set_chooser_kind(0);
         self.rebuild_slice_profile_options();
@@ -555,11 +652,184 @@ impl SliceProfileControls {
                 let keep = !snapshot.favourite_printers.contains(&id);
                 self.set_favourite_printer(&id, keep);
             }
-        } else if let Some(id) = profile_id_at_picker_position(&self.chooser_resins.borrow(), index).flatten() {
-            let keep = !snapshot.favourite_resins.contains(&id);
-            self.set_favourite_resin(&id, keep);
+        } else if let Some(choice) = profile_id_at_picker_position(&self.chooser_resins.borrow(), index).flatten() {
+            // R323: a star belongs to one product. Starring another product of
+            // a starred resin moves the star to it (it becomes the product in
+            // use), it does not unstar the resin.
+            let starred = snapshot.favourite_resins.contains(&choice.id) && is_product_in_use(&choice);
+            if !starred {
+                use_product(&choice);
+            }
+            self.set_favourite_resin(&choice.id, !starred);
+            self.rebuild_slice_profile_options();
         }
         self.fill_chooser();
+    }
+
+    /// The resin behind chooser row `index`, if it is one.
+    fn chooser_resin_at(&self, index: i32) -> Option<MaterialId> {
+        profile_id_at_picker_position(&self.chooser_resins.borrow(), index)
+            .flatten()
+            .map(|choice| choice.id)
+    }
+
+    /// A resin's "..." menu, Tune settings (R338): opens the tuning panel
+    /// with what it prints with on the printer in use.
+    fn on_chooser_tune(&self, index: i32) {
+        if let Some(resin) = self.chooser_resin_at(index) {
+            self.open_tuning(&resin);
+        }
+    }
+
+    pub(crate) fn open_tuning(&self, resin: &MaterialId) {
+        let Some(ui) = self.slice_profile_window.upgrade() else {
+            return;
+        };
+        let printer = self
+            .slice_profile_document
+            .chosen_printer()
+            .or_else(|| self.profile_preferences_bus.current_values().default_printer);
+        let Some(printer) = printer else {
+            ui.set_tune_title(crate::i18n::tr!("Tune resin"));
+            ui.set_tune_subtitle(SharedString::default());
+            ui.set_tune_rows(ModelRc::default());
+            ui.set_tune_message(crate::i18n::tr!("Choose a printer first: settings are tuned for one printer."));
+            ui.set_tune_can_reset(false);
+            self.tuning.replace(None);
+            ui.set_tune_open(true);
+            return;
+        };
+        let libraries = sc_print_profiles::ProfileLibraries::platform_default();
+        let (product, color) = crate::resin_colors::chosen_names(resin.as_str());
+        match crate::resin_tuning::tuning(&libraries, resin, &printer, product.as_deref(), color.as_deref()) {
+            Ok(tuning) => {
+                self.show_tuning(&ui, &tuning);
+                self.tuning.replace(Some(tuning));
+                ui.set_tune_open(true);
+            }
+            Err(error) => {
+                ui.set_tune_message(error.into());
+                ui.set_tune_open(true);
+            }
+        }
+    }
+
+    fn show_tuning(&self, ui: &MainWindow, tuning: &crate::resin_tuning::ResinTuning) {
+        let catalog = self.profile_catalog_handle.borrow().clone();
+        let printer_name = printer_items(catalog.printers())
+            .into_iter()
+            .find(|p| p.id == tuning.printer)
+            .map(|p| if p.brand.is_empty() { p.label } else { format!("{} {}", p.brand, p.label) })
+            .unwrap_or_else(|| tuning.printer.to_string());
+        let named = match (&tuning.product, &tuning.color) {
+            (Some(product), Some(color)) if crate::resin_colors::products(tuning.resin.as_str()).len() > 1 => {
+                format!("{} ({product}, {color})", tuning.name)
+            }
+            (_, Some(color)) => format!("{} ({color})", tuning.name),
+            _ => tuning.name.clone(),
+        };
+        ui.set_tune_title(crate::i18n::tr!("Tune {}", named));
+        let subtitle = if tuning.custom {
+            crate::i18n::tr!("On the {}. This is your own resin, so these are its settings.", printer_name)
+        } else if tuning.manufacturer.is_some() {
+            crate::i18n::tr!(
+                "On the {}. You tuned this resin; the manufacturer's values are under each field.",
+                printer_name
+            )
+        } else {
+            crate::i18n::tr!(
+                "On the {}. These are the manufacturer's settings; change any to tune it. Every plate on this resin uses them.",
+                printer_name
+            )
+        };
+        ui.set_tune_subtitle(subtitle);
+        let rows: Vec<crate::TuneRow> = crate::resin_tuning::FIELDS
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let (label, unit) = field.label();
+                let value = tuning.values.get(i).cloned().unwrap_or_default();
+                let original = tuning
+                    .manufacturer
+                    .as_ref()
+                    .and_then(|m| m.get(i).cloned())
+                    .filter(|o| *o != value)
+                    .unwrap_or_default();
+                crate::TuneRow { label: label.into(), unit: unit.into(), value: value.into(), original: original.into() }
+            })
+            .collect();
+        ui.set_tune_rows(ModelRc::new(VecModel::from(rows)));
+        ui.set_tune_message(SharedString::default());
+        ui.set_tune_can_reset(tuning.manufacturer.is_some());
+    }
+
+    /// The tuning panel's Save: the resin's settings for this printer are
+    /// the typed ones from now on, on every plate that uses it.
+    fn on_tune_save(&self) {
+        let Some(ui) = self.slice_profile_window.upgrade() else {
+            return;
+        };
+        let Some(tuning) = self.tuning.borrow().clone() else {
+            ui.set_tune_open(false);
+            return;
+        };
+        let libraries = sc_print_profiles::ProfileLibraries::platform_default();
+        match crate::resin_tuning::save_tuning(
+            &libraries,
+            &tuning.resin,
+            &tuning.printer,
+            tuning.product.as_deref(),
+            tuning.color.as_deref(),
+            &tuning.values,
+        ) {
+            Ok(()) => {
+                ui.set_tune_open(false);
+                self.tuning.replace(None);
+                self.resin_settings_changed();
+            }
+            Err(error) => ui.set_tune_message(error.into()),
+        }
+    }
+
+    /// The tuning panel's Reset: back to the manufacturer's settings.
+    fn on_tune_reset(&self) {
+        let Some(ui) = self.slice_profile_window.upgrade() else {
+            return;
+        };
+        let Some(tuning) = self.tuning.borrow().clone() else {
+            return;
+        };
+        let libraries = sc_print_profiles::ProfileLibraries::platform_default();
+        match crate::resin_tuning::reset_tuning(&libraries, &tuning.resin) {
+            Ok(()) => {
+                ui.set_tune_open(false);
+                self.tuning.replace(None);
+                self.resin_settings_changed();
+            }
+            Err(error) => ui.set_tune_message(error.into()),
+        }
+    }
+
+    /// A resin's "..." menu, Reset to manufacturer settings.
+    fn on_chooser_reset(&self, index: i32) {
+        let Some(resin) = self.chooser_resin_at(index) else {
+            return;
+        };
+        let libraries = sc_print_profiles::ProfileLibraries::platform_default();
+        if crate::resin_tuning::reset_tuning(&libraries, &resin).is_ok() {
+            self.resin_settings_changed();
+        }
+    }
+
+    /// A resin profile changed on disk: the catalog is read again, the held
+    /// slice is out of date, and the sidebar shows the new values.
+    fn resin_settings_changed(&self) {
+        self.profile_preferences_bus.edit_preferences(|_| PreferenceEdit::Profiles);
+        self.slice_profile_document.resin_profile_changed();
+        self.rebuild_slice_profile_options();
+        if self.slice_profile_window.upgrade().is_some_and(|ui| ui.get_chooser_kind() == 2) {
+            self.fill_chooser();
+        }
     }
 
     fn set_favourite_printer(&self, id: &PrinterId, keep: bool) {
@@ -677,6 +947,72 @@ pub(crate) fn resin_color(name: &str) -> slint::Color {
 
 #[cfg(test)]
 mod resin_color_tests {
+    /// R317: every resin on the maintainer's list is in the catalog, as a
+    /// profile or as a product under one (brand, product as shown).
+    #[test]
+    fn the_maintainers_resin_list_is_in_the_catalog() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+        let catalog = crate::profile_catalog::InstalledProfiles::scan_libraries(
+            &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+        );
+        let shown: Vec<(String, String)> = super::resin_product_items(catalog.resin_list())
+            .into_iter()
+            .map(|i| (i.brand.to_lowercase(), i.label))
+            .collect();
+        let wanted: &[(&str, &[&str])] = &[
+            ("anycubic", &["Standard Resin", "Standard Resin V2", "Standard Resin+", "ABS-Like Resin 2.0", "ABS-Like Resin 3.0",
+                "ABS-Like Resin Pro 2", "Water-Wash Resin 2.0", "Water-Wash ABS-Like Resin 3.0", "Water-Wash ABS-Like Resin V2",
+                "Plant-Based UV Resin 2.0", "High Speed Resin 2.0", "Tough Resin 2.0", "Tough Resin Ultra", "High Clear Resin",
+                "DLP Craftsman Resin", "14K Texture Resin", "Rigid 100 Resin", "Bio Resin"]),
+            ("elegoo", &["Standard Resin", "Standard Resin V2.0", "8K Standard Resin", "ABS-Like Resin V2.0", "ABS-Like Resin V3.0",
+                "8K ABS-Like Resin V3.0", "Water-Washable Resin V2.0", "8K Water-Washable Resin V2.0", "Water-Washable ABS-Like Resin",
+                "8K Water-Washable ABS-Like Resin", "Standard Plant-Based Resin"]),
+            ("sunlu", &["Standard Resin", "Standard Plus Resin", "14K Standard Resin", "ABS-Like Resin", "14K ABS-Like Resin",
+                "Water-Wash Standard Resin", "Water-Wash ABS-Like Resin", "Nylon-Like Resin"]),
+            ("siraya tech", &["Fast ABS-Like", "Fast Tough", "Fast Mecha", "Blu", "Blu Lava", "Blu Easy", "Tenacious",
+                "Tenacious Easy", "Sculpt", "Build", "Cast"]),
+            ("phrozen", &["Aqua 4K", "Aqua 8K", "Aqua Hyperfine", "Aqua Clear Plus", "ABS-Like Resin", "Water-Washable Resin",
+                "Speed Resin", "Speed Plus Resin", "ONYX Impact Plus", "ONYX Rigid Pro 410", "Nylon Green", "Rock-Black Stiff",
+                "TR300 Ultra-High Temp"]),
+            ("formlabs", &["Standard Resin V5", "Clear Resin V5", "Tough 1000 Resin", "Tough 1500 Resin", "Tough 2000 Resin",
+                "Rigid 4000 Resin", "Rigid 10K Resin", "High Temp Resin", "Flexible 80A Resin", "Elastic 50A Resin",
+                "Silicone 40A Resin", "Castable Wax Resin", "Draft Resin", "Flame Retardant Resin", "Precision Model Resin"]),
+            ("liqcreate", &["Premium Tough", "Premium Model", "Strong-X", "Clear Impact", "Deep Blue", "Tough-X", "Flexible-X",
+                "Premium Flex", "Wax Castable", "Dental Model Pro", "Gingiva Mask", "Composite-X"]),
+            ("resione", &["TH72", "F69", "F80", "M58", "G217", "M70", "K+"]),
+            ("esun", &["Water Washable Resin", "PW100 PLA Water-Washable", "PH100 eResin-PLA Pro", "Hard-Tough Resin",
+                "S300 Standard Resin"]),
+        ];
+        let mut missing = Vec::new();
+        for (brand, products) in wanted {
+            for product in *products {
+                if !shown.iter().any(|(b, l)| b == brand && l == product) {
+                    missing.push(format!("{brand}: {product}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "missing: {missing:?}");
+    }
+
+    /// R306, R307: the chooser lists each product by the maker's name: the
+    /// ABS-like profile as its three products, a one-product profile by its
+    /// product's name.
+    #[test]
+    fn the_chooser_lists_products_by_their_names() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+        let catalog = crate::profile_catalog::InstalledProfiles::scan_libraries(
+            &sc_print_profiles::ProfileLibraries::new(None, vec![root]),
+        );
+        let items = super::resin_product_items(catalog.resin_list());
+        let labels = |id: &str| -> Vec<String> {
+            items.iter().filter(|i| i.id.id.as_str() == id).map(|i| i.label.clone()).collect()
+        };
+        assert_eq!(labels("anycubic-abs-like"), ["ABS-Like Resin 2.0", "ABS-Like Resin 3.0", "ABS-Like Resin Pro 2"]);
+        assert_eq!(labels("anycubic-plant-based"), ["Plant-Based UV Resin 2.0"]);
+        assert_eq!(labels("anycubic-tough"), ["Tough Resin Ultra", "Tough Resin 2.0"]);
+        assert!(items.iter().all(|i| !i.id.product.is_empty()), "every resin names its products");
+    }
+
     /// R99: the bottle takes the colour in the resin's name, grey otherwise.
     #[test]
     fn colour_comes_from_the_name() {
@@ -691,4 +1027,202 @@ mod resin_color_tests {
         assert_eq!(rgb("Bread Tough Resin"), [0x9a, 0xa0, 0xa6]);
         assert_eq!(rgb("ABS-Like Grey"), [0x8c, 0x91, 0x96]);
     }
+}
+
+/// What the chooser lists (R293).
+enum ChooserView {
+    /// The favourites: what the dropdown offers, to remove one quickly.
+    Yours,
+    /// Every item (of one brand), with group headings: "All", a search, or
+    /// a brand with a single group.
+    Lines(Option<String>),
+    /// A brand's groups as cards.
+    Groups(String),
+    /// One group of a brand.
+    Group(String, String),
+}
+
+/// A resin in the chooser (R305): a profile and one product sold under it
+/// (empty: the profile as a whole).
+#[derive(Clone, Debug, PartialEq)]
+struct ResinChoice {
+    id: MaterialId,
+    product: String,
+}
+
+/// The chooser's resin items: each profile once per product it is sold as,
+/// named as the maker names the product.
+fn resin_product_items(catalog: &[crate::profile_catalog::CatalogResin]) -> Vec<ChooserItem<ResinChoice>> {
+    resin_items(catalog)
+        .into_iter()
+        .flat_map(|item| {
+            let products = crate::resin_colors::products(item.id.as_str());
+            let named: Vec<String> =
+                products.iter().filter(|p| !p.name.is_empty()).map(|p| p.name.clone()).collect();
+            // Each product by the maker's name for it (R307: a profile with
+            // one product shows that product's name, "Plant-Based UV Resin
+            // 2.0", not the profile's).
+            let choices: Vec<(String, String)> = if named.is_empty() {
+                vec![(item.label.clone(), String::new())]
+            } else {
+                named.into_iter().map(|p| (p.clone(), p)).collect()
+            };
+            choices.into_iter().map(move |(label, product)| ChooserItem {
+                id: ResinChoice { id: item.id.clone(), product },
+                brand: item.brand.clone(),
+                group: item.group.clone(),
+                label,
+            })
+        })
+        .collect()
+}
+
+/// The resin profiles themselves, as "Your resins" lists them.
+fn resin_profile_items(catalog: &[crate::profile_catalog::CatalogResin]) -> Vec<ChooserItem<ResinChoice>> {
+    resin_items(catalog)
+        .into_iter()
+        .map(|item| ChooserItem {
+            id: ResinChoice { id: item.id, product: String::new() },
+            brand: item.brand,
+            group: item.group,
+            label: item.label,
+        })
+        .collect()
+}
+
+/// Whether `choice` is the product of its resin the user has (a whole
+/// profile, with no product named, always is).
+fn is_product_in_use(choice: &ResinChoice) -> bool {
+    choice.product.is_empty()
+        || crate::resin_colors::chosen(choice.id.as_str()).is_some_and(|(p, _)| p.name == choice.product)
+}
+
+/// Makes `choice`'s product the one of its resin the user has, keeping the
+/// colour when that product is sold in it, else its first.
+fn use_product(choice: &ResinChoice) {
+    if choice.product.is_empty() {
+        return;
+    }
+    let id = choice.id.as_str();
+    let kept = crate::resin_colors::chosen(id).map(|(_, c)| c.name.clone());
+    let colours = crate::resin_colors::products(id)
+        .iter()
+        .find(|p| p.name == choice.product)
+        .map(|p| p.colors.as_slice())
+        .unwrap_or_default();
+    let colour = colours
+        .iter()
+        .find(|c| Some(&c.name) == kept.as_ref())
+        .or_else(|| colours.first())
+        .map(|c| c.name.clone());
+    if let Some(color) = colour {
+        crate::resin_colors::set(id, Some(crate::resin_colors::Pick { product: choice.product.clone(), color }));
+    }
+}
+
+/// A chooser row with nothing set.
+fn blank_chooser_row() -> crate::ChooserRow {
+    crate::ChooserRow {
+        heading: SharedString::default(),
+        label: SharedString::default(),
+        picture: slint::Image::default(),
+        in_list: false,
+        current: false,
+        group: false,
+        detail: SharedString::default(),
+        tuned: false,
+    }
+}
+
+/// The swatch's colour list for resin `id` (R310): only the colours the
+/// product the user has is sold in, theirs marked.
+fn resin_color_rows(id: &str) -> Vec<crate::ResinColorRow> {
+    let Some((product, have)) = crate::resin_colors::chosen(id) else {
+        return Vec::new();
+    };
+    product
+        .colors
+        .iter()
+        .map(|color| crate::ResinColorRow {
+            name: color.name.as_str().into(),
+            swatch: slint::Color::from_rgb_u8(color.rgb[0], color.rgb[1], color.rgb[2]),
+            clear: color.clear,
+            current: color.name == have.name,
+        })
+        .collect()
+}
+
+/// The pick behind row `index` of resin `id`'s colour list: that colour of
+/// the product the user has.
+fn colour_pick_at(id: &str, index: usize) -> Option<crate::resin_colors::Pick> {
+    let (product, _) = crate::resin_colors::chosen(id)?;
+    let color = product.colors.get(index)?;
+    Some(crate::resin_colors::Pick { product: product.name.clone(), color: color.name.clone() })
+}
+
+/// The chooser rows of `view` over `items`, and the profile id behind each
+/// row (none for a heading or a card); `group_rows` gets the group each
+/// card opens. `count` words a card's item count ("{} printers").
+#[allow(clippy::too_many_arguments)]
+fn chooser_view_rows<Id: Clone>(
+    items: &[ChooserItem<Id>],
+    view: &ChooserView,
+    matches: &dyn Fn(&str) -> bool,
+    in_list: impl Fn(&Id) -> bool,
+    current: impl Fn(&Id) -> bool,
+    picture: impl Fn(&Id) -> slint::Image,
+    group_rows: &mut Vec<Option<String>>,
+    count: SharedString,
+) -> (Vec<crate::ChooserRow>, Vec<Option<Id>>) {
+    let blank = blank_chooser_row();
+    let choice = |id: &Id, label: String| crate::ChooserRow {
+        label: label.into(),
+        picture: picture(id),
+        in_list: in_list(id),
+        current: current(id),
+        ..blank.clone()
+    };
+    let (mut rows, mut ids) = (Vec::new(), Vec::new());
+    let lines = match view {
+        ChooserView::Groups(brand) => {
+            for (group, n, first) in chooser_groups(items, brand) {
+                rows.push(crate::ChooserRow {
+                    label: if group.is_empty() { brand.as_str().into() } else { group.as_str().into() },
+                    picture: picture(&first),
+                    group: true,
+                    detail: count.replace("{}", &n.to_string()).into(),
+                    ..blank.clone()
+                });
+                ids.push(None);
+                group_rows.push(Some(group));
+            }
+            return (rows, ids);
+        }
+        ChooserView::Yours => items
+            .iter()
+            .filter(|item| in_list(&item.id))
+            .map(|item| {
+                let label = if item.brand.is_empty() { item.label.clone() } else { format!("{} {}", item.brand, item.label) };
+                ChooserLine::Choice { id: item.id.clone(), label }
+            })
+            .collect(),
+        ChooserView::Group(brand, group) => chooser_group_lines(items, brand, group),
+        ChooserView::Lines(brand) => chooser_lines(items, brand.as_deref(), |item| {
+            matches(&format!("{} {} {}", item.brand, item.group, item.label))
+        }),
+    };
+    for line in lines {
+        match line {
+            ChooserLine::Heading(text) => {
+                rows.push(crate::ChooserRow { heading: text.into(), ..blank.clone() });
+                ids.push(None);
+            }
+            ChooserLine::Choice { id, label } => {
+                rows.push(choice(&id, label));
+                ids.push(Some(id));
+            }
+        }
+        group_rows.push(None);
+    }
+    (rows, ids)
 }

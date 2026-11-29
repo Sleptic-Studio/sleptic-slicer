@@ -19,6 +19,10 @@
 //!   SLEPTIC_BENCH_PRINTER=<profile id>    printer (default sleptic-diy-msla)
 //!   SLEPTIC_BENCH_EXPORT=<dir>            supported plate and model as STL
 //!   SLEPTIC_BENCH_TUNED=1                 Auto prepare's tuned support settings (R106)
+//!   SLEPTIC_BENCH_MODE=artistic           Auto prepare's mode: functional
+//!                                         (default), hybrid or artistic; sets
+//!                                         orient's mode and, with TUNED, the
+//!                                         support tuning
 //!   SLEPTIC_BENCH_POINTS=1                list contacts, columns and the
 //!                                         unsupported pose's islands (with
 //!                                         the pixels around each)
@@ -27,7 +31,7 @@ use sc_mesh_core::IndexedMesh;
 use sc_mesh_core::transform::{AffineTransform3D, Transform3D};
 use std::io::Write;
 
-const HEADER: &str = "variant,model,islands,contacts,unreachable,columns_on_part,support_ml,raft_ml,max_slenderness,print_min,height_mm,copies,seconds,error";
+const HEADER: &str = "variant,model,islands,contacts,unreachable,columns_on_part,support_ml,raft_ml,max_slenderness,print_min,height_mm,copies,stepping_mm2,tip_mm,mark_mm2,visible_mark_mm2,clip_mm,clipping_columns,crowded_columns,least_gap_mm,seconds,error";
 
 fn volume_mm3(mesh: &IndexedMesh) -> f64 {
     mesh.faces
@@ -82,6 +86,7 @@ fn apply(
             "raft" => settings.raft = flag(),
             "lattice_raft" => settings.lattice_raft = flag(),
             "skate_raft" => settings.skate_raft = flag(),
+            "dimple_raft" => settings.dimple_raft = flag(),
             "contact_depth_mm" => settings.contact_depth_mm = number(),
             "tree_supports" => settings.tree_supports = flag(),
             "branch_angle_deg" => settings.branch_angle_deg = number(),
@@ -131,6 +136,15 @@ fn r64_prepare_benchmark() {
         sc_print_glue::orient::Context::for_profiles(&printer, &material, &Default::default())
             .unwrap();
     let mut weights = sc_print_glue::orient::Preset::Balanced.weights();
+    let mode = std::env::var("SLEPTIC_BENCH_MODE")
+        .ok()
+        .map(|m| sc_print_glue::orient::PrepareMode::parse(&m).expect("SLEPTIC_BENCH_MODE"))
+        .unwrap_or_default();
+    context.mode = mode;
+    // Auto prepare's poses are weighed with the planner's contacts (R347).
+    if std::env::var("SLEPTIC_BENCH_ENGINE").as_deref() == Ok("planned") {
+        context.support.planned = Some(mode);
+    }
     if let Ok(spec) = std::env::var("SLEPTIC_BENCH_SET") {
         apply(&mut context.support, &mut weights, &spec);
     }
@@ -218,9 +232,20 @@ fn r64_prepare_benchmark() {
             // SLEPTIC_BENCH_EXPLAIN=1: orient's cost terms for the chosen pose
             // and the shortest one, to see why one won.
             if std::env::var("SLEPTIC_BENCH_EXPLAIN").is_ok() {
-                for (label, m) in [("chosen", proposal.chosen), ("shortest", proposal.shortest)] {
+                // The pose as loaded too (a model drawn standing on its base).
+                let loaded = sc_print_glue::orient::measure_with_context(
+                    &scene,
+                    id,
+                    envelope,
+                    context.support.overhang_angle_deg,
+                    context,
+                );
+                for (label, m) in [("chosen", Some(proposal.chosen)), ("shortest", Some(proposal.shortest)), ("as loaded", loaded)] {
+                    let Some(m) = m else { continue };
                     let c = sc_print_glue::orient::user_costs(m, proposal.shortest_minutes);
-                    let total: f64 = c.iter().zip(weights).map(|(c, w)| c * w).sum();
+                    // Weighed as the mode weighs them in the search.
+                    let w = sc_print_glue::orient::mode_weights(weights, context.mode);
+                    let total: f64 = c.iter().zip(w).map(|(c, w)| c * w).sum();
                     eprintln!(
                         "EXPLAIN {name} {label}: costs {c:.1?} weighted {total:.1} contacts {:.1} h {:.1} copies {} zero {} anchored {} min {:.0} peak {:.0} bed {:.0}",
                         m.contacts,
@@ -301,47 +326,7 @@ fn r64_prepare_benchmark() {
                         "ISLAND {name}: layer {} z {z:.2} area {:.3} mm2 at {at:.2?}",
                         island.layer, island.area_mm2
                     );
-                    // The lit pixels around it in its layer (#) and the one
-                    // below (+ where only the layer below is lit).
-                    let width = profile.pixel_resolution().x() as usize;
-                    let lit = |layer: usize| {
-                        let raster = sc_sl1cer::raster::accuracy::rasterize_accurate(
-                            &stack.layers()[layer],
-                            &map,
-                            profile.aa_level(),
-                            0.0,
-                            profile.accuracy(),
-                            layer,
-                        );
-                        let mut on = std::collections::HashSet::new();
-                        let mut at = 0usize;
-                        for run in raster.runs() {
-                            if run.value > 127 {
-                                for k in at..at + run.length as usize {
-                                    on.insert((k % width, k / width));
-                                }
-                            }
-                            at += run.length as usize;
-                        }
-                        on
-                    };
-                    let (here, below) = (lit(island.layer), lit(island.layer - 1));
-                    let (cx, cy) = (island.contact_px.0 as i64, island.contact_px.1 as i64);
-                    for y in cy - 12..=cy + 12 {
-                        let row: String = (cx - 30..=cx + 30)
-                            .map(|x| {
-                                let p = (x.max(0) as usize, y.max(0) as usize);
-                                match (here.contains(&p), below.contains(&p)) {
-                                    (true, _) if (x, y) == (cx, cy) => '@',
-                                    (true, true) => '#',
-                                    (true, false) => 'o',
-                                    (false, true) => '+',
-                                    _ => '.',
-                                }
-                            })
-                            .collect();
-                        eprintln!("  {row}");
-                    }
+                    print_pixels(&stack, &profile, island.layer, island.contact_px);
                 }
             }
             // SLEPTIC_BENCH_TUNED=1: Auto prepare's tuned settings for the
@@ -349,15 +334,31 @@ fn r64_prepare_benchmark() {
             let support = if std::env::var("SLEPTIC_BENCH_TUNED").is_ok() {
                 let volume = profile.build_volume();
                 let part = sc_scene::bake_leaf_to_world(&scene, id).map_err(|e| format!("{e:?}"))?;
-                let choice = sc_print_glue::supports::choose_supports(
+                let choice = sc_print_glue::supports::choose_supports_for_mode(
                     &[part],
                     volume.x_mm() * volume.y_mm(),
                     &support,
+                    mode,
                 );
                 eprintln!("TUNED {name}: load {:.2} {:?}", choice.load, choice.settings);
                 choice.settings
             } else {
                 support
+            };
+            // SLEPTIC_BENCH_ENGINE=planned or classic: the support planner
+            // (docs/SUPPORT_REBUILD_PLAN.md) for this mode, or the overhang
+            // grid with island completion. Unset: whatever the settings say
+            // (TUNED: Auto prepare's, the planner).
+            let support = match std::env::var("SLEPTIC_BENCH_ENGINE").as_deref() {
+                Ok("planned") => sc_print_profiles::support_settings::SupportSettings {
+                    planned: Some(mode),
+                    ..support
+                },
+                Ok("classic") => sc_print_profiles::support_settings::SupportSettings {
+                    planned: None,
+                    ..support
+                },
+                _ => support,
             };
             let supported = std::time::Instant::now();
             let (generated, structure, analysis) =
@@ -369,6 +370,149 @@ fn r64_prepare_benchmark() {
                 "TIME {name}: orient {orient_seconds:.1} s, supports {:.1} s",
                 supported.elapsed().as_secs_f64()
             );
+            if let Some(plan) = structure.plan_report() {
+                eprintln!("PLAN {name}: {plan:?}");
+            }
+            // The exact result, for speed work that must not change it: the
+            // pose and every support vertex, face and contact, bit for bit.
+            {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                format!("{:?}", proposal.delta).hash(&mut h);
+                for mesh in structure.columns.iter().chain(structure.raft.iter()) {
+                    mesh.vertices.len().hash(&mut h);
+                    for v in &mesh.vertices {
+                        v.coords().map(f32::to_bits).hash(&mut h);
+                    }
+                    for f in &mesh.faces {
+                        f.vertices.map(u32::from).hash(&mut h);
+                    }
+                }
+                for p in &structure.points {
+                    p.position.map(f32::to_bits).hash(&mut h);
+                    p.normal.map(f32::to_bits).hash(&mut h);
+                }
+                eprintln!("DIGEST {name}: {:016x} columns {}", h.finish(), structure.columns.len());
+            }
+            // SLEPTIC_BENCH_POINTS=1: the islands still left once supported.
+            if std::env::var("SLEPTIC_BENCH_POINTS").is_ok() {
+                let map = profile.pixel_map();
+                for island in &analysis.islands {
+                    let z = profile
+                        .layer_schedule()
+                        .iter_slab_tops()
+                        .nth(island.layer)
+                        .unwrap_or(0.0);
+                    eprintln!(
+                        "LEFT {name}: layer {} z {z:.2} area {:.4} mm2 at {:.2?}",
+                        island.layer,
+                        island.area_mm2,
+                        map.pixel_to_mm(island.centroid_px)
+                    );
+                    // The support columns nearest to it (index, mm).
+                    let at = map.pixel_to_mm(island.contact_px);
+                    let mut near: Vec<(f64, usize)> = structure
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let d = c
+                                .vertices
+                                .iter()
+                                .map(|v| {
+                                    (f64::from(v[0]) - at.x).powi(2)
+                                        + (f64::from(v[1]) - at.y).powi(2)
+                                        + (f64::from(v[2]) - z).powi(2)
+                                })
+                                .fold(f64::INFINITY, f64::min);
+                            (d.sqrt(), i)
+                        })
+                        .collect();
+                    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    near.truncate(3);
+                    eprintln!("  nearest columns {near:.2?}");
+                }
+                // Their pixels on the supported plate.
+                if !analysis.islands.is_empty()
+                    && let Ok(sc_sl1cer::SliceOutcome::Completed(leaves)) =
+                        sc_sl1cer::api::slice_scene_with_fallback(
+                            &generated,
+                            &profile,
+                            &sc_sl1cer::CancelToken::new(),
+                            |_| {},
+                            true,
+                        )
+                    && let Ok(stack) = {
+                        let tolerant: Vec<(usize, usize)> = leaves
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| l.tolerant())
+                            .map(|(i, l)| (i, l.discarded_fragments()))
+                            .collect();
+                        eprintln!(
+                            "LEFT slicing: {} leaves, {} sliced tolerantly (leaf, discarded): {:?}",
+                            leaves.len(),
+                            tolerant.len(),
+                            &tolerant[..tolerant.len().min(20)]
+                        );
+                        // Which leaves cover each island's contact, or come
+                        // within 0.5 mm of it, in its layer and the two below.
+                        let map = profile.pixel_map();
+                        for island in &analysis.islands {
+                            let at = map.pixel_to_mm(island.contact_px);
+                            for layer in island.layer.saturating_sub(2)..=island.layer {
+                                let mut hits = Vec::new();
+                                for (i, leaf) in leaves.iter().enumerate() {
+                                    let polygons = leaf.stack().layers()[layer].polygons();
+                                    let mut winding = 0i32;
+                                    let mut nearest = f64::INFINITY;
+                                    for polygon in polygons {
+                                        for ring in std::iter::once(polygon.outer()).chain(polygon.holes()) {
+                                            let v = ring.vertices();
+                                            for k in 0..v.len() {
+                                                let (a, b) = (v[k], v[(k + 1) % v.len()]);
+                                                if (a.y <= at.y) != (b.y <= at.y) {
+                                                    let x = a.x + (at.y - a.y) * (b.x - a.x) / (b.y - a.y);
+                                                    if x > at.x {
+                                                        winding += if b.y > a.y { 1 } else { -1 };
+                                                    }
+                                                }
+                                                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                                                let t = (((at.x - a.x) * dx + (at.y - a.y) * dy) / (dx * dx + dy * dy).max(1e-18)).clamp(0.0, 1.0);
+                                                nearest = nearest.min((a.x + t * dx - at.x).hypot(a.y + t * dy - at.y));
+                                            }
+                                        }
+                                    }
+                                    if winding != 0 || nearest < 0.5 {
+                                        hits.push((i, winding != 0, (nearest * 1000.0).round() / 1000.0));
+                                    }
+                                }
+                                eprintln!(
+                                    "LEFT cover: island layer {} at ({:.3}, {:.3}): layer {layer} z {:.3} leaves (index, covers, outline mm) {hits:?}",
+                                    island.layer,
+                                    at.x,
+                                    at.y,
+                                    leaves[0].stack().layers()[layer].z_mm()
+                                );
+                            }
+                        }
+                        sc_sl1cer::contour::merge_stacks(
+                            leaves.into_iter().map(|l| l.into_stack()).collect(),
+                        )
+                    }
+                {
+                    for island in &analysis.islands {
+                        for layer in (island.layer.saturating_sub(2)..=island.layer).rev() {
+                            eprintln!(
+                                "LEFT pixels: layer {layer} (island at {}), z {:.3}",
+                                island.layer,
+                                stack.layers()[layer].z_mm()
+                            );
+                            print_pixels(&stack, &profile, layer, island.contact_px);
+                        }
+                    }
+                }
+            }
             let lifted =
                 sc_scene::bake_leaf_to_world(&generated, id).map_err(|e| format!("{e:?}"))?;
             // SLEPTIC_BENCH_EXPORT=<dir>: the supported plate as one STL, to
@@ -454,6 +598,18 @@ fn r64_prepare_benchmark() {
                         > floor + 0.05
                 })
                 .count();
+            // The support planner sizes each part's tips itself.
+            let tip = structure
+                .plan_report()
+                .map(|p| p.tip_mm)
+                .filter(|t| *t > 0.0)
+                .unwrap_or(support.tip_contact_diameter_mm);
+            // R348: supports reaching into the part past their tips' discs.
+            let clipping = sc_print_glue::supports::support_clipping(&generated, &structure, &support)
+                .map_err(|e| format!("{e:?}"))?;
+            if clipping.columns > 0 || clipping.crowded > 0 {
+                eprintln!("CLIP {name}: {clipping:.3?}");
+            }
             let support: f64 = structure.columns.iter().map(volume_mm3).sum();
             let raft = structure.raft.as_ref().map_or(0.0, volume_mm3);
             let slender = structure
@@ -462,8 +618,28 @@ fn r64_prepare_benchmark() {
                 .map(slenderness)
                 .fold(0.0, f64::max);
             let m = proposal.chosen;
+            // How the pose prints, measured the same way in every mode: its
+            // visible stepping at the printer's layer and pixel, and the
+            // area of part surface its tips scar.
+            let posed = sc_scene::bake_leaf_to_world(&scene, id).map_err(|e| format!("{e:?}"))?;
+            let stepping = sc_print_glue::orient::mesh_stepping(
+                &posed,
+                context.layer_height_mm,
+                context.pixel_mm(),
+            );
+            // Each contact's tip scar: its own tip where the planner gave it
+            // one (R347), else the part's.
+            let scar = |p: &sc_print_glue::supports::SupportPoint| {
+                let t = structure.contact_tip_mm(p).unwrap_or(tip);
+                std::f64::consts::PI * t * t / 4.0
+            };
+            let marks: f64 = structure.points.iter().map(scar).sum();
+            // The part of it people see when the part stands as loaded.
+            let seen = sc_print_glue::supports::contact_visibility(&generated, id, &structure.points)
+                .map_err(|e| format!("{e:?}"))?;
+            let visible_marks: f64 = structure.points.iter().zip(&seen).map(|(p, v)| scar(p) * v).sum();
             Ok(format!(
-                "{},{},{},{},{:.3},{:.3},{:.1},{:.1},{:.1},{}",
+                "{},{},{},{},{:.3},{:.3},{:.1},{:.1},{:.1},{},{:.0},{:.3},{:.2},{:.2},{:.3},{},{},{:.3}",
                 analysis.islands.len(),
                 structure.points.len(),
                 unreachable,
@@ -473,7 +649,15 @@ fn r64_prepare_benchmark() {
                 slender,
                 m.print_minutes,
                 m.height,
-                m.copies
+                m.copies,
+                stepping,
+                tip,
+                marks,
+                visible_marks,
+                clipping.deepest_mm,
+                clipping.columns,
+                clipping.crowded,
+                clipping.least_gap_mm
             ))
         })();
         let seconds = start.elapsed().as_secs_f64();
@@ -483,7 +667,7 @@ fn r64_prepare_benchmark() {
                 name.replace(',', ";")
             ),
             Err(error) => format!(
-                "{variant},{},,,,,,,,,,,{seconds:.1},{}",
+                "{variant},{},,,,,,,,,,,,,,,,,,,{seconds:.1},{}",
                 name.replace(',', ";"),
                 error.replace(',', ";")
             ),
@@ -492,5 +676,55 @@ fn r64_prepare_benchmark() {
         if let Some(file) = out.as_mut() {
             writeln!(file, "{row}").unwrap();
         }
+    }
+}
+
+/// The lit pixels around `contact` in `layer` (#, o where the layer below is
+/// dark there) and the layer below (+), on stderr.
+fn print_pixels(
+    stack: &sc_sl1cer::contour::ContourStack,
+    profile: &sc_sl1cer::profile::SliceProfile,
+    layer: usize,
+    contact: (f64, f64),
+) {
+    let map = profile.pixel_map();
+    let width = profile.pixel_resolution().x() as usize;
+    let lit = |layer: usize| {
+        let raster = sc_sl1cer::raster::accuracy::rasterize_accurate(
+            &stack.layers()[layer],
+            &map,
+            profile.aa_level(),
+            0.0,
+            profile.accuracy(),
+            layer,
+        );
+        let mut on = std::collections::HashSet::new();
+        let mut at = 0usize;
+        for run in raster.runs() {
+            if run.value > 127 {
+                for k in at..at + run.length as usize {
+                    on.insert((k % width, k / width));
+                }
+            }
+            at += run.length as usize;
+        }
+        on
+    };
+    let (here, below) = (lit(layer), lit(layer.saturating_sub(1)));
+    let (cx, cy) = (contact.0 as i64, contact.1 as i64);
+    for y in cy - 12..=cy + 12 {
+        let row: String = (cx - 30..=cx + 30)
+            .map(|x| {
+                let p = (x.max(0) as usize, y.max(0) as usize);
+                match (here.contains(&p), below.contains(&p)) {
+                    (true, _) if (x, y) == (cx, cy) => '@',
+                    (true, true) => '#',
+                    (true, false) => 'o',
+                    (false, true) => '+',
+                    _ => '.',
+                }
+            })
+            .collect();
+        eprintln!("  {row}");
     }
 }

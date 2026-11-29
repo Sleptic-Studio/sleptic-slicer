@@ -1,0 +1,149 @@
+// Copyright (c) 2026 Sleptic
+// SPDX-License-Identifier: LicenseRef-Sleptic-Source-1.0
+// Check box and slider in the workspace's accent (R293): the std widgets
+// keep Slint's own blue whatever the area, which clashed with the yellow
+// Preview and the red Device page. Same properties and callbacks as the std
+// ones the main window uses, so they drop in.
+
+import { ShellTheme } from "theme.slint";
+
+export component CheckBox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    min-height: 24px;
+    preferred-width: label.preferred-width + 28px;
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.flip(); }
+
+    function flip() {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: root.checked ? ShellTheme.accent : transparent;
+                border-width: root.checked ? 0px : 1.5px;
+                border-color: touch.has-hover && root.enabled ? ShellTheme.accent : ShellTheme.muted;
+                opacity: root.enabled ? 1 : 0.5;
+                if root.checked: Path {
+                    width: 12px;
+                    height: 12px;
+                    x: 3px;
+                    y: 3px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    commands: "M 2 6.5 L 5 9.5 L 10 3";
+                    stroke: ShellTheme.accent-text;
+                    stroke-width: 2px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                }
+            }
+        }
+        label := Text {
+            text: root.text;
+            color: root.enabled ? ShellTheme.text : ShellTheme.muted;
+            vertical-alignment: center;
+            font-size: 13px;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.flip(); }
+    }
+}
+
+export component Slider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in-out property <float> value: 0;
+    in property <bool> enabled: true;
+    callback changed(float);
+
+    min-height: 24px;
+    min-width: 60px;
+    accessible-role: slider;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-enabled: root.enabled;
+
+    property <float> share: root.maximum > root.minimum
+        ? Math.max(0, Math.min(1, (root.value - root.minimum) / (root.maximum - root.minimum)))
+        : 0;
+    property <length> knob: 14px;
+    property <length> travel: root.width - self.knob;
+
+    // The value under `x`, snapped to the step.
+    function set-from(x: length) {
+        let raw = root.minimum + Math.max(0, Math.min(1, (x - root.knob / 2) / Math.max(1px, root.travel))) * (root.maximum - root.minimum);
+        let snapped = root.step > 0 ? root.minimum + Math.round((raw - root.minimum) / root.step) * root.step : raw;
+        if snapped != root.value {
+            root.value = snapped;
+            root.changed(snapped);
+        }
+    }
+
+    Rectangle {
+        x: root.knob / 2;
+        y: (root.height - 4px) / 2;
+        width: root.travel;
+        height: 4px;
+        border-radius: 2px;
+        background: ShellTheme.border;
+    }
+    Rectangle {
+        x: root.knob / 2;
+        y: (root.height - 4px) / 2;
+        width: root.travel * root.share;
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled ? ShellTheme.accent : ShellTheme.muted;
+    }
+    Rectangle {
+        x: root.travel * root.share;
+        y: (root.height - root.knob) / 2;
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: root.enabled ? ShellTheme.accent : ShellTheme.muted;
+        border-width: 2px;
+        border-color: ShellTheme.panel;
+        drop-shadow-blur: touch.has-hover ? 4px : 0px;
+        drop-shadow-color: ShellTheme.shadow;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.set-from(self.mouse-x);
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.set-from(self.mouse-x);
+            }
+        }
+    }
+}

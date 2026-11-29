@@ -49,3 +49,18 @@ fn clipping_is_slice_only_and_keeps_the_unvalidated_float_cast() {
         }
     }
 }
+
+#[test]
+fn a_repaint_keeps_up_only_the_cut_image_on_screen() {
+    use super::{ShownCut, shown_cut};
+    // Slice: the 3D view shows the cut face, the 2D view and the simulation
+    // the layer path; neither builds the hidden one.
+    assert_eq!(shown_cut(Slice, true), ShownCut { face: true, layer_image: false });
+    assert_eq!(shown_cut(Slice, false), ShownCut { face: false, layer_image: true });
+    // Elsewhere there is no cut: the face is still refreshed so it is cleared.
+    for section in [Prepare, Transform] {
+        for preview_3d in [true, false] {
+            assert_eq!(shown_cut(section, preview_3d), ShownCut { face: true, layer_image: false });
+        }
+    }
+}

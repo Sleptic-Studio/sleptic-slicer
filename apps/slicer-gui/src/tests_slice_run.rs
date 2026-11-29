@@ -433,3 +433,24 @@ fn a_recipe_slice_is_taken_as_the_plates_slice() {
     assert_eq!(f.ui.get_layer_total(), 2);
     assert_eq!(f.ui.get_layer_shown(), 0.0);
 }
+
+// The fingerprint hashes every mesh on one thread (1.6 GB on a 306-part
+// plate); it is made beside the analysis, and the capture is the same.
+#[test]
+fn the_fingerprint_is_made_beside_the_analysis() {
+    let scene = cube_scene();
+    BESIDE_ANALYSIS.with(|n| n.set(0));
+    let done = capture_completed_slice(&scene, two_layers(), triangle_stack(), profile()).unwrap();
+    assert_eq!(BESIDE_ANALYSIS.with(|n| n.get()), 1);
+    assert_eq!(done.input_fingerprint, token(&scene));
+}
+
+// The layer areas are worked out on the worker with the rest of the
+// capture (over a 306-part stack's polygons they paused the window when the
+// slice landed), the same areas as before.
+#[test]
+fn the_layer_areas_are_made_with_the_capture() {
+    let done = capture_completed_slice(&cube_scene(), two_layers(), triangle_stack(), profile()).unwrap();
+    assert_eq!(done.layer_areas, layer_areas(&done.merged_contours));
+    assert_eq!(done.layer_areas.len(), 2);
+}

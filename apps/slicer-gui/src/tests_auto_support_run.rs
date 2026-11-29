@@ -347,3 +347,118 @@ fn r22_regeneration_keeps_direct_neighbour_on_the_bed() {
         );
     }
 }
+
+/// The maintainer: Auto prepare orients, makes the supports, then arranges,
+/// as where each part goes depends on the other two. The run Auto prepare
+/// starts (its tuned settings handed over) arranges the plate once its
+/// supports are in, round each part with them; the user's own Generate
+/// leaves the parts where they are.
+#[test]
+fn auto_prepare_arranges_after_its_supports_and_generate_does_not() {
+    use std::cell::Cell;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let missing = std::env::temp_dir().join("sleptic-test-no-settings-file.json");
+    let preferences = crate::app_state::read_preferences(
+        &crate::app_settings::AppSettings::load_from_path(&missing),
+        crate::build_volume::FALLBACK_VOLUME,
+    );
+    let bus = PreferenceHub::new(preferences);
+    let document = SceneDocument::new();
+    // A 10 x 10 x 1 mm slab 5 mm over the plate: it needs supports.
+    let mut mesh = sc_mesh_fixtures::unit_cube_mesh();
+    for v in &mut mesh.vertices {
+        *v = sc_mesh_core::Vertex::new([v[0] * 10.0 - 5.0, v[1] * 10.0 - 5.0, v[2] + 5.0]);
+    }
+    let mut scene = Scene::new();
+    let slab = scene
+        .add_leaf(
+            Some(SceneMetadata { name: Some("Slab".into()), comment: None }),
+            Transform3D::Identity,
+            LeafPayload::Mesh(Arc::new(mesh)),
+        )
+        .unwrap();
+    scene.add_root(slab).unwrap();
+    document.take_mesh_scene(scene, "slab.stl".into());
+    document.choose_printer(Some(sc_print_primitives::PrinterId::new("anycubic-photon-mono-m7-pro-pwsz").unwrap()));
+    document.choose_resin(Some(sc_print_primitives::MaterialId::new("anycubic-craftsman").unwrap()));
+    let _run = AutoSupportRun::install(&ui, document.clone(), bus);
+    let arranged = Rc::new(Cell::new(0));
+    let count = arranged.clone();
+    // The last layout moves the slab, one recorded step as the real one is.
+    let laid = document.clone();
+    ui.on_arrange_requested(move || {
+        count.set(count.get() + 1);
+        let edit = laid
+            .read_scene(|s| {
+                crate::layout_tools::world_edit(
+                    s.graph(),
+                    slab,
+                    Transform3D::Affine(AffineTransform3D::from_translation([7.0, 0.0, 0.0])),
+                )
+            })
+            .flatten()
+            .unwrap();
+        laid.commit_edit(edit.clone()).unwrap();
+        laid.record_edit(edit);
+    });
+    let generate = |ui: &MainWindow| {
+        ui.invoke_auto_supports_requested();
+        for _ in 0..2400 {
+            if !ui.get_making_supports() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+        }
+        assert!(!ui.get_making_supports(), "the supports never finished");
+        assert!(ui.get_supports_count() > 0, "no supports: {}", ui.get_supports_error());
+    };
+    // The user's Generate: the parts stay where they are.
+    generate(&ui);
+    assert_eq!(arranged.get(), 0, "Generate arranged the plate");
+    // Auto prepare's run: arranged once, after its supports are in.
+    let before = document.read_scene(|s| s.graph().clone()).unwrap();
+    let leaves = |g: &Scene| g.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).unwrap();
+    document.prepare_mark.set(Some(document.history_mark()));
+    document
+        .auto_support_settings
+        .replace(Some((SupportSettings::default(), sc_print_glue::supports::PartSettings::new())));
+    generate(&ui);
+    assert_eq!(arranged.get(), 1, "Auto prepare's supports were not followed by an arrange");
+    // Sleptic: one Undo after Auto prepare showed its supports as made
+    // before its last layout. Its supports and layout undo as one step,
+    // back to the plate as it was before it.
+    assert!(document.step_back().unwrap());
+    let after = document.read_scene(|s| s.graph().clone()).unwrap();
+    assert_eq!(leaves(&after), leaves(&before), "the plate before Auto prepare");
+    assert_eq!(after.node(slab).unwrap().local_transform, before.node(slab).unwrap().local_transform);
+}
+
+/// The maintainer: Auto prepare pressed again gave a slightly different
+/// support structure (made again from the part where the layout had moved
+/// it). Pressed again on the plate it left, unchanged and for the same mode,
+/// printer, resin and process, it keeps that plate; after any change (an
+/// edit, another mode, another anti-aliasing) it prepares the plate again.
+#[test]
+fn auto_prepare_again_keeps_an_unchanged_prepared_plate() {
+    let mut scene = Scene::new();
+    let id = scene
+        .add_leaf(None, Transform3D::Identity, LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh())))
+        .unwrap();
+    scene.add_root(id).unwrap();
+    let doc = SceneDocument::new();
+    doc.take_mesh_scene(scene.clone(), "part.stl".into());
+    let stamp = (doc.revision(), prepare_fingerprint(&doc, 2), slint::SharedString::from("part: 12 supports"));
+    assert!(already_prepared(Some(&stamp), doc.revision(), &prepare_fingerprint(&doc, 2)));
+    assert!(!already_prepared(None, doc.revision(), &prepare_fingerprint(&doc, 2)), "nothing prepared yet");
+    assert!(!already_prepared(Some(&stamp), doc.revision(), &prepare_fingerprint(&doc, 0)), "another mode");
+    doc.scene_aa.set(Some(sc_print_primitives::AaLevel::X4));
+    assert!(!already_prepared(Some(&stamp), doc.revision(), &prepare_fingerprint(&doc, 2)), "another anti-aliasing");
+    doc.scene_aa.set(None);
+    assert!(already_prepared(Some(&stamp), doc.revision(), &prepare_fingerprint(&doc, 2)));
+    let edit = painted_scene_edit(&scene, id, [10., 0., 1.], 4., false).unwrap();
+    doc.commit_edit(edit.clone()).unwrap();
+    doc.record_edit(edit);
+    assert!(!already_prepared(Some(&stamp), doc.revision(), &prepare_fingerprint(&doc, 2)), "an edit since");
+}

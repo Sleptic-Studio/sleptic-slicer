@@ -3,7 +3,7 @@ id = "elegoo-water-washable"
 brand = "Elegoo"
 family = "water-washable"
 name = "Water Washable Resin"
-profile_version = "1.0.0"
+profile_version = "1.1.0"
 
 [intent]
 target_layer_height_mm = 0.05
@@ -11,6 +11,7 @@ target_layer_height_mm = 0.05
 [defaults]
 density_g_ml = 1.1
 bottom_layer_count = 5
+price_per_liter = 25.29
 support_overhang_angle_deg = 45.0
 
 [defaults.scale_compensation_pct]
@@ -19,8 +20,1641 @@ y = 0.0
 z = 0.0
 
 [per_printer.generic-machine]
-normal_exposure_sec = 2.5
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.8
+bottom_exposure_sec = 28.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-jupiter-2-goo]
+light_off_delay_s = 1.0
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+lift_distance_mm = 9.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 390.0
+
+[per_printer.elegoo-jupiter-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-jupiter-se-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 85.0
+retract_speed_mm_min = 300.0
+
+[per_printer.elegoo-mars-2-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 210.0
+
+[per_printer.elegoo-mars-2-pro-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 210.0
+
+[per_printer.elegoo-mars-3-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 32.5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 210.0
+
+[per_printer.elegoo-mars-3-pro-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 32.5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 210.0
+
+[per_printer.elegoo-mars-4-dlp-goo]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-4-goo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-4-max-goo]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-4-ultra-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-5-goo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-5-ultra-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
 bottom_exposure_sec = 30.0
 lift_distance_mm = 6.0
 lift_speed_mm_min = 60.0
 retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-mars-ctb]
+light_off_delay_s = 0.0
+normal_exposure_sec = 8.0
+bottom_exposure_sec = 60.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 100.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-mars-pro-ctb]
+light_off_delay_s = 0.0
+normal_exposure_sec = 7.0
+bottom_exposure_sec = 47.5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 100.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-saturn-2-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-3-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-3-ultra-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 32.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 90.0
+retract_speed_mm_min = 320.0
+
+[per_printer.elegoo-saturn-4-goo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 35.0
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-4-ultra-16k-ctb]
+light_off_delay_s = 1.2
+normal_exposure_sec = 2.55
+bottom_exposure_sec = 29.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-saturn-4-ultra-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-saturn-8k-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 70.0
+retract_speed_mm_min = 210.0
+
+[per_printer.elegoo-saturn-s-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 70.0
+retract_speed_mm_min = 210.0
+
+[[variant]]
+product = "8K Water-Washable ABS-Like Resin"
+color = "Red Clay"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable ABS-Like Resin"
+color = "Space Grey"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable ABS-Like Resin"
+color = "Vanilla"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable ABS-Like Resin"
+color = "White Smoke"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable Resin"
+color = "Space Grey"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 27.5
+
+[[variant]]
+product = "8K Water-Washable Resin"
+color = "Vanilla"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 27.5
+
+[[variant]]
+product = "8K Water-Washable Resin"
+color = "White Smoke"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 27.5
+
+[[variant]]
+product = "8K Water-Washable Resin V2.0"
+color = "Red Clay"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable Resin V2.0"
+color = "Space Grey"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable Resin V2.0"
+color = "Vanilla"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "8K Water-Washable Resin V2.0"
+color = "White Smoke"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-4-goo]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+bottom_exposure_sec = 30.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Beige"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Black"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.2
+bottom_exposure_sec = 32.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 37.5
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 37.5
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-ctb]
+normal_exposure_sec = 14.0
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 9.5
+bottom_exposure_sec = 52.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Blue"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Ceramic Grey"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 65.0
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Clear Blue"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Clear Green"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Clear Red"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Mint Green"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Smoky Black"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "White"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-2-goo]
+normal_exposure_sec = 3.75
+bottom_exposure_sec = 37.5
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable ABS-Like Resin"
+color = "Yellow"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-ctb]
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.5
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 27.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.0
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.0
+
+[[variant]]
+product = "Water-Washable Resin"
+color = "Black"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.2
+bottom_exposure_sec = 32.0
+
+[variant.per_printer.elegoo-jupiter-2-goo]
+normal_exposure_sec = 3.75
+bottom_exposure_sec = 37.5
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-ctb]
+normal_exposure_sec = 14.0
+bottom_exposure_sec = 70.0
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 11.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[[variant]]
+product = "Water-Washable Resin"
+color = "Smoky Black"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-ctb]
+normal_exposure_sec = 9.0
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.0
+
+[[variant]]
+product = "Water-Washable Resin V2.0"
+color = "Black"
+
+[variant.per_printer.generic-machine]
+normal_exposure_sec = 3.2
+bottom_exposure_sec = 32.0
+
+[variant.per_printer.elegoo-jupiter-2-goo]
+normal_exposure_sec = 3.75
+bottom_exposure_sec = 37.5
+
+[variant.per_printer.elegoo-jupiter-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-jupiter-se-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-2-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-2-pro-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-3-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-mars-3-pro-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-mars-4-dlp-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-max-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-4-ultra-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-mars-5-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-5-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-mars-ctb]
+normal_exposure_sec = 14.0
+bottom_exposure_sec = 70.0
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 11.0
+
+[variant.per_printer.elegoo-saturn-2-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-saturn-3-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-3-ultra-ctb]
+normal_exposure_sec = 3.25
+
+[variant.per_printer.elegoo-saturn-4-goo]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-4-ultra-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-8k-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[variant.per_printer.elegoo-saturn-s-ctb]
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+
+[[variant]]
+product = "Water-Washable Resin V2.0"
+color = "Smoky Black"
+
+[variant.per_printer.generic-machine]
+bottom_exposure_sec = 30.0
+
+[variant.per_printer.elegoo-mars-ctb]
+normal_exposure_sec = 9.0
+
+[variant.per_printer.elegoo-mars-pro-ctb]
+normal_exposure_sec = 8.0

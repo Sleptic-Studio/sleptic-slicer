@@ -149,13 +149,14 @@ pub fn write_threemf_project_with_progress(
     let total = estimate(&model) + slices.as_ref().map(estimate).unwrap_or(0);
     let mut done = 0;
     let model_bytes = serialize(&model, &mut done, total, progress)?;
+    let model_len = model_bytes.len();
     let slice_bytes = slices
         .as_ref()
         .map(|m| serialize(m, &mut done, total, progress))
         .transpose()?;
     let mut package = Package::new();
-    if let Ok(Some(mesh)) = s.merge_meshes() {
-        let rgb = sc_mesh_formats::preview::render_mesh(&mesh, 256, 256, [242; 3]);
+    // Drawn part by part, not merged (a 306-part stack: gigabytes).
+    if let Ok(Some(rgb)) = sc_mesh_formats::preview::render_scene(s, 256, 256, [242; 3]) {
         let mut bytes = vec![];
         let mut encoder = png::Encoder::new(&mut bytes, 256, 256);
         encoder.set_color(png::ColorType::Rgb);
@@ -189,6 +190,12 @@ pub fn write_threemf_project_with_progress(
         Some("urn:sleptic:slicer:2026:project"),
     )?;
     metadata::save(s, &mut package)?;
+    // The saved slices are a cache (a project opens without them and slices
+    // again): left out when the reader would refuse the package for them, so
+    // a huge plate's project still opens (a 2,746-layer plate of 840 supports
+    // saved slices past the per-part cap, and the project could not be
+    // opened again).
+    let slice_bytes = slice_bytes.filter(|bytes| slices_fit(model_len, bytes.len()));
     if let Some(bytes) = slice_bytes {
         add(
             &mut package,
@@ -212,6 +219,19 @@ pub fn write_threemf_project_with_progress(
     w.write_all(bytes.get_ref())?;
     Ok(())
 }
+/// Room kept below the package cap for the parts besides the model and the
+/// slices (project settings, thumbnail, metadata, embedded profiles).
+const OTHER_PARTS_MARGIN: u64 = 256 * 1024 * 1024;
+
+/// Whether slices of `slices` bytes beside a model of `model` bytes keep the
+/// package readable: within the per-part cap and, with the model and room
+/// for the other parts, within the package cap.
+fn slices_fit(model: usize, slices: usize) -> bool {
+    let (model, slices) = (model as u64, slices as u64);
+    slices <= sc_3mf::package::PART_CAP
+        && model + slices + OTHER_PARTS_MARGIN <= sc_3mf::package::PACKAGE_CAP
+}
+
 pub fn read_threemf_project(
     r: &mut (impl Read + Seek),
 ) -> Result<LoadedProject, ReadThreeMfProjectError> {
@@ -270,4 +290,23 @@ pub fn read_threemf_project_with_progress(
         slices,
         slice_fingerprint,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved slices past what the reader takes (2 GiB a part, 4 GiB in all)
+    /// are left out, so the project still opens (it slices again): a
+    /// 2,746-layer plate of 840 supports saved slices past the part cap and
+    /// could not be opened.
+    #[test]
+    fn slices_the_reader_would_refuse_are_left_out() {
+        let gib = 1024 * 1024 * 1024usize;
+        assert!(slices_fit(100 << 20, 300 << 20));
+        assert!(slices_fit(gib, 2 * gib - (300 << 20)));
+        assert!(!slices_fit(100 << 20, 2 * gib + 1), "past the per-part cap");
+        assert!(!slices_fit(gib + (900 << 20), 2 * gib), "past the package cap with the model");
+        assert!(!slices_fit(3 * gib + gib / 2, 400 << 20), "the model leaves no room");
+    }
 }

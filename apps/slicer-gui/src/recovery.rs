@@ -104,9 +104,57 @@ pub(crate) fn pending(dir: &Path) -> Vec<RecoveryFile> {
 
 pub(crate) struct Autosave {
     timer: slint::Timer,
-    worker: Rc<RefCell<Option<JoinHandle<()>>>>,
+    worker: Rc<RefCell<Option<JoinHandle<bool>>>>,
     file: Rc<RecoveryFile>,
     _subscription: Option<crate::scene_document::Watch>,
+}
+
+/// Threads a recovery snapshot compresses with. The project writer works on
+/// the thread pool it runs in: on the shared one, a snapshot that fell due
+/// mid-slice took every core from the slice (a 306-part plate's analysis
+/// ran twice as long). The bytes are the same on any pool.
+pub(crate) const RECOVERY_THREADS: usize = 2;
+
+/// Runs `work` on a small pool of its own ([`RECOVERY_THREADS`]), or here
+/// if none can be made.
+pub(crate) fn on_recovery_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match rayon::ThreadPoolBuilder::new().num_threads(RECOVERY_THREADS).build() {
+        Ok(pool) => pool.install(work),
+        Err(_) => work(),
+    }
+}
+
+/// What a snapshot holds: the document as it stood and the project data
+/// written with it. A document unchanged since the last snapshot written
+/// gives the same file, so it is not written again (each one of a large
+/// plate took several cores for seconds, every two minutes).
+pub(crate) type SnapshotKey = (crate::scene_document::Revision, sc_project_formats::ProjectPayload);
+
+/// The snapshot on disk and the one being written.
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    written: Option<SnapshotKey>,
+    writing: Option<SnapshotKey>,
+}
+
+impl Snapshots {
+    /// Whether a snapshot of `key` would differ from the one on disk.
+    pub(crate) fn worth_writing(&self, key: &SnapshotKey) -> bool {
+        self.written.as_ref() != Some(key)
+    }
+    /// A snapshot of `key` was started.
+    pub(crate) fn started(&mut self, key: SnapshotKey) {
+        self.writing = Some(key);
+    }
+    /// The snapshot started last ended, written or not.
+    pub(crate) fn ended(&mut self, written: bool) {
+        let key = self.writing.take();
+        self.written = if written { key } else { None };
+    }
+    /// The snapshot on disk was removed.
+    pub(crate) fn removed(&mut self) {
+        self.written = None;
+    }
 }
 impl Autosave {
     pub(crate) fn start(
@@ -123,23 +171,26 @@ impl Autosave {
         let file = Rc::new(RecoveryFile::claim(
             dir.join(format!("recovery-{}-{stamp}-{id}.3mf", std::process::id())),
         )?);
-        let worker: Rc<RefCell<Option<JoinHandle<()>>>> = Rc::default();
-        let subscription = watch_saved_document(&doc, &file, &worker);
+        let worker: Rc<RefCell<Option<JoinHandle<bool>>>> = Rc::default();
+        let snapshots: Rc<RefCell<Snapshots>> = Rc::default();
+        let subscription = watch_saved_document(&doc, &file, &worker, &snapshots);
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_secs(120), {
             let file = file.clone();
             let worker = worker.clone();
+            let snapshots = snapshots.clone();
             move || {
                 if worker.borrow().as_ref().is_some_and(|h| !h.is_finished()) {
                     return;
                 }
                 if let Some(h) = worker.borrow_mut().take() {
-                    let _ = h.join();
+                    snapshots.borrow_mut().ended(h.join().unwrap_or(false));
                 }
                 if !doc.has_unsaved_changes() || !doc.has_scene() {
                     if let Err(e) = file.remove() {
                         eprintln!("Recovery cleanup: {e}");
                     }
+                    snapshots.borrow_mut().removed();
                     return;
                 }
                 let snap = prefs.current_values();
@@ -149,10 +200,19 @@ impl Autosave {
                     snap.default_resin.clone(),
                     &sc_print_profiles::ProfileLibraries::platform_default(),
                 );
-                if let Some(bundle) = scene_save::ProjectSnapshot::of_document(&doc, payload, file.path.clone()) {
+                let key = (doc.revision(), payload.clone());
+                if !snapshots.borrow().worth_writing(&key) {
+                    return;
+                }
+                if let Some(bundle) = scene_save::ProjectSnapshot::of_document_without_slices(&doc, payload, file.path.clone()) {
+                    snapshots.borrow_mut().started(key);
                     *worker.borrow_mut() = Some(std::thread::spawn(move || {
-                        if let Err(e) = bundle.write(|_, _, _| {}) {
-                            eprintln!("Recovery snapshot: {e}");
+                        match on_recovery_pool(|| bundle.write(|_, _, _| {})) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("Recovery snapshot: {e}");
+                                false
+                            }
                         }
                     }));
                 }
@@ -180,11 +240,13 @@ impl Autosave {
 fn watch_saved_document(
     doc: &Rc<SceneDocument>,
     file: &Rc<RecoveryFile>,
-    worker: &Rc<RefCell<Option<JoinHandle<()>>>>,
+    worker: &Rc<RefCell<Option<JoinHandle<bool>>>>,
+    snapshots: &Rc<RefCell<Snapshots>>,
 ) -> crate::scene_document::Watch {
     let weak_doc = Rc::downgrade(doc);
     let file = file.clone();
     let worker = worker.clone();
+    let snapshots = snapshots.clone();
     doc.watch(move |event| {
         if matches!(event, crate::scene_document::DocumentEvent::UnsavedChanged)
             && weak_doc.upgrade().is_some_and(|doc| !doc.has_unsaved_changes())
@@ -192,11 +254,12 @@ fn watch_saved_document(
             // Finish any old write before removing it; otherwise that worker
             // could recreate a stale snapshot after the user's explicit save.
             if let Some(handle) = worker.borrow_mut().take() {
-                let _ = handle.join();
+                snapshots.borrow_mut().ended(handle.join().unwrap_or(false));
             }
             if let Err(error) = file.remove() {
                 eprintln!("Recovery cleanup: {error}");
             }
+            snapshots.borrow_mut().removed();
         }
     })
 }

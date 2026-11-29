@@ -304,3 +304,14 @@ fn packaging_rules_from_the_conformance_suite() {
         assert!(matches!(refused, Err(PackageReadError::InvalidRelationship { .. })), "{rels}");
     }
 }
+
+/// A part of 4 GiB or more is written as ZIP64 (the writer refuses it
+/// otherwise: a plate of 840 detailed supports could not be saved, "Large
+/// file option has not been set"); smaller parts stay plain.
+#[test]
+fn parts_of_four_gibibytes_or_more_are_written_as_zip64() {
+    assert!(!needs_zip64(0));
+    assert!(!needs_zip64(u32::MAX as usize - 1));
+    assert!(needs_zip64(u32::MAX as usize));
+    assert!(needs_zip64(5 * 1024 * 1024 * 1024));
+}

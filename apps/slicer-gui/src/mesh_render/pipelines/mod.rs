@@ -112,6 +112,8 @@ struct Recipe<'a> {
     depth: Option<wgpu::DepthStencilState>,
     samples: u32,
     blend: Option<wgpu::BlendState>,
+    /// False for a depth-only pass (R316: clear resin's depth pre-pass).
+    color_writes: bool,
 }
 
 fn pipeline_layout(
@@ -163,7 +165,7 @@ fn render_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: super::OUTPUT_FORMAT,
                 blend: recipe.blend,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: if recipe.color_writes { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
             })],
         }),
         multiview_mask: None,

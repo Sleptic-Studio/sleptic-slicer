@@ -13,7 +13,7 @@ use sc_mesh_core::transform::{AffineTransform3D, Transform3D};
 use sc_print_primitives::BuildVolume;
 use sc_scene::{Scene, node::NodeId};
 
-pub use sc_print_profiles::orient::Preset;
+pub use sc_print_profiles::orient::{PrepareMode, Preset};
 /// Measured orientation costs (areas in square millimetres).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Metrics {
@@ -27,10 +27,19 @@ pub struct Metrics {
     pub contact_area: f64,
     /// Curvature-weighted downward area; contacts on detailed surfaces cost more.
     pub detail_contact_area: f64,
+    /// `support_area` weighted by how much of it people see when the part
+    /// stands as loaded (looks modes; all of it otherwise): marks there show.
+    pub visible_support_area: f64,
+    /// `detail_contact_area` weighted the same way.
+    pub visible_detail_area: f64,
     /// Topological local-minimum patches requiring at least one contact.
     pub minima: usize,
     /// Surface area exposed to stair stepping, weighted by slope.
     pub stair_area: f64,
+    /// Visible stair stepping at the printer's layer height and pixel size,
+    /// in square millimetres of fully visible terraces (see [`stepping`]).
+    /// Only worked out when the prepare mode weighs looks; zero otherwise.
+    pub stepping: f64,
     /// Largest of 24 sampled horizontal sections.
     pub peak_area: f64,
     /// Axis-aligned XY area after yaw optimization.
@@ -216,6 +225,20 @@ fn evaluate(
     threshold: f64,
     optimize_yaw: bool,
 ) -> Candidate {
+    evaluate_seen(points, triangles, rotation, volume, threshold, optimize_yaw, &[])
+}
+
+/// [`evaluate`], with how much of each of `triangles` people see when the
+/// part stands as loaded (`visibility`, 0 to 1; empty: all of every one).
+fn evaluate_seen(
+    points: &[DVec3],
+    triangles: &[([DVec3; 3], DVec3, f64)],
+    rotation: DQuat,
+    volume: BuildVolume,
+    threshold: f64,
+    optimize_yaw: bool,
+    visibility: &[f64],
+) -> Candidate {
     let rotation = if optimize_yaw {
         yaw(points, rotation, volume)
     } else {
@@ -235,7 +258,7 @@ fn evaluate(
     };
     let mut sections = [0.0f64; 24];
     let centre = (min + max) * 0.5;
-    for (tri, normal, detail) in triangles {
+    for (k, (tri, normal, detail)) in triangles.iter().enumerate() {
         let t = tri.map(|p| rotation * p);
         let normal = rotation * *normal;
         let area = normal.length() * 0.5;
@@ -252,6 +275,9 @@ fn evaluate(
             metrics.support_area += area * -nz;
             metrics.contact_area += area * -nz * std::f64::consts::PI * 0.04 / 16.0;
             metrics.detail_contact_area += area * -nz * detail;
+            let seen = visibility.get(k).copied().unwrap_or(1.0);
+            metrics.visible_support_area += area * -nz * seen;
+            metrics.visible_detail_area += area * -nz * detail * seen;
         }
         if nz.abs() < 1.0 - 1e-8 {
             metrics.stair_area += area * nz.abs().powi(4);
@@ -379,6 +405,16 @@ impl Rates {
     /// minute (five contacts' worth) tree supports pushed auto orient into
     /// tall poses with an unreachable contact (prepare benchmark, R68).
     pub const BRANCH_WORK: f64 = 0.1;
+    /// Sanding a square millimetre of fully visible terraces smooth: 0.6 s
+    /// (a minute per square centimetre with fine paper). Looks modes only.
+    pub const STEPPING_FINISH: f64 = 0.01;
+    /// Making a support mark on a plain patch invisible: 15 s on top of its
+    /// removal. Looks modes only.
+    pub const MARK_PLAIN: f64 = 0.25;
+    /// Repairing a mark on fine detail (a face, an edge, texture): two
+    /// minutes of careful work, and often not fully recoverable. Looks
+    /// modes only.
+    pub const MARK_DETAIL: f64 = 2.0;
     /// Default only for callers without a resolved profile: 6 s / 0.05 mm.
     pub const DEFAULT_SECONDS_PER_MM: f64 = 120.0;
 }
@@ -409,6 +445,8 @@ pub struct Context {
     pub convenience_rate: f64,
     /// Support process footprint and sampling settings.
     pub support: sc_print_profiles::support_settings::SupportSettings,
+    /// What the pose is chosen for: speed and fewest supports, or looks.
+    pub mode: PrepareMode,
 }
 impl Default for Context {
     fn default() -> Self {
@@ -425,6 +463,7 @@ impl Default for Context {
             supports: true,
             convenience_rate: 1.0,
             support: Default::default(),
+            mode: PrepareMode::Functional,
         }
     }
 }
@@ -460,6 +499,162 @@ impl Context {
         })
     }
 }
+impl Context {
+    /// The printer's XY pixel pitch in millimetres (the mean of X and Y),
+    /// or a typical 4K-class screen's 35 um without a printer.
+    pub fn pixel_mm(&self) -> f64 {
+        self.hardware
+            .map(|h| {
+                let p = h.pixel_size_microns();
+                (p.x.value() + p.y.value()) / 2000.0
+            })
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(0.035)
+    }
+}
+
+/// Layer height the stepping measure is normalised to: at 50 um a fully
+/// visible terrace counts its whole area.
+const STEPPING_REFERENCE_LAYER_MM: f64 = 0.05;
+
+/// Visible stair stepping of a pose, in square millimetres of fully visible
+/// terraces, at layer height `layer_mm` and XY pixel pitch `pixel_mm`.
+///
+/// An MSLA part is built of voxels a pixel wide and a layer tall, and a
+/// surface stands off its true shape by how far a voxel sticks out across
+/// it. A surface at angle a from the plate:
+/// - layers leave terraces standing h cos a proud (h the layer height):
+///   worst on near-flat slopes (0-20 degrees, the long contour rings), about
+///   0.7 h at 45 degrees, nothing on a wall;
+/// - the pixel grid leaves a texture of about half a pixel (anti-aliasing
+///   shades the edge pixels part way) times sin a: on walls, nothing on a
+///   level face.
+/// A face exactly level with the layers has neither. Thinner layers and
+/// finer pixels both lower it, so the printer's resolution decides how much
+/// a slope costs (Reeves and Cobb measured SLA roughness falling with
+/// surface angle and with layer thickness the same way; Formlabs and the
+/// hobby guides give 30-45 degrees as the angles where layer lines nearly
+/// vanish and 0-20 degrees as the worst). Normalised to a 50 um layer: a
+/// fully stepped square millimetre counts one.
+///
+/// Down-facing slopes count 1.5 times: they print on the peel side and
+/// carry the support marks, so they finish worse. Detailed areas (the
+/// triangle sample's curvature proxy, 0 to 1) count up to twice: steps
+/// across fine detail blur the detail itself, not just the surface.
+pub fn stepping(
+    triangles: &[([DVec3; 3], DVec3, f64)],
+    rotation: DQuat,
+    layer_mm: f64,
+    pixel_mm: f64,
+) -> f64 {
+    if !(layer_mm.is_finite() && layer_mm > 0.0 && pixel_mm.is_finite() && pixel_mm > 0.0) {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for (_, normal, detail) in triangles {
+        let n = rotation * *normal;
+        let length = n.length();
+        if !(length > 0.0) {
+            continue;
+        }
+        let nz = n.z / length;
+        let c = nz.abs();
+        if c >= 1.0 - 1e-8 {
+            continue;
+        }
+        let s = (1.0 - c * c).sqrt();
+        let standoff = layer_mm * c + 0.5 * pixel_mm * s;
+        let side = if nz < 0.0 { 1.5 } else { 1.0 };
+        total += length * 0.5
+            * (standoff / STEPPING_REFERENCE_LAYER_MM)
+            * side
+            * (1.0 + detail.clamp(0.0, 1.0));
+    }
+    total
+}
+
+/// [`stepping`] of `mesh` as it sits (world coordinates, Z up), on the same
+/// triangle sample the pose search scores: the visible stepping a finished
+/// pose will print with, whatever chose it.
+pub fn mesh_stepping(mesh: &sc_mesh_core::IndexedMesh, layer_mm: f64, pixel_mm: f64) -> f64 {
+    let vertices: Vec<DVec3> = mesh
+        .vertices
+        .iter()
+        .map(|v| DVec3::from_array(v.coords().map(f64::from)))
+        .collect();
+    stepping(&triangle_sample(mesh, &vertices), DQuat::IDENTITY, layer_mm, pixel_mm)
+}
+
+/// Extra user minutes a pose costs for how it looks, at `quality` 0
+/// (Functional: nothing) to 1 (Artistic): sanding its visible stepping,
+/// and the marks its contacts leave, far more on detail than on a plain
+/// patch, and only as far as people see the surfaces they land on when
+/// the part stands as loaded (the support planner prices marks the same
+/// way). These are added on top of the support/time/finish costs, which
+/// already count each contact's removal.
+pub fn looks_minutes(m: Metrics, quality: f64) -> f64 {
+    if quality <= 0.0 {
+        return 0.0;
+    }
+    let plain = if m.support_area > 0.0 {
+        (m.visible_support_area / m.support_area).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let detail = (m.visible_detail_area / m.support_area.max(1.0)).clamp(0.0, 1.0);
+    quality
+        * (m.stepping * Rates::STEPPING_FINISH
+            + m.contacts * (Rates::MARK_PLAIN * plain + Rates::MARK_DETAIL * detail))
+}
+
+/// How much of each of `triangles` (world, as the part sits) people see
+/// when the part stands as loaded (`display`: its own frame to world), 0 to
+/// 1: the support planner's visibility (rays toward the viewing directions,
+/// weighted toward eye level, blocked by the part itself).
+fn triangle_visibility(
+    triangles: &[([DVec3; 3], DVec3, f64)],
+    solid: &crate::hollow::Tree,
+    display: glam::DMat3,
+) -> Vec<f64> {
+    use crate::supports::plan::surface;
+    let views = surface::views(display);
+    triangles
+        .par_iter()
+        .map(|(t, normal, _)| {
+            let n = normal.normalize_or_zero();
+            if n == DVec3::ZERO {
+                return 1.0;
+            }
+            surface::visibility(solid, (t[0] + t[1] + t[2]) / 3.0, n, &views)
+        })
+        .collect()
+}
+
+/// The orientation weights a prepare mode uses, from the caller's `weights`:
+/// the more looks count, the less print time and support count matter
+/// (Artistic: time 0.3 and support work 0.6 of their weight), so a
+/// longer print with a few more small, well-placed contacts can win.
+pub fn mode_weights(weights: [f64; 4], mode: PrepareMode) -> [f64; 4] {
+    let [support, time, finish, batch] = weights;
+    // The maintainer: Functional orients for the fastest print and is not
+    // strict about supports; Artistic for the best surface and detail,
+    // however long it prints and however many supports it takes; Hybrid a
+    // mix. Finishing keeps the expected reprint work in it, so no mode
+    // weighs a risky pose lighter than Balanced does.
+    // R365: Functional was time 2.5 and support 0.6, and laid a Benchy on
+    // its back (146 min, 55 contacts and a raft) rather than on its flat
+    // bottom (177 min, 17 contacts, no raft, 9 copies a plate against 6):
+    // the maintainer expects a flat base on the plate unless Artistic. At
+    // 1.2 and 0.8, on the first 60 benchmark models, 6 poses change:
+    // contacts 2020 to 1721, rafts 15 to 14, print time +2.4%, islands and
+    // copies no worse.
+    match mode {
+        PrepareMode::Functional => [support * 0.8, time * 1.2, finish, batch],
+        PrepareMode::Hybrid => [support * 0.8, time, finish * 1.2, batch],
+        PrepareMode::Artistic => [support * 0.5, time * 0.2, finish * 1.5, batch],
+    }
+}
+
 /// Number of identical axis-aligned bounding rectangles under Fill plate's
 /// left-to-right shelf rule. No leading/trailing gap; capped like Fill plate.
 pub fn copies_per_plate(width: f64, depth: f64, volume: BuildVolume, gap: f64) -> usize {
@@ -467,12 +662,76 @@ pub fn copies_per_plate(width: f64, depth: f64, volume: BuildVolume, gap: f64) -
         return 0;
     }
     let gap = if gap.is_finite() { gap.max(0.0) } else { 3.0 };
-    // A micron of slack: models are baked to world in f32, so an exact fit
-    // otherwise flips with the starting angle (R50).
-    let nx = ((volume.x_mm() + gap + 1e-3) / (width + gap)).floor() as usize;
-    let ny = ((volume.y_mm() + gap + 1e-3) / (depth + gap)).floor() as usize;
-    nx.saturating_mul(ny).min(10001)
+    // Fill plate's own count (R282: it turns copies a quarter where that fits
+    // more), so what orient promises is what Fill plate makes.
+    grid_plan(width, depth, volume.x_mm(), volume.y_mm(), gap).len().min(10001)
 }
+
+/// The most copies of a `w` x `d` footprint that fit a `plate_w` x `plate_d`
+/// plate with `gap` between them, each copy as it is or turned a quarter
+/// (R282). A micron of slack: models are baked to world in f32, so an exact
+/// fit otherwise flips with the starting angle (R50). Rows of one way, then rows of the other in what is left (or the
+/// same in columns): every split is counted and the best kept, so a strip
+/// too thin for one more row the first way still takes copies turned. Each
+/// copy's lower-left corner from the plate's lower-left, and whether it is
+/// turned. Of plans holding as many, every copy one way wins (as it is, then
+/// all turned) over a mix (Sleptic: uniform is preferred when it holds as
+/// many); otherwise the first found.
+pub fn grid_plan(w: f64, d: f64, plate_w: f64, plate_d: f64, gap: f64) -> Vec<([f64; 2], bool)> {
+    let fit = |space: f64, size: f64| {
+        if size <= 0.0 || !size.is_finite() {
+            return 0;
+        }
+        ((space + gap + 1e-3) / (size + gap)).floor().clamp(0.0, 10_000.0) as usize
+    };
+    let mut best: Vec<([f64; 2], bool)> = Vec::new();
+    // 2: every copy as it is, 1: every copy turned, 0: a mix.
+    let mut best_rank = 0u8;
+    for columns in [false, true] {
+        // In columns the plate and the footprint are seen transposed.
+        let (pw, pd) = if columns { (plate_d, plate_w) } else { (plate_w, plate_d) };
+        let size = |turned: bool| {
+            let (a, b) = if turned { (d, w) } else { (w, d) };
+            if columns { (b, a) } else { (a, b) }
+        };
+        for first_turned in [false, true] {
+            let (a, b) = (size(first_turned), size(!first_turned));
+            let (per_a, per_b) = (fit(pw, a.0), fit(pw, b.0));
+            for rows_a in 0..=fit(pd, a.1) {
+                let used = rows_a as f64 * (a.1 + gap);
+                let rows_b = fit(pd - used, b.1);
+                let (count_a, count_b) = (rows_a * per_a, rows_b * per_b);
+                let rank = match (count_a > 0, count_b > 0) {
+                    (true, false) => if first_turned { 1 } else { 2 },
+                    (false, true) => if first_turned { 2 } else { 1 },
+                    _ => 0,
+                };
+                let count = count_a + count_b;
+                if count < best.len() || (count == best.len() && rank <= best_rank) {
+                    continue;
+                }
+                best_rank = rank;
+                let mut plan = Vec::new();
+                let mut place = |x: f64, y: f64, turned: bool| {
+                    plan.push((if columns { [y, x] } else { [x, y] }, turned));
+                };
+                for r in 0..rows_a {
+                    for c in 0..per_a {
+                        place(c as f64 * (a.0 + gap), r as f64 * (a.1 + gap), first_turned);
+                    }
+                }
+                for r in 0..rows_b {
+                    for c in 0..per_b {
+                        place(c as f64 * (b.0 + gap), used + r as f64 * (b.1 + gap), !first_turned);
+                    }
+                }
+                best = plan;
+            }
+        }
+    }
+    best
+}
+
 /// Unattended cost is small for a few minutes, significant for hours.
 pub fn time_cost(extra_minutes: f64) -> f64 {
     let t = (extra_minutes - Rates::TIME_DEAD_ZONE).max(0.0);
@@ -559,6 +818,46 @@ fn convenience_minutes(m: Metrics) -> f64 {
 fn costs(c: &Candidate, shortest: f64) -> [f64; 4] {
     user_costs(c.metrics, shortest)
 }
+/// Share of a perfect hexagonal cover's area per contact the support
+/// planner's greedy cover gets: measured 0.61 to 0.74 on lifted slabs 20 and
+/// 40 mm square and a 40 x 6 mm strip, in every mode.
+const PLANNER_COVER_EFFICIENCY: f64 = 0.65;
+
+/// The contacts the support planner places on a pose in `mode` (R347): enough
+/// to hold every point of its `support_area` mm2 of overhang within the mode's
+/// reach of a contact (less the spacing of its samples; about Artistic 5 mm2
+/// a contact, Hybrid 9, Functional 14), and at least enough of the mode's
+/// heaviest tips to hold its largest layer's (`peak_area`) peel with the
+/// mode's margin (a part widening above a point needs those with no overhang
+/// at all). Orientation counted on the Classic grid instead, a fifth of what
+/// Artistic then placed under Body9 laid flat (110 counted, 596 placed), so
+/// poses with large undersides looked cheap.
+pub(crate) fn planned_contacts(support_area: f64, peak_area: f64, mode: PrepareMode) -> f64 {
+    use crate::supports::plan::{ModeParams, loads::Physics, surface::FINE_MM};
+    let params = ModeParams::for_mode(mode);
+    let reach = params.reach_mm - FINE_MM / 3f64.sqrt();
+    let cover = support_area.max(0.0) / (1.5 * 3f64.sqrt() * reach * reach * PLANNER_COVER_EFFICIENCY);
+    // The layer's pull as the planner works it out, for a square of that
+    // area (its outline is not known here).
+    let physics = Physics::default();
+    let peak = peak_area.max(0.0);
+    let pull = physics.peel(peak, 4.0 * peak.sqrt(), 0.0) * (1.0 + params.sideways);
+    let tip = params.tips_mm.iter().copied().fold(0.0, f64::max);
+    let load = params.safety * pull / physics.tip_hold(tip);
+    cover.max(load)
+}
+
+/// The mode whose poses are weighed with the planner's contact count
+/// ([`planned_contacts`]): Artistic only (R347). On the 235-model benchmark
+/// the count cut Artistic's islands 55 to 34 and the marks people see by a
+/// third (Body9 stands up: 596 contacts to 55); in Hybrid the poses it chose
+/// had more islands (24 to 58) and in Functional they printed 5% slower,
+/// against that mode's rule. Orientation has no term for islands yet, which
+/// is what those two need first.
+fn counted_by_planner(context: &Context) -> Option<PrepareMode> {
+    context.support.planned.filter(|m| *m == PrepareMode::Artistic)
+}
+
 fn contextualize(c: &mut Candidate, volume: BuildVolume, context: Context) {
     let context = Context {
         supports: context.supports && !c.metrics.zero_support,
@@ -569,8 +868,10 @@ fn contextualize(c: &mut Candidate, volume: BuildVolume, context: Context) {
     let m = &mut c.metrics;
     // R18 library: area/minimum proxy overcounts fine detail. Compress the
     // minimum component; finalists replace this with the actual spaced sampler.
-    m.contacts = m.support_area * Rates::GRID_OCCUPANCY / context.support.spacing_mm.powi(2)
-        + (m.minima as f64).sqrt();
+    m.contacts = match counted_by_planner(&context) {
+        Some(mode) => planned_contacts(m.support_area, m.peak_area, mode),
+        None => m.support_area * Rates::GRID_OCCUPANCY / context.support.spacing_mm.powi(2),
+    } + (m.minima as f64).sqrt();
     let margin = if lifted {
         context.support.raft_margin_mm + context.support.base_diameter_mm / 2.0
     } else {
@@ -588,6 +889,7 @@ fn contextualize(c: &mut Candidate, volume: BuildVolume, context: Context) {
         + context.startup_minutes;
     if !context.supports {
         m.detail_contact_area = 0.0;
+        m.visible_detail_area = 0.0;
         m.contacts = 0.0;
     }
 }
@@ -675,18 +977,47 @@ fn search_impl(
     if triangles.is_empty() {
         return None;
     }
+    // SLEPTIC_PROFILE_ORIENT: each step's time on stderr.
+    let profiling = std::env::var_os("SLEPTIC_PROFILE_ORIENT").is_some();
+    let started = std::time::Instant::now();
+    let note = |step: &str| {
+        if profiling {
+            eprintln!("orient {step}: {:.2} s", started.elapsed().as_secs_f64());
+        }
+    };
+    note("indexed");
+    // Looks modes: how much of each sampled triangle people see when the
+    // part stands as loaded, worked out once, so each pose's marks count
+    // only where they show.
+    let visible = if context.mode.quality() > 0.0 {
+        triangle_visibility(&triangles, &access_tree, world_from_local)
+    } else {
+        Vec::new()
+    };
+    note("visibility");
     let sample_stride = vertices.len().div_ceil(2048).max(1);
     let sample: Vec<_> = vertices.iter().step_by(sample_stride).copied().collect();
     let threshold = support_angle_deg.clamp(0.0, 90.0).to_radians().cos();
-    let mut original = evaluate(
+    let mut original = evaluate_seen(
         &vertices,
         &triangles,
         DQuat::IDENTITY,
         volume,
         threshold,
         false,
+        &visible,
     );
     original.metrics.volume_mm3 = model_volume;
+    // Looks modes measure each pose's visible stepping at the printer's
+    // resolution; Functional skips the work (its score never reads it).
+    let quality = context.mode.quality();
+    let (layer_mm, pixel_mm) = (context.layer_height_mm, context.pixel_mm());
+    let measure_looks = |c: &mut Candidate| {
+        if quality > 0.0 {
+            c.metrics.stepping = stepping(&triangles, c.rotation, layer_mm, pixel_mm);
+        }
+    };
+    measure_looks(&mut original);
     // Face sizes and directions are ranked on the model's own mesh, before
     // its pose is applied: those numbers are identical however the model was
     // turned. Ranked on the world-baked copy, f32 noise reordered faces of
@@ -781,11 +1112,12 @@ fn search_impl(
         }
     }
     let evaluate_pose = |points: &[DVec3], rotation: DQuat| {
-        let mut c = evaluate(points, &triangles, rotation, volume, threshold, true);
+        let mut c = evaluate_seen(points, &triangles, rotation, volume, threshold, true, &visible);
         c.metrics.volume_mm3 = model_volume;
         let direct = direct_metrics(&mesh, c.rotation, threshold).is_some();
         c.metrics.zero_support = direct;
         if weights[3] <= 1.0 && !direct {
+            measure_looks(&mut c);
             return c;
         }
         let packing_context = Context {
@@ -795,9 +1127,10 @@ fn search_impl(
             ..context
         };
         let rotation = packing_yaw(points, c.rotation, volume, packing_context);
-        let mut c = evaluate(points, &triangles, rotation, volume, threshold, false);
+        let mut c = evaluate_seen(points, &triangles, rotation, volume, threshold, false, &visible);
         c.metrics.volume_mm3 = model_volume;
         c.metrics.zero_support = direct;
+        measure_looks(&mut c);
         c
     };
     let mut candidates: Vec<_> = directions
@@ -808,6 +1141,7 @@ fn search_impl(
             ..evaluate_pose(&sample, canonical_pose(*up, frame))
         })
         .collect();
+    note("candidates");
     let reference = reference_pose(
         &candidates,
         &sample,
@@ -834,6 +1168,9 @@ fn search_impl(
             .fold(f64::INFINITY, f64::min)
             > (original.metrics.height * 2.0).max(60.0);
     let fill = weights == sc_print_profiles::orient::FILL_PLATE_WEIGHTS;
+    // Looks modes trade print time and support work for how the part looks
+    // (identical weights in Functional).
+    let pose_weights = mode_weights(weights, context.mode);
     let score = |c: &Candidate, shortest: f64| {
         let mut terms = costs(c, shortest);
         if fill {
@@ -853,11 +1190,12 @@ fn search_impl(
             );
         }
         terms.iter().enumerate()
-            .map(|(i, v)| weights[i] * v * if i == 1 && standing { Rates::STANDING_TIME_RATE } else { 1.0 }).sum::<f64>()
+            .map(|(i, v)| pose_weights[i] * v * if i == 1 && standing { Rates::STANDING_TIME_RATE } else { 1.0 }).sum::<f64>()
+            + looks_minutes(c.metrics, quality)
             // A clean single-axis tilt gets no extra pose cost. Compound
             // tilts need a measurable benefit (up to 90 seconds).
             + context.convenience_rate * Rates::COMPOUND_TILT * compound_tilt(local_from_world * (c.rotation.inverse() * DVec3::Z))
-            + weights[0] * (context.convenience_rate - 1.0) * convenience_minutes(c.metrics)
+            + pose_weights[0] * (context.convenience_rate - 1.0) * convenience_minutes(c.metrics)
     };
     let rank = |a: &Candidate, b: &Candidate| {
         b.metrics.fits.cmp(&a.metrics.fits).then_with(|| {
@@ -930,13 +1268,15 @@ fn search_impl(
         })
         .collect();
     if let Some(rotation) = reference {
-        let mut c = evaluate(&vertices, &triangles, rotation, volume, threshold, false);
+        let mut c = evaluate_seen(&vertices, &triangles, rotation, volume, threshold, false, &visible);
         c.metrics.volume_mm3 = model_volume;
+        measure_looks(&mut c);
         c.source = usize::MAX - 1;
         finalists.push(c);
     }
     finalists.push(original.clone());
     let topology = crate::supports::ContactTopology::new(&mesh);
+    note("finalists");
     let raster_cache = DirectRasterCache::default();
     let lazy_direct = lazy_direct
         && !fill
@@ -963,6 +1303,7 @@ fn search_impl(
             raster_cache.get_or_check(key, || direct_raster_clear_placed(c, placed, context));
         });
     }
+    note("direct raster");
     let finalize_candidate = |c: &mut Candidate, raster_context: Context| {
         contextualize(c, volume, context);
         finalize_with_topology(
@@ -979,40 +1320,76 @@ fn search_impl(
         c.metrics.minima = if c.metrics.zero_support {
             0
         } else {
-            minimum_patches(&vertices, &mesh.faces, c.rotation)
+            timed(6, || minimum_patches(&vertices, &mesh.faces, c.rotation))
         };
         c.metrics.contact_area += c.metrics.minima as f64 * std::f64::consts::PI * 0.04;
     };
-    let sampled_rotations: Vec<_> = shortlist.iter().map(|c| c.rotation).collect();
-    finalize_unique_poses(&mut finalists, &sampled_rotations, |c| {
-        finalize_candidate(
-            c,
-            if lazy_direct {
-                Context {
-                    hardware: None,
-                    ..context
+    // The pose as loaded is finalized beside the finalists (it does not
+    // depend on them): alone after them it held one thread busy while the
+    // others waited, 4 s of a huge drone frame's 70 (the maintainer: Auto
+    // prepare twice as fast, the same result).
+    rayon::join(
+        || {
+            let sampled_rotations: Vec<_> = shortlist.iter().map(|c| c.rotation).collect();
+            finalize_unique_poses(&mut finalists, &sampled_rotations, finalists_at_once(mesh.faces.len()), |c| {
+                finalize_candidate(
+                    c,
+                    if lazy_direct {
+                        Context {
+                            hardware: None,
+                            ..context
+                        }
+                    } else {
+                        context
+                    },
+                );
+            });
+            note("finalized");
+            if let Some(unverified) = unverified {
+                resolve_direct_finalists(&mut finalists, context.layer_height_mm, |i| {
+                    let mut c = unverified[i].clone();
+                    finalize_candidate(&mut c, context);
+                    c
+                });
+            }
+            note("resolved");
+            if !finalists.iter().any(|c| c.metrics.fits) {
+                for c in candidates.iter().filter(|c| c.metrics.fits).skip(32) {
+                    let mut c = Candidate {
+                        source: c.source,
+                        ..evaluate_pose(&vertices, c.rotation)
+                    };
+                    contextualize(&mut c, volume, context);
+                    finalize_with_topology(
+                        &mut c,
+                        &mesh,
+                        &access_tree,
+                        volume,
+                        context,
+                        support_angle_deg,
+                        Some(((old_min + old_max) * 0.5).truncate()),
+                        Some(&raster_cache),
+                        Some(&topology),
+                    );
+                    if c.metrics.fits {
+                        c.metrics.minima = if c.metrics.zero_support {
+                            0
+                        } else {
+                            minimum_patches(&vertices, &mesh.faces, c.rotation)
+                        };
+                        c.metrics.contact_area += c.metrics.minima as f64 * std::f64::consts::PI * 0.04;
+                        finalists.push(c);
+                        break;
+                    }
                 }
-            } else {
-                context
-            },
-        );
-    });
-    if let Some(unverified) = unverified {
-        resolve_direct_finalists(&mut finalists, context.layer_height_mm, |i| {
-            let mut c = unverified[i].clone();
-            finalize_candidate(&mut c, context);
-            c
-        });
-    }
-    if !finalists.iter().any(|c| c.metrics.fits) {
-        for c in candidates.iter().filter(|c| c.metrics.fits).skip(32) {
-            let mut c = Candidate {
-                source: c.source,
-                ..evaluate_pose(&vertices, c.rotation)
-            };
-            contextualize(&mut c, volume, context);
+            }
+        },
+        || {
+            original.metrics.minima = minimum_patches(&vertices, &mesh.faces, DQuat::IDENTITY);
+            original.metrics.contact_area += original.metrics.minima as f64 * std::f64::consts::PI * 0.04;
+            contextualize(&mut original, volume, context);
             finalize_with_topology(
-                &mut c,
+                &mut original,
                 &mesh,
                 &access_tree,
                 volume,
@@ -1022,32 +1399,18 @@ fn search_impl(
                 Some(&raster_cache),
                 Some(&topology),
             );
-            if c.metrics.fits {
-                c.metrics.minima = if c.metrics.zero_support {
-                    0
-                } else {
-                    minimum_patches(&vertices, &mesh.faces, c.rotation)
-                };
-                c.metrics.contact_area += c.metrics.minima as f64 * std::f64::consts::PI * 0.04;
-                finalists.push(c);
-                break;
-            }
-        }
-    }
-    original.metrics.minima = minimum_patches(&vertices, &mesh.faces, DQuat::IDENTITY);
-    original.metrics.contact_area += original.metrics.minima as f64 * std::f64::consts::PI * 0.04;
-    contextualize(&mut original, volume, context);
-    finalize_with_topology(
-        &mut original,
-        &mesh,
-        &access_tree,
-        volume,
-        context,
-        support_angle_deg,
-        Some(((old_min + old_max) * 0.5).truncate()),
-        Some(&raster_cache),
-        Some(&topology),
+        },
     );
+    note("original");
+    if profiling {
+        let steps: Vec<String> = FINAL_STEPS
+            .iter()
+            .zip(FINAL_STEP_NAMES)
+            .map(|(t, name)| format!("{name} {:.2}", t.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9))
+            .collect();
+        eprintln!("orient finalist steps (CPU s, {} finalists, {} faces): {}", finalists.len(), mesh.faces.len(), steps.join(", "));
+        eprintln!("orient support builder steps (CPU s): {}", crate::supports::build_step_report());
+    }
     if fill {
         // Fill plate copies the current bare model, before generating supports.
         // Use its exact shelf dimensions, never an imaginary future raft margin.
@@ -1165,9 +1528,25 @@ fn search_impl(
 /// Keep every slot (including shortest-pose tie order), but do the expensive
 /// support work once. Reference and original candidates are deliberately excluded:
 /// they use a different evaluation path and may carry different input metrics.
+/// Memory one finalist's support estimate takes per face of the mesh, bytes:
+/// measured 1.7 GB on a 5.6 million face drone frame.
+const FINALIZE_BYTES_PER_FACE: f64 = 320.0;
+
+/// What the finalists' support estimates may take at once, bytes.
+const FINALIZE_BUDGET_BYTES: f64 = 4.0e9;
+
+/// How many finalists are finalized at once for a mesh of `faces` faces:
+/// every core for an ordinary part, fewer for a huge mesh. All at once, a 5.6
+/// million face drone frame took over 15 GB within seconds and the app or the
+/// benchmark died of memory; the results are the same either way.
+pub(crate) fn finalists_at_once(faces: usize) -> usize {
+    ((FINALIZE_BUDGET_BYTES / (faces.max(1) as f64 * FINALIZE_BYTES_PER_FACE)).floor() as usize).max(1)
+}
+
 fn finalize_unique_poses(
     finalists: &mut [Candidate],
     sampled_rotations: &[DQuat],
+    at_once: usize,
     finalize: impl Fn(&mut Candidate) + Sync,
 ) {
     let mut groups = std::collections::HashMap::new();
@@ -1187,7 +1566,26 @@ fn finalize_unique_poses(
             })
         })
         .collect();
-    unique.par_iter_mut().for_each(&finalize);
+    // At most `at_once` at a time (for memory), each lane taking the next
+    // pose as soon as it is free: batches of `at_once` each waited for their
+    // slowest pose (the maintainer: Auto prepare twice as fast, the same
+    // result; each pose's result is its own whenever it is finalized).
+    let lanes = at_once.max(1).min(unique.len());
+    if lanes >= unique.len() {
+        unique.par_iter_mut().for_each(&finalize);
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let poses: Vec<std::sync::Mutex<&mut Candidate>> = unique.iter_mut().map(std::sync::Mutex::new).collect();
+        (0..lanes).into_par_iter().for_each(|_| {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(pose) = poses.get(i) else {
+                    break;
+                };
+                finalize(&mut pose.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        });
+    }
     for (c, slot) in finalists.iter_mut().zip(slots) {
         let source = c.source;
         *c = unique[slot].clone();
@@ -1542,6 +1940,61 @@ fn compound_tilt(up: DVec3) -> f64 {
     a.sort_by(f64::total_cmp);
     (a[0] * 4.0).min(1.0)
 }
+/// The largest cross-section of `mesh` turned by `rotation`, mm2, over 48
+/// evenly spaced levels, from every face. The search's quick estimate
+/// (`evaluate_seen`) sums every 55th or so face's piece of each outline,
+/// scaled up, as a stand-in for the rest: right on average, but an outline
+/// is a length, not an area, so each level's sum is noisy, and the largest
+/// of them picks out the noise (an upright Benchy read 3666 mm2, sliced
+/// 1088, R365). Peel, adhesion and the tips the planner adds go with it.
+fn largest_section(mesh: &sc_mesh_core::IndexedMesh, rotation: DQuat) -> f64 {
+    const LEVELS: usize = 48;
+    let points: Vec<DVec3> = mesh.vertices.iter().map(|v| rotation * DVec3::from_array(v.coords().map(f64::from))).collect();
+    let Some((min, max)) = bounds(points.iter().copied()) else {
+        return 0.0;
+    };
+    let height = max.z - min.z;
+    if height <= 0.0 {
+        return 0.0;
+    }
+    let centre = (min + max) * 0.5;
+    let step = height / LEVELS as f64;
+    let mut sections = [0.0f64; LEVELS];
+    for f in &mesh.faces {
+        let [Some(&a), Some(&b), Some(&c)] = f.vertices.map(|i| points.get(usize::from(i))) else {
+            continue;
+        };
+        let t = [a, b, c];
+        let normal = (b - a).cross(c - a);
+        let lo = a.z.min(b.z).min(c.z);
+        let hi = a.z.max(b.z).max(c.z);
+        // Levels sit at min + (i + 0.5) step; a face counts at a level in
+        // [lo, hi).
+        let first = ((lo - min.z) / step - 0.5).ceil().max(0.0) as usize;
+        let last = (((hi - min.z) / step - 0.5).ceil() as usize).min(LEVELS);
+        for (i, section) in sections.iter_mut().enumerate().take(last).skip(first) {
+            let z = min.z + step * (i as f64 + 0.5);
+            let mut hits = [DVec3::ZERO; 2];
+            let mut count = 0;
+            for j in 0..3 {
+                let (p, q) = (t[j], t[(j + 1) % 3]);
+                if (p.z <= z && q.z > z) || (q.z <= z && p.z > z) {
+                    if count < 2 {
+                        hits[count] = p + (q - p) * ((z - p.z) / (q.z - p.z));
+                    }
+                    count += 1;
+                }
+            }
+            if count == 2 {
+                let [p, q] = hits.map(|h| h - centre);
+                let sign = if (q - p).dot(DVec3::Z.cross(normal)) >= 0.0 { 1.0 } else { -1.0 };
+                *section += sign * (p.x * q.y - q.x * p.y) * 0.5;
+            }
+        }
+    }
+    sections.into_iter().map(f64::abs).fold(0.0, f64::max)
+}
+
 fn finalize(
     c: &mut Candidate,
     mesh: &sc_mesh_core::IndexedMesh,
@@ -1565,6 +2018,27 @@ fn finalize(
     );
 }
 
+/// SLEPTIC_PROFILE_ORIENT: the finalists' estimates' steps, CPU time summed
+/// over threads, nanoseconds; printed and reset once per search.
+static FINAL_STEPS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+const FINAL_STEP_NAMES: [&str; 7] = ["section", "direct", "anchored", "sample", "access", "build", "minima"];
+
+fn profiling_orient() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLEPTIC_PROFILE_ORIENT").is_some())
+}
+
+/// `f`, its time added to the finalists' `step` when profiling.
+fn timed<R>(step: usize, f: impl FnOnce() -> R) -> R {
+    if !profiling_orient() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let result = f();
+    FINAL_STEPS[step].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
 fn finalize_with_topology(
     c: &mut Candidate,
     mesh: &sc_mesh_core::IndexedMesh,
@@ -1577,11 +2051,15 @@ fn finalize_with_topology(
     topology: Option<&crate::supports::ContactTopology>,
 ) {
     let threshold = angle.clamp(0.0, 90.0).to_radians().cos();
+    // The largest layer from every face (R365): the search's estimate from
+    // its face sample read an upright Benchy's at 3666 mm2, sliced 1088.
+    c.metrics.peak_area = timed(0, || largest_section(mesh, c.rotation));
     c.metrics.zero_support = false;
-    if let Some(bed) = direct_metrics(mesh, c.rotation, threshold)
-        .filter(|_| desired_xy.is_some() || c.min.z.abs() <= 0.02)
-        .filter(|_| direct_raster_clear(c, mesh, context, desired_xy, raster_cache))
-    {
+    if let Some(bed) = timed(1, || {
+        direct_metrics(mesh, c.rotation, threshold)
+            .filter(|_| desired_xy.is_some() || c.min.z.abs() <= 0.02)
+            .filter(|_| direct_raster_clear(c, mesh, context, desired_xy, raster_cache))
+    }) {
         c.metrics.zero_support = true;
         c.metrics.bed_contact_area = bed;
         let direct = Context {
@@ -1590,6 +2068,8 @@ fn finalize_with_topology(
         };
         contextualize(c, volume, direct);
         c.metrics.support_area = 0.0;
+        c.metrics.visible_support_area = 0.0;
+        c.metrics.visible_detail_area = 0.0;
         c.metrics.contact_area = 0.0;
         c.metrics.minima = 0;
         c.metrics.copies =
@@ -1600,7 +2080,7 @@ fn finalize_with_topology(
     if !context.supports {
         return;
     }
-    if finalize_anchored(c, mesh, access_tree, volume, context, angle, topology) {
+    if timed(2, || finalize_anchored(c, mesh, access_tree, volume, context, angle, topology)) {
         return;
     }
     if !c.metrics.anchored {
@@ -1629,19 +2109,12 @@ fn finalize_with_topology(
         overhang_angle_deg: angle,
         ..context.support
     };
-    if let Ok(points) = crate::supports::sample_contacts_placed(
-        &placed,
-        &settings,
-        (access_tree, c.rotation, sample_shift),
-        topology,
-    ) {
-        let analysis = crate::supports::orientation_access_indexed(
-            access_tree,
-            &points,
-            c.rotation,
-            sample_shift,
-            1e-4,
-        );
+    if let Ok(points) = timed(3, || {
+        crate::supports::sample_contacts_placed(&placed, &settings, (access_tree, c.rotation, sample_shift), topology)
+    }) {
+        let analysis = timed(4, || {
+            crate::supports::orientation_access_indexed(access_tree, &points, c.rotation, sample_shift, 1e-4)
+        });
         let m = &mut c.metrics;
         m.blocked_contacts = analysis.0;
         m.recessed_contacts = analysis.1;
@@ -1650,6 +2123,11 @@ fn finalize_with_topology(
         m.expected_recessed_contacts = analysis.3 as f64
             + analysis.1.saturating_sub(analysis.3) as f64 * Rates::BLOCKED_COMPLETION_PROBABILITY;
         m.contacts = points.len().saturating_sub(analysis.0) as f64 * Rates::SAMPLED_CONTACT_FACTOR;
+        // Supports the planner will place: as many as it holds the overhangs
+        // with, when that is more than the grid sampled (R347).
+        if let Some(mode) = counted_by_planner(&context) {
+            m.contacts = m.contacts.max(planned_contacts(m.support_area, m.peak_area, mode));
+        }
         m.path_minutes = points
             .iter()
             .enumerate()
@@ -1699,8 +2177,8 @@ fn finalize_with_topology(
             m.fits = false;
         }
         if settings.tree_supports || settings.lattice_raft || !settings.raft {
-            if let Ok(structure) = crate::supports::with_coarse_meshes(|| {
-                crate::supports::build_supports(&placed, &points, &settings)
+            if let Ok(structure) = timed(5, || {
+                crate::supports::with_coarse_meshes(|| crate::supports::build_supports(&placed, &points, &settings))
             }) {
                 if settings.tree_supports {
                     m.path_minutes +=
@@ -2018,13 +2496,23 @@ pub fn measure_with_context(
     let triangles = triangle_sample(&mesh, &vertices);
     let model_volume = enclosed_volume(&mesh, &vertices);
     let access_tree = crate::hollow::Tree::from_mesh(&mesh);
-    let mut c = evaluate(
+    let visible = if context.mode.quality() > 0.0 {
+        let display = match scene.world_transform_of(id).ok()? {
+            Transform3D::Identity => glam::DMat3::IDENTITY,
+            Transform3D::Affine(a) => glam::DMat3::from_cols_array_2d(a.linear()).transpose(),
+        };
+        triangle_visibility(&triangles, &access_tree, display)
+    } else {
+        Vec::new()
+    };
+    let mut c = evaluate_seen(
         &vertices,
         &triangles,
         DQuat::IDENTITY,
         volume,
         support_angle_deg.to_radians().cos(),
         false,
+        &visible,
     );
     c.metrics.volume_mm3 = model_volume;
     c.metrics.minima = minimum_patches(&vertices, &mesh.faces, DQuat::IDENTITY);

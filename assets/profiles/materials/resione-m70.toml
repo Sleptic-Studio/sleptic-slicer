@@ -1,0 +1,236 @@
+[identity]
+id = "resione-m70"
+brand = "Resione"
+family = "standard"
+name = "M70 High Precision"
+profile_version = "1.1.0"
+
+[intent]
+target_layer_height_mm = 0.05
+
+[defaults]
+density_g_ml = 1.145
+bottom_layer_count = 5
+price_per_liter = 54.0
+support_overhang_angle_deg = 45.0
+
+[defaults.scale_compensation_pct]
+x = 0.0
+y = 0.0
+z = 0.0
+
+[per_printer.generic-machine]
+light_off_delay_s = 3.5
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 62.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 200.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-m3-max-pm3m]
+light_off_delay_s = 5.5
+normal_exposure_sec = 3.9
+bottom_exposure_sec = 125.0
+lift_distance_mm = 13.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 180.0
+
+[per_printer.anycubic-photon-m3-premium-pm3r]
+light_off_delay_s = 3.5
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 62.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-2-pm3n]
+light_off_delay_s = 4.0
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 62.5
+lift_distance_mm = 9.0
+lift_speed_mm_min = 160.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-4-pm4n]
+light_off_delay_s = 4.0
+normal_exposure_sec = 3.64
+bottom_exposure_sec = 75.0
+lift_distance_mm = 9.0
+lift_speed_mm_min = 160.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-4-ultra-pm4u]
+light_off_delay_s = 4.0
+normal_exposure_sec = 3.38
+bottom_exposure_sec = 75.0
+lift_distance_mm = 8.0
+lift_speed_mm_min = 320.0
+retract_speed_mm_min = 480.0
+
+[per_printer.anycubic-photon-mono-4k-pwma]
+light_off_delay_s = 3.5
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 100.0
+lift_distance_mm = 9.0
+lift_speed_mm_min = 160.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m5-pm5]
+light_off_delay_s = 3.5
+normal_exposure_sec = 3.64
+bottom_exposure_sec = 62.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 200.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m5s-pm5s]
+light_off_delay_s = 3.5
+normal_exposure_sec = 3.64
+bottom_exposure_sec = 62.5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 200.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m5s-pro-m5sp]
+light_off_delay_s = 3.5
+normal_exposure_sec = 4.68
+bottom_exposure_sec = 75.0
+lift_distance_mm = 11.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m7-max-pm7m]
+light_off_delay_s = 3.5
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 75.0
+lift_distance_mm = 11.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m7-pm7]
+light_off_delay_s = 3.5
+normal_exposure_sec = 2.86
+bottom_exposure_sec = 62.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-m7-pro-pwsz]
+light_off_delay_s = 3.5
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 62.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-x-6k-m3-plus-pwmb]
+light_off_delay_s = 3.5
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 57.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 180.0
+
+[per_printer.anycubic-photon-mono-x-6ks-px6s]
+light_off_delay_s = 3.5
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 50.0
+lift_distance_mm = 11.0
+lift_speed_mm_min = 120.0
+retract_speed_mm_min = 240.0
+
+[per_printer.anycubic-photon-mono-x2-pmx2]
+light_off_delay_s = 3.5
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 50.0
+lift_distance_mm = 11.0
+lift_speed_mm_min = 80.0
+retract_speed_mm_min = 180.0
+
+[per_printer.phrozen-sonic-mega-8k-ctb]
+light_off_delay_s = 7.0
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 93.8
+lift_distance_mm = 11.0
+lift_speed_mm_min = 30.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mega-8k-s-ctb]
+light_off_delay_s = 7.0
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 81.2
+lift_distance_mm = 11.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mega-8k-v2-ctb]
+light_off_delay_s = 7.0
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 93.8
+lift_distance_mm = 11.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-12k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 2.86
+bottom_exposure_sec = 81.2
+lift_distance_mm = 11.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-4k-ctb]
+light_off_delay_s = 16.0
+normal_exposure_sec = 2.99
+bottom_exposure_sec = 81.2
+lift_distance_mm = 11.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-8k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 2.86
+bottom_exposure_sec = 81.2
+lift_distance_mm = 11.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-revo-14k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 87.5
+lift_distance_mm = 11.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-4k-ctb]
+light_off_delay_s = 14.0
+normal_exposure_sec = 2.99
+bottom_exposure_sec = 81.2
+lift_distance_mm = 9.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-8k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 2.99
+bottom_exposure_sec = 81.2
+lift_distance_mm = 9.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-8k-s-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 2.6
+bottom_exposure_sec = 27.5
+lift_distance_mm = 9.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-ctb]
+light_off_delay_s = 14.0
+normal_exposure_sec = 2.99
+bottom_exposure_sec = 81.2
+lift_distance_mm = 9.0
+lift_speed_mm_min = 40.0
+retract_speed_mm_min = 150.0

@@ -60,6 +60,7 @@ impl CapPipeline {
                 samples: MSAA_SAMPLES,
                 // The layer is opaque; the glow painted around it blends.
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                color_writes: true,
             };
             let edge = wgpu::AddressMode::ClampToEdge;
             CapPipeline {

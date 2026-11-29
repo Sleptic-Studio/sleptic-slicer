@@ -11,6 +11,16 @@ fn coordinate(value: f64) -> String {
     if text == "-0.0" { "0.0".into() } else { text }
 }
 
+/// A risk's width or depth: tenths of a mm, but a speck under 0.1 mm keeps
+/// two decimals (Sleptic scan: a one-pixel island read "0.0 x 0.0 mm").
+fn extent(value: f64) -> String {
+    if value > 0.0 && value < 0.095 {
+        format!("{:.2}", value.max(0.01))
+    } else {
+        coordinate(value)
+    }
+}
+
 pub(crate) fn title(kind: RiskKind) -> slint::SharedString {
     match kind {
         RiskKind::UnsupportedIsland => crate::i18n::tr!("Unsupported islands"),
@@ -82,11 +92,11 @@ pub(crate) fn publish(ui: &MainWindow, risks: &[PrintRisk], p: &SliceProfile) {
                 crate::i18n::tr!("Layers"),
                 r.first_layer + 1,
                 r.last_layer + 1,
-                coordinate(
+                extent(
                     f64::from(r.bounds_px[2] - r.bounds_px[0]) * p.build_volume().x_mm()
                         / f64::from(res.x())
                 ),
-                coordinate(
+                extent(
                     f64::from(r.bounds_px[3] - r.bounds_px[1]) * p.build_volume().y_mm()
                         / f64::from(res.y())
                 )

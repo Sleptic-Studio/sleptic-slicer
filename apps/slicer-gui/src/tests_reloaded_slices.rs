@@ -128,7 +128,7 @@ fn the_held_slice_takes_the_new_revision_and_aa_off() {
     let resin = MaterialId::new("sirayatech-craft-ultra-clear-saturn4").unwrap();
     let scene = opened_mesh(placed_cube(IDENTITY, [0.0; 3]));
     let first = Some(sc_print_primitives::PositiveFiniteMm::new(0.05).unwrap());
-    let layers = layers_for_choice(&printer, &resin, first, &scene).unwrap();
+    let layers = layers_for_choice(&printer, &resin, first, &scene, &Default::default()).unwrap();
     let mut saved_with = payload(Some(printer.clone()), Some(resin.clone()));
     saved_with.first_layer_height = first;
     let saved = check_saved_slices(
@@ -142,7 +142,7 @@ fn the_held_slice_takes_the_new_revision_and_aa_off() {
     let held = saved.into_slice_result(geometry);
     assert_eq!(held.token, token(&scene, &layers));
     assert_eq!(held.schedule, layers);
-    assert_eq!((held.params.printer, held.params.resin), (printer, resin));
+    assert_eq!((held.params.printer.clone(), held.params.resin.clone()), (printer, resin));
     assert_eq!(held.params.first_layer_height, first);
     assert_eq!(held.params.aa_level, AaLevel::Off);
     assert_eq!(held.params.geometry, geometry);
@@ -158,7 +158,7 @@ fn slices_of_a_placed_part_are_kept_when_the_project_reopens() {
     let resin = MaterialId::new("sirayatech-craft-ultra-clear-saturn4").unwrap();
     let scale = [[0.62, 0.0, 0.0], [0.0, 0.62, 0.0], [0.0, 0.0, 0.62]];
     let scene = opened_mesh(placed_cube(scale, [-31.4, -12.9, 0.002]));
-    let schedule = layers_for_choice(&printer, &resin, None, &scene).unwrap();
+    let schedule = layers_for_choice(&printer, &resin, None, &scene, &Default::default()).unwrap();
     let token = token(&scene, &schedule);
     let square = Polygon::new(
         ClosedRing::new(
@@ -174,7 +174,7 @@ fn slices_of_a_placed_part_are_kept_when_the_project_reopens() {
         .map(|_| ContourLayer::new(0.05, vec![square.clone()]))
         .collect();
     let slices = PlateSlices {
-        contours: ContourStack::new_unchecked(layers),
+        contours: Arc::new(ContourStack::new_unchecked(layers)),
         slab_tops,
     };
     let saved = payload(Some(printer), Some(resin));
@@ -188,4 +188,31 @@ fn slices_of_a_placed_part_are_kept_when_the_project_reopens() {
         opened.slice_fingerprint,
     );
     assert!(kept.is_some());
+}
+
+/// R290, from review: a project sliced on variable layers keeps its slice
+/// when it reopens. Rebuilt on uniform layers, its token never matched and
+/// the slice was thrown away every time.
+#[test]
+fn a_variable_layer_slice_is_kept_on_reopen() {
+    let printer = PrinterId::new("elegoo-mars-5-goo").unwrap();
+    let resin = MaterialId::new("sirayatech-craft-ultra-clear-saturn4").unwrap();
+    // A cube tilted 30 degrees: sloped faces, so the layers really vary.
+    let tilt = Transform3D::Affine(AffineTransform3D::from_rotation_x(std::f64::consts::FRAC_PI_6));
+    let mut scene = opened_mesh(Transform3D::Affine(AffineTransform3D::from_translation([0.0, 0.0, 1.0])).compose(&tilt));
+    let part = scene.roots()[0];
+    scene.set_node_meta(part, sc_print_glue::adaptive_layers::marked_meta(None, true)).unwrap();
+    let overrides_text = "variable_layer_step_mm = 0.005\n";
+    let overrides: sc_print_profiles::SceneOverrides = toml::from_str(overrides_text).unwrap();
+    let layers = layers_for_choice(&printer, &resin, None, &scene, &overrides).unwrap();
+    assert!(matches!(layers, LayerSchedule::Variable(_)), "the tilted cube varies its layers");
+    let mut saved_with = payload(Some(printer), Some(resin));
+    saved_with.process_overrides = Some(overrides_text.into());
+    let kept = check_saved_slices(
+        Some(&saved_with),
+        &scene,
+        Some(ContourStack::new_unchecked(Vec::new())),
+        Some(token(&scene, &layers)),
+    );
+    assert!(kept.is_some(), "the variable-layer slice fits the reopened project");
 }

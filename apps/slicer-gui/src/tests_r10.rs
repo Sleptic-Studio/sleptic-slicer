@@ -458,7 +458,7 @@ fn fill_plate_reorientation_and_copies_undo_as_one_step() {
         .flatten()
         .unwrap();
     let added = doc
-        .fill_plate_after(Some(turn), ctrl.printer_volume(), 3.0)
+        .fill_plate_after(Some(turn), ctrl.printer_volume(), 3.0, &[])
         .unwrap();
     assert!(added > 0);
     assert_ne!(
@@ -499,7 +499,7 @@ fn fill_plate_rolls_back_the_reorientation_when_it_cannot_fill() {
         .unwrap();
     doc.choose(Selection::None);
     assert_eq!(
-        doc.fill_plate_after(Some(turn), ctrl.printer_volume(), 3.0),
+        doc.fill_plate_after(Some(turn), ctrl.printer_volume(), 3.0, &[]),
         None
     );
     assert!(!doc.has_past());

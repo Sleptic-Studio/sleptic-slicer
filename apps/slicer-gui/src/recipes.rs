@@ -196,6 +196,7 @@ fn field_label(name: &str) -> slint::SharedString {
         "contact_depth_mm" => crate::i18n::tr!("Contact depth (mm)"),
         "lattice_raft" => crate::i18n::tr!("Lattice raft"),
         "skate_raft" => crate::i18n::tr!("Skate raft"),
+        "dimple_raft" => crate::i18n::tr!("Dimple raft"),
         "min_column_diameter_mm" => crate::i18n::tr!("Minimum column diameter (mm)"),
         "max_column_diameter_mm" => crate::i18n::tr!("Maximum column diameter (mm)"),
         "symmetric_supports" => crate::i18n::tr!("Symmetric supports"),

@@ -179,9 +179,8 @@ fn library_consistency() {
                 assert!((cached.max()[2] - tight.max()[2]).abs() < 0.0001);
                 let (stack, profile) = slice(&scene, &printer, &material);
                 let n = stack.layers().len();
-                let sc_sl1cer::profile::LayerSchedule::Uniform(grid) = profile.layer_schedule();
-                let slice_top = grid.first_layer_height().value()
-                    + (n as f64 - 1.0) * grid.layer_height().value();
+                let grid = profile.layer_schedule();
+                let slice_top = grid.first_layer_height_mm() + (n as f64 - 1.0) * grid.nominal_height_mm();
                 let top = f64::from(tight.max()[2]);
                 assert!(
                     slice_top + 0.00001 >= top && slice_top - top < 0.05001,
@@ -200,7 +199,7 @@ fn library_consistency() {
                 );
                 let mut filled = scene.clone();
                 let actual_copies =
-                    crate::layout_tools::fill_plate(&mut filled, id, volume, context.gap_mm)
+                    crate::layout_tools::fill_plate(&mut filled, id, volume, context.gap_mm, &[])
                         .map_or(0, |(edit, count)| {
                             edit.apply_to_scene(&mut filled).unwrap();
                             count + 1

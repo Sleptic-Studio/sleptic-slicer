@@ -3,33 +3,62 @@
 //! Expanded geometry bounds and common root displacement.
 use crate::*;
 use sc_mesh_core::{
-    Aabb,
+    Aabb, IndexedMesh,
     transform::{AffineTransform3D, Transform3D},
 };
 impl Scene {
     fn bounds(&self, tight: bool) -> Result<Option<Aabb>, SceneError> {
-        let mut bounds = Aabb::empty();
-        self.for_each_expanded_leaf(CsgPolicy::Descend, |_, t, m| {
-            if let Some(local) = m.local_aabb() {
-                match t {
-                    Transform3D::Identity => bounds.union(&local),
-                    Transform3D::Affine(a) => {
-                        if tight
-                            && a.linear()
-                                .iter()
-                                .any(|row| row.iter().filter(|&&v| v != 0.).count() > 1)
-                        {
-                            for v in &m.vertices {
-                                bounds.extend(t.apply_to_vertex(*v));
+        // Every part's own box, then their union: a box is the least and
+        // greatest of each coordinate, the same in any order, so the parts
+        // are measured at once, and a mesh many parts share (Fill copies, a
+        // stack's 306 Benchys) has its own box worked out once. Measured one
+        // after another, each turned part's every vertex took a 306-part
+        // plate's window a noticeable pause per call.
+        use rayon::prelude::*;
+        let mut reached: Vec<(NodeId, Transform3D)> = Vec::new();
+        self.for_each_expanded_leaf(CsgPolicy::Descend, |id, t, _| {
+            reached.push((id, *t));
+            Ok::<_, SceneError>(())
+        })?;
+        let placed: Vec<(Transform3D, &IndexedMesh)> = reached
+            .into_iter()
+            .map(|(id, t)| Ok((t, self.mesh_at_leaf(id)?)))
+            .collect::<Result<_, SceneError>>()?;
+        let mut locals: std::collections::HashMap<usize, Option<Aabb>> = std::collections::HashMap::new();
+        for (_, m) in &placed {
+            locals.entry(*m as *const IndexedMesh as usize).or_insert_with(|| m.local_aabb());
+        }
+        let boxes: Vec<Aabb> = placed
+            .par_iter()
+            .map(|(t, m)| {
+                let mut bounds = Aabb::empty();
+                if let Some(local) = locals[&(*m as *const IndexedMesh as usize)] {
+                    match t {
+                        Transform3D::Identity => bounds.union(&local),
+                        Transform3D::Affine(a) => {
+                            if tight
+                                && a.linear()
+                                    .iter()
+                                    .any(|row| row.iter().filter(|&&v| v != 0.).count() > 1)
+                            {
+                                for v in &m.vertices {
+                                    bounds.extend(t.apply_to_vertex(*v));
+                                }
+                            } else {
+                                bounds.union(&local.transformed_arvo(a));
                             }
-                        } else {
-                            bounds.union(&local.transformed_arvo(a));
                         }
                     }
                 }
+                bounds
+            })
+            .collect();
+        let mut bounds = Aabb::empty();
+        for b in &boxes {
+            if !b.is_empty() {
+                bounds.union(b);
             }
-            Ok::<_, SceneError>(())
-        })?;
+        }
         Ok((!bounds.is_empty()).then_some(bounds))
     }
     pub fn aabb(&self) -> Result<Option<Aabb>, SceneError> {

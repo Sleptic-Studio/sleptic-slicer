@@ -118,3 +118,75 @@ fn generated_contact_access_uses_the_raster_surface_tolerance() {
         1
     );
 }
+
+/// The maintainer: Auto prepare twice as fast, the same result. A big
+/// mesh's height tree, built half at a time on several threads with f32
+/// bounds and u32 indices, is node for node the tree built on one thread
+/// with f64 bounds and usize indices before.
+#[test]
+fn a_big_mesh_builds_the_same_height_tree_on_several_threads() {
+    let mesh = crate::hollow::speed_tests::bumpy_sphere(130, 260);
+    assert!(mesh.faces.len() >= crate::hollow::PARALLEL_BUILD_MIN);
+    let tris = triangles(&mesh).unwrap();
+    let tree = HeightTree::new(&tris);
+    type Old = ([f64; 2], [f64; 2], u32, u32, bool);
+    fn build(tris: &[[Vertex; 3]], centres: &[[f32; 2]], indices: &mut [usize], offset: usize, nodes: &mut Vec<Old>) -> u32 {
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for &i in indices.iter() {
+            for v in &tris[i] {
+                for axis in 0..2 {
+                    lo[axis] = lo[axis].min(f64::from(v[axis]));
+                    hi[axis] = hi[axis].max(f64::from(v[axis]));
+                }
+            }
+        }
+        let index = nodes.len() as u32;
+        if indices.len() <= 8 {
+            nodes.push((lo, hi, offset as u32, (offset + indices.len()) as u32, true));
+            return index;
+        }
+        nodes.push((lo, hi, 0, 0, false));
+        let axis = usize::from(hi[1] - lo[1] > hi[0] - lo[0]);
+        let middle = indices.len() / 2;
+        indices.select_nth_unstable_by(middle, |&a, &b| centres[a][axis].total_cmp(&centres[b][axis]).then(a.cmp(&b)));
+        let (low, high) = indices.split_at_mut(middle);
+        let a = build(tris, centres, low, offset, nodes);
+        let b = build(tris, centres, high, offset + middle, nodes);
+        nodes[index as usize].2 = a;
+        nodes[index as usize].3 = b;
+        index
+    }
+    let centres: Vec<[f32; 2]> = tris.iter().map(|t| [0, 1].map(|axis| t.iter().map(|v| v[axis]).sum::<f32>())).collect();
+    let mut indices: Vec<usize> = (0..tris.len()).collect();
+    let mut nodes = Vec::new();
+    build(&tris, &centres, &mut indices, 0, &mut nodes);
+    assert_eq!(tree.nodes.len(), nodes.len());
+    for (k, (new, old)) in tree.nodes.iter().zip(&nodes).enumerate() {
+        assert_eq!((new.lo.map(f64::from), new.hi.map(f64::from), new.a, new.b, new.leaf), *old, "node {k}");
+    }
+    assert!(tree.indices.iter().map(|&i| i as usize).eq(indices.into_iter()), "the triangles' order differs");
+}
+
+/// The interval test that skips nodes above or below the interval answers
+/// as the full walk does: through a detailed sphere, at its vertices (on
+/// edges and corners) and between, with intervals ending just at, above and
+/// below its faces' heights.
+#[test]
+fn any_between_answers_as_the_full_walk() {
+    let mesh = crate::hollow::speed_tests::bumpy_sphere(130, 260);
+    let tris = triangles(&mesh).unwrap();
+    let tree = HeightTree::new(&tris);
+    let (mut yes, mut no) = (0, 0);
+    for (k, v) in mesh.vertices.iter().enumerate().step_by(13) {
+        let (x, y, z) = (f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+        for (dx, dy) in [(0.0, 0.0), (0.13, -0.07), (1e-7, 0.0)] {
+            for (lo, hi) in [(z - 1e-5, z + 1e-5), (z, z + 30.0), (z - 30.0, z), (-1e9, 1e9), (z + 1e-4, z + 2.0), (z - (k % 7) as f64, z - 1e-3)] {
+                let full = tree.any(&tris, x + dx, y + dy, &|h| h > lo && h < hi);
+                assert_eq!(tree.any_between(&tris, x + dx, y + dy, lo, hi), full, "({x}, {y}) between {lo} and {hi}");
+                if full { yes += 1 } else { no += 1 }
+            }
+        }
+    }
+    assert!(yes > 500 && no > 500, "{yes} found, {no} not");
+}

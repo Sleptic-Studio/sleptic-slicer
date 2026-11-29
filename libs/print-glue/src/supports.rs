@@ -15,6 +15,10 @@ use sc_print_profiles::support_settings::{InvalidSupportSettings, SupportSetting
 #[path = "supports_standard.rs"]
 mod standard;
 
+#[path = "support_plan.rs"]
+pub(crate) mod plan;
+pub use plan::PlanReport;
+
 /// A contact on the lifted mesh surface, in world millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SupportPoint {
@@ -37,12 +41,53 @@ pub struct SupportStructure {
     pub(crate) paths: Vec<BranchPath>,
     /// The plate contact the model needs from a lattice raft, mm2 (R105).
     pub(crate) raft_target_mm2: f64,
+    /// What the support planner did, when it planned these supports.
+    pub(crate) plan: Option<PlanReport>,
+    /// Contacts whose tip is not the part's, by position (R347).
+    pub(crate) contact_tips: ContactTips,
+    /// Where columns standing on a part meet it with their lower tip, with
+    /// that surface's normal (R348): tips too, for what may touch the part.
+    pub(crate) feet: Vec<SupportPoint>,
 }
 
 impl SupportStructure {
     /// How far each tree branch leans from vertical, in degrees.
     pub fn branch_inclinations_deg(&self) -> Vec<f64> {
         self.paths.iter().map(|p| p.inclination_deg).collect()
+    }
+
+    /// The support planner's report for these supports (`None` when the
+    /// classic overhang grid made them).
+    pub fn plan_report(&self) -> Option<&PlanReport> {
+        self.plan.as_ref()
+    }
+
+    /// The tip of the contact at `point`, mm, when it is not its part's
+    /// (the support planner's light tips where marks show, R347).
+    pub fn contact_tip_mm(&self, point: &SupportPoint) -> Option<f64> {
+        self.contact_tips.get(&point.position.map(f32::to_bits)).copied()
+    }
+}
+
+/// Contacts' own tips, mm, by position bits (R347).
+pub(crate) type ContactTips = std::collections::HashMap<[u32; 3], f64>;
+
+/// The settings a contact with a tip of `tip` mm builds with: that tip and
+/// the depth that goes with it (never under two 50 um layers, R84);
+/// everything else as `settings`.
+pub(crate) fn tip_settings(settings: &SupportSettings, tip: f64) -> SupportSettings {
+    SupportSettings {
+        tip_contact_diameter_mm: tip,
+        contact_depth_mm: (0.1 + 0.1 * (tip - 0.3) / 0.5).max(0.1),
+        ..*settings
+    }
+}
+
+/// The settings `point` builds with: its own tip in `tips`, else `settings`.
+fn contact_settings(settings: &SupportSettings, tips: &ContactTips, point: &SupportPoint) -> SupportSettings {
+    match tips.get(&point.position.map(f32::to_bits)) {
+        Some(&tip) => tip_settings(settings, tip),
+        None => *settings,
     }
 }
 
@@ -229,9 +274,34 @@ fn geometric_supported_scene_on_grid(
         scene,
         &placements,
         settings,
+        &PartSettings::new(),
         profile,
         &IndexCache::default(),
     )
+}
+
+/// Support settings tuned to each part (R343): Auto prepare sizes each part's
+/// tips and shafts to that part, so a small part beside a large one keeps
+/// fine supports. A part not listed uses the plate's settings.
+pub type PartSettings = std::collections::BTreeMap<sc_scene::NodeId, SupportSettings>;
+
+/// The settings a part's columns are built with: its own tips, tip length,
+/// contact depth and shafts, and the plate's for everything they share (the
+/// raft, lift, spacing, overhang angle, trees and bases), so the plate's
+/// parts stand on one raft at one height.
+fn part_settings(plate: &SupportSettings, parts: &PartSettings, owner: sc_scene::NodeId) -> SupportSettings {
+    let Some(own) = parts.get(&owner) else {
+        return *plate;
+    };
+    SupportSettings {
+        tip_contact_diameter_mm: own.tip_contact_diameter_mm,
+        tip_length_mm: own.tip_length_mm,
+        contact_depth_mm: own.contact_depth_mm,
+        shaft_diameter_mm: own.shaft_diameter_mm,
+        min_column_diameter_mm: own.min_column_diameter_mm,
+        max_column_diameter_mm: own.max_column_diameter_mm,
+        ..*plate
+    }
 }
 
 /// [`geometric_supported_scene_on_grid`] on a scene already placed by
@@ -241,6 +311,7 @@ fn geometric_supported_lifted(
     mut scene: sc_scene::Scene,
     placements: &Placements,
     settings: &SupportSettings,
+    parts: &PartSettings,
     profile: Option<&sc_sl1cer::profile::SliceProfile>,
     cache: &IndexCache,
 ) -> Result<(sc_scene::Scene, SupportStructure), SupportError> {
@@ -261,7 +332,7 @@ fn geometric_supported_lifted(
         apply_painted_regions(&scene, settings, &mut points)?;
     }
     let (structure, rafts) =
-        build_per_model(&scene, placements, &points, settings, 1e-4, profile, cache)?;
+        build_per_model(&scene, placements, &points, &ContactTips::new(), settings, parts, 1e-4, profile, cache)?;
     append_structure(&mut scene, &structure, &rafts, placements, settings)?;
     Ok((scene, structure))
 }
@@ -288,11 +359,15 @@ fn sample_overhangs(
 /// contacts it owns. Anchored models stand on the plate with no raft; contacts
 /// too low for a column on them are dropped (those overhangs sit on the base).
 /// Rafts are kept inside the profile's plate when one is given.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_per_model(
     scene: &sc_scene::Scene,
     placements: &Placements,
     contacts: &[SupportPoint],
+    tips: &ContactTips,
     settings: &SupportSettings,
+    parts: &PartSettings,
     tolerance: f64,
     profile: Option<&sc_sl1cer::profile::SliceProfile>,
     cache: &IndexCache,
@@ -307,11 +382,18 @@ fn build_per_model(
             groups.entry(owner).or_default().push(*point);
         }
     }
+    // Per part: its columns, and its trees' other contacts in `extra`.
     let mut built: std::collections::BTreeMap<
         sc_scene::NodeId,
         (std::ops::Range<usize>, std::ops::Range<usize>),
     > = std::collections::BTreeMap::new();
     let mut merged = SupportStructure::default();
+    // Each column's own contact goes at the column's index in `points`
+    // ([`append_structure`] labels column i, and records its part, from
+    // `points[i]`); the trees' other contacts go after all of them. Appended
+    // part by part, the first part's tree contacts took the second part's
+    // first column indices, so its supports said they held the first part.
+    let mut extra: Vec<SupportPoint> = Vec::new();
     let mut rafts = Vec::new();
     // Each part's lattice raft target, for its fill copies.
     let mut targets: std::collections::BTreeMap<sc_scene::NodeId, f64> = Default::default();
@@ -332,7 +414,7 @@ fn build_per_model(
         // Raster completion can still find an island on a "direct" model
         // (sub-pixel neck); support it from the plate like an anchored one.
         let place = placements.get(&owner).copied().unwrap_or(Placement::Lifted);
-        let mut own = *settings;
+        let mut own = part_settings(settings, parts, owner);
         own.raft = settings.raft && place == Placement::Lifted;
         let floor = if own.raft { own.raft_thickness_mm } else { 0.0 };
         points.retain(|p| f64::from(p.position[2]) > floor + own.lowest_contact_mm());
@@ -345,7 +427,22 @@ fn build_per_model(
             None => {
                 let model =
                     sc_scene::bake_leaf_to_world(scene, owner).map_err(SupportError::Scene)?;
-                let index = std::rc::Rc::new(ModelIndex::new(&model)?);
+                // A plate of this one model: the plate's index holds the same
+                // triangles in the same order, bit for bit, so its trees are
+                // the ones this model's would be; used instead of building
+                // them again (the maintainer: Auto prepare as fast as PreForm).
+                let same = |plate: &&std::rc::Rc<ModelIndex>| {
+                    triangles(&model).is_ok_and(|tris| {
+                        tris.len() == plate.tris.len()
+                            && tris.iter().zip(&plate.tris).all(|(a, b)| {
+                                (0..3).all(|k| a[k].coords().map(f32::to_bits) == b[k].coords().map(f32::to_bits))
+                            })
+                    })
+                };
+                let index = match cache.plate.get().filter(same) {
+                    Some(plate) => plate.clone(),
+                    None => std::rc::Rc::new(ModelIndex::new(&model)?),
+                };
                 cache.own.borrow_mut().insert(owner, index.clone());
                 index
             }
@@ -358,6 +455,7 @@ fn build_per_model(
             &plate_index,
             Some(&own_index),
             &points,
+            tips,
             &own,
             tolerance,
             plate,
@@ -372,18 +470,20 @@ fn build_per_model(
         }
         // Columns and contacts are counted apart: a tree has fewer columns
         // than contacts, and copies took the next part's columns (R84).
+        let leading = structure.columns.len().min(structure.points.len());
         built.insert(
             owner,
             (
                 merged.columns.len()..merged.columns.len() + structure.columns.len(),
-                merged.points.len()..merged.points.len() + structure.points.len(),
+                extra.len()..extra.len() + structure.points.len() - leading,
             ),
         );
         let feet = raft_feet(&structure.columns, floor);
         let target = structure.raft_target_mm2;
         targets.insert(owner, target);
         merged.columns.extend(structure.columns);
-        merged.points.extend(structure.points);
+        merged.points.extend(structure.points[..leading].iter().copied());
+        extra.extend(structure.points[leading..].iter().copied());
         merged.paths.extend(structure.paths);
         if let Some(raft) = structure.raft {
             let raft = match profile {
@@ -404,28 +504,22 @@ fn build_per_model(
     // Fill plate copies: the part's columns, moved onto each copy (Sleptic:
     // work a filled plate's part out once and copy the result). Each copy's
     // raft is its own footprint, so it still stays on the plate.
-    for (copy, (part, d)) in &fills {
-        let Some((columns, contacts)) = built.get(part).cloned() else {
+    for (copy, (part, place)) in &fills {
+        let Some((columns, others)) = built.get(part).cloned() else {
             continue;
         };
-        let moved: Vec<SupportPoint> = contacts
-            .map(|k| {
-                let mut p = merged.points[k];
-                for (axis, offset) in d.iter().enumerate() {
-                    p.position[axis] += *offset as f32;
-                }
-                p
-            })
-            .collect();
+        let shift = |p: SupportPoint| place.point(p);
         let first_column = merged.columns.len();
         for k in columns {
             let mut column = merged.columns[k].clone();
-            for v in &mut column.vertices {
-                *v = Vertex::new([v[0] + d[0] as f32, v[1] + d[1] as f32, v[2] + d[2] as f32]);
-            }
+            place.mesh(&mut column);
             merged.columns.push(column);
+            if let Some(&own) = merged.points.get(k) {
+                merged.points.push(shift(own));
+            }
         }
-        merged.points.extend(moved.iter().copied());
+        let moved: Vec<SupportPoint> = others.map(|k| shift(extra[k])).collect();
+        extra.extend(moved);
         let copy_feet = raft_feet(
             &merged.columns[first_column..],
             if settings.raft {
@@ -452,9 +546,12 @@ fn build_per_model(
                     )?
                 }
                 _ => {
+                    // On the plate whatever the copy's height.
                     let mut raft = raft;
-                    for v in &mut raft.vertices {
-                        *v = Vertex::new([v[0] + d[0] as f32, v[1] + d[1] as f32, v[2]]);
+                    let heights: Vec<f32> = raft.vertices.iter().map(|v| v[2]).collect();
+                    place.mesh(&mut raft);
+                    for (v, was) in raft.vertices.iter_mut().zip(&heights) {
+                        *v = Vertex::new([v[0], v[1], *was]);
                     }
                     raft
                 }
@@ -462,6 +559,7 @@ fn build_per_model(
             rafts.push((*copy, raft));
         }
     }
+    merged.points.extend(extra);
     merged.raft = merge_meshes(rafts.iter().map(|(_, m)| m));
     Ok((merged, rafts))
 }
@@ -540,13 +638,90 @@ fn keep_bases_on_plate(columns: &mut [IndexedMesh], half: [f64; 2], settings: &S
     }
 }
 
+/// Where a copy is from its part: turned about the build axis (`turn`, its
+/// cosine and sine) and moved (`offset`), world point `p` of the part being
+/// `turn * p + offset` on the copy. A copy that is only moved has the turn
+/// `[1, 0]`, and is moved with the same arithmetic as before turns were
+/// allowed ([`Self::moved_only`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopyPlace {
+    /// Cosine and sine of the turn about the build axis.
+    pub turn: [f64; 2],
+    /// The move after the turn, mm.
+    pub offset: [f64; 3],
+}
+
+impl CopyPlace {
+    /// Moved by `offset`, not turned.
+    pub fn shift(offset: [f64; 3]) -> Self {
+        Self { turn: [1.0, 0.0], offset }
+    }
+
+    /// Only moved, not turned.
+    pub fn moved_only(&self) -> bool {
+        self.turn == [1.0, 0.0]
+    }
+
+    /// Part point -> copy point.
+    pub fn apply(&self, p: [f64; 3]) -> [f64; 3] {
+        let [c, s] = self.turn;
+        [c * p[0] - s * p[1] + self.offset[0], s * p[0] + c * p[1] + self.offset[1], p[2] + self.offset[2]]
+    }
+
+    /// Copy point -> part point.
+    pub fn undo(&self, p: [f64; 3]) -> [f64; 3] {
+        let [c, s] = self.turn;
+        let (x, y) = (p[0] - self.offset[0], p[1] - self.offset[1]);
+        [c * x + s * y, -s * x + c * y, p[2] - self.offset[2]]
+    }
+
+    /// A part direction on the copy.
+    pub fn turn_vector(&self, n: [f64; 3]) -> [f64; 3] {
+        let [c, s] = self.turn;
+        [c * n[0] - s * n[1], s * n[0] + c * n[1], n[2]]
+    }
+
+    /// A support point of the part on the copy.
+    fn point(&self, mut p: SupportPoint) -> SupportPoint {
+        if self.moved_only() {
+            for (axis, offset) in self.offset.iter().enumerate() {
+                p.position[axis] += *offset as f32;
+            }
+            return p;
+        }
+        p.position = self.apply(p.position.map(f64::from)).map(|v| v as f32);
+        p.normal = self.turn_vector(p.normal.map(f64::from)).map(|v| v as f32);
+        p
+    }
+
+    /// A support mesh of the part on the copy.
+    fn mesh(&self, mesh: &mut IndexedMesh) {
+        let d = self.offset;
+        if self.moved_only() {
+            for v in &mut mesh.vertices {
+                *v = Vertex::new([v[0] + d[0] as f32, v[1] + d[1] as f32, v[2] + d[2] as f32]);
+            }
+            return;
+        }
+        for v in &mut mesh.vertices {
+            let p = self.apply(v.coords().map(f64::from));
+            *v = Vertex::new(p.map(|c| c as f32));
+        }
+        for f in &mut mesh.faces {
+            f.normal = sc_mesh_core::Normal::new(self.turn_vector(f.normal.coords().map(f64::from)).map(|c| c as f32));
+        }
+    }
+}
+
 /// Fill plate copies (tagged by Fill plate, see `FILL_COPY_TAG` in the GUI):
-/// copy -> (the part it copies, world offset from part to copy). Only a copy
-/// that still has its part's mesh and the same turn and scale counts; one the
-/// user has turned or scaled since is supported on its own.
+/// copy -> (the part it copies, where the copy is from it). Only a copy that
+/// still has its part's mesh, scale and tilt counts: moved, or turned about
+/// the build axis too (a row Fill plate turns a quarter; Sleptic: those were
+/// planned on their own and held by other supports than the rest). One the
+/// user has tilted or scaled since is supported on its own.
 pub fn fill_copies(
     scene: &sc_scene::Scene,
-) -> std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, [f64; 3])> {
+) -> std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, CopyPlace)> {
     use sc_mesh_core::transform::Transform3D;
     let mut out = std::collections::BTreeMap::new();
     let Ok(leaves) = scene.reachable_leaves(
@@ -585,8 +760,30 @@ pub fn fill_copies(
         let (Some((m1, l1, t1)), Some((m2, l2, t2))) = (pose(part), pose(copy)) else {
             continue;
         };
-        if m1 == m2 && (0..3).all(|r| (0..3).all(|c| (l1[r][c] - l2[r][c]).abs() < 1e-9)) {
-            out.insert(copy, (part, [t2[0] - t1[0], t2[1] - t1[1], t2[2] - t1[2]]));
+        if m1 != m2 {
+            continue;
+        }
+        if (0..3).all(|r| (0..3).all(|c| (l1[r][c] - l2[r][c]).abs() < 1e-9)) {
+            out.insert(copy, (part, CopyPlace::shift([t2[0] - t1[0], t2[1] - t1[1], t2[2] - t1[2]])));
+            continue;
+        }
+        // Turned about the build axis: rows x and y of the copy's linear part
+        // are the part's turned, row z is the same.
+        let norm: f64 = (0..3).map(|j| l1[0][j] * l1[0][j] + l1[1][j] * l1[1][j]).sum();
+        if norm <= 0.0 {
+            continue;
+        }
+        let c = (0..3).map(|j| l2[0][j] * l1[0][j] + l2[1][j] * l1[1][j]).sum::<f64>() / norm;
+        let s = (0..3).map(|j| l2[1][j] * l1[0][j] - l2[0][j] * l1[1][j]).sum::<f64>() / norm;
+        let unit = ((c * c + s * s) - 1.0).abs() < 1e-9;
+        let same = (0..3).all(|j| {
+            (l2[0][j] - (c * l1[0][j] - s * l1[1][j])).abs() < 1e-9
+                && (l2[1][j] - (s * l1[0][j] + c * l1[1][j])).abs() < 1e-9
+                && (l2[2][j] - l1[2][j]).abs() < 1e-9
+        });
+        if unit && same {
+            let offset = [t2[0] - (c * t1[0] - s * t1[1]), t2[1] - (s * t1[0] + c * t1[1]), t2[2] - t1[2]];
+            out.insert(copy, (part, CopyPlace { turn: [c, s], offset }));
         }
     }
     out
@@ -638,7 +835,7 @@ fn identical_copies(
 /// island checks look at each filled part once, not at every copy.
 fn without_copies(
     scene: &sc_scene::Scene,
-    fills: &std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, [f64; 3])>,
+    fills: &std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, CopyPlace)>,
 ) -> Result<sc_scene::Scene, SupportError> {
     if fills.is_empty() {
         return Ok(scene.clone());
@@ -668,7 +865,7 @@ fn without_copies(
 }
 
 /// Several closed meshes as one mesh (shells stay separate).
-fn merge_meshes<'a>(meshes: impl Iterator<Item = &'a IndexedMesh>) -> Option<IndexedMesh> {
+pub(crate) fn merge_meshes<'a>(meshes: impl Iterator<Item = &'a IndexedMesh>) -> Option<IndexedMesh> {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     for mesh in meshes {
@@ -898,6 +1095,25 @@ pub fn auto_supported_scene_analyzed_with_fallback(
     ),
     SupportError,
 > {
+    auto_supported_parts_analyzed_with_fallback(source, settings, &PartSettings::new(), profile, allow_tolerant)
+}
+
+/// [`auto_supported_scene_analyzed_with_fallback`] with each listed part's
+/// columns built to its own tuned settings (R343, Auto prepare).
+pub fn auto_supported_parts_analyzed_with_fallback(
+    source: &sc_scene::Scene,
+    settings: &SupportSettings,
+    parts: &PartSettings,
+    profile: &sc_sl1cer::profile::SliceProfile,
+    allow_tolerant: bool,
+) -> Result<
+    (
+        sc_scene::Scene,
+        SupportStructure,
+        sc_print_job::LayerAnalysis,
+    ),
+    SupportError,
+> {
     // Islands are found with the same overhang angle the contacts use.
     let profile = &profile
         .clone()
@@ -908,9 +1124,17 @@ pub fn auto_supported_scene_analyzed_with_fallback(
     // Such parts are lifted onto supports and a raft, and the plate is
     // supported again.
     let mut low = std::collections::BTreeSet::new();
+    if let Some(mode) = settings.planned {
+        let first = planned_pass(source, settings, parts, profile, allow_tolerant, &Default::default(), &mut low, mode)?;
+        if low.is_empty() {
+            return Ok(first);
+        }
+        return planned_pass(source, settings, parts, profile, allow_tolerant, &low, &mut Default::default(), mode);
+    }
     let first = auto_supported_pass(
         source,
         settings,
+        parts,
         profile,
         allow_tolerant,
         &Default::default(),
@@ -922,6 +1146,7 @@ pub fn auto_supported_scene_analyzed_with_fallback(
     auto_supported_pass(
         source,
         settings,
+        parts,
         profile,
         allow_tolerant,
         &low,
@@ -932,6 +1157,7 @@ pub fn auto_supported_scene_analyzed_with_fallback(
 fn auto_supported_pass(
     source: &sc_scene::Scene,
     settings: &SupportSettings,
+    parts: &PartSettings,
     profile: &sc_sl1cer::profile::SliceProfile,
     allow_tolerant: bool,
     lift: &std::collections::BTreeSet<sc_scene::NodeId>,
@@ -950,31 +1176,28 @@ fn auto_supported_pass(
     // The models' search structures, built once for every pass below.
     let cache = IndexCache::default();
     let (mut scene, mut structure) =
-        geometric_supported_lifted(base.clone(), &placements, settings, Some(profile), &cache)?;
+        geometric_supported_lifted(base.clone(), &placements, settings, parts, Some(profile), &cache)?;
     // A subpixel neck can fail raster verification after geometric planning.
     // Keep its resolved grid and extend the layer count to cover the required
     // lift; application exports derive their final schedule from the result.
-    let sc_sl1cer::profile::LayerSchedule::Uniform(grid) = profile.layer_schedule();
+    // Supports are worked out on uniform layers at the print's own height,
+    // variable layers (R282) included: what holds a part does not depend
+    // on its thin layers.
+    let schedule = profile.layer_schedule();
+    let (layer_height, first_height) = (schedule.nominal_height_mm(), schedule.first_layer_height_mm());
     let height = base
         .aabb()
         .map_err(SupportError::Scene)?
         .map_or(0.0, |bb| f64::from(bb.max()[2]));
-    let needed = crate::projection::total_layers_for_height(
-        height,
-        grid.layer_height().value(),
-        grid.first_layer_height().value(),
-    )
-    .map_err(|e| SupportError::Slice(e.to_string()))?;
+    let needed = crate::projection::total_layers_for_height(height, layer_height, first_height)
+        .map_err(|e| SupportError::Slice(e.to_string()))?;
+    let uniform = matches!(schedule, sc_sl1cer::profile::LayerSchedule::Uniform(_));
     let extended;
-    let profile = if needed.get() > grid.total_layers().get() {
+    let profile = if !uniform || needed.get() > schedule.total_layers() {
         extended = sc_sl1cer::profile::SliceProfile::new(
             *profile.build_volume(),
             *profile.pixel_resolution(),
-            sc_sl1cer::profile::LayerSchedule::uniform(
-                grid.layer_height().value(),
-                grid.first_layer_height().value(),
-                needed.get(),
-            )
+            sc_sl1cer::profile::LayerSchedule::uniform(layer_height, first_height, needed.get())
             .map_err(|e| SupportError::Slice(format!("{e:?}")))?,
             profile.mirror(),
             profile.aa_level(),
@@ -1010,10 +1233,14 @@ fn auto_supported_pass(
     }
     let mut aligned_base = without_copies(&shifted_scene(&base, &shifts)?, &fills)?;
     const COMPLETION_PASSES: usize = 12;
+    // R327: a pass whose new contacts could not all be built can leave the
+    // supports exactly as they were; slicing them again finds the same
+    // islands (a Goblin ran all 12 passes on 7 islands, 5 of its 14 s).
+    let mut stalled = false;
     for pass in 0..=COMPLETION_PASSES {
         let aligned = without_copies(&shifted_scene(&scene, &shifts)?, &fills)?;
         let (stack, analysis) = analyze(&aligned, profile, allow_tolerant)?;
-        let done = analysis.islands.is_empty() || pass == COMPLETION_PASSES || !has_models;
+        let done = analysis.islands.is_empty() || pass == COMPLETION_PASSES || !has_models || stalled;
         if done {
             // Then one safety check at the parts' real positions: a contact
             // moved back by its nudge can leave a pixel island beside it.
@@ -1077,14 +1304,8 @@ fn auto_supported_pass(
                 }
                 continue;
             }
-            if pass + 1 < COMPLETION_PASSES
-                && completion_seeds.iter().any(|seed| {
-                    let dx = f64::from(seed[0] - position[0]);
-                    let dy = f64::from(seed[1] - position[1]);
-                    let dz = f64::from(seed[2] - position[2]);
-                    dx * dx + dy * dy + dz * dz < settings.spacing_mm * settings.spacing_mm
-                })
-            {
+            let spacing = (pass + 1 < COMPLETION_PASSES).then_some(settings.spacing_mm);
+            if !new_completion_contact(&contacts[..before], &completion_seeds, position, spacing) {
                 continue;
             }
             completion_seeds.push(position);
@@ -1136,7 +1357,7 @@ fn auto_supported_pass(
                 point.position[1] -= d[1];
             }
         }
-        let sc_sl1cer::profile::LayerSchedule::Uniform(grid) = profile.layer_schedule();
+        let grid = profile.layer_schedule();
         apply_painted_regions(&base, settings, &mut contacts)?;
         if settings.symmetric_supports {
             mirror_scene_contacts(&base, &mut contacts)?;
@@ -1146,19 +1367,1445 @@ fn auto_supported_pass(
             &base,
             &placements,
             &contacts,
+            &ContactTips::new(),
             settings,
-            grid.layer_height()
-                .value()
-                .max(grid.first_layer_height().value())
-                + 1e-4,
+            parts,
+            grid.nominal_height_mm().max(grid.first_layer_height_mm()) + 1e-4,
             Some(profile),
             &cache,
         )?;
+        let same = |a: &[SupportPoint], b: &[SupportPoint]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.position == q.position)
+        };
+        stalled = same(&rebuilt.points, &structure.points);
         structure = rebuilt;
         scene = base.clone();
         append_structure(&mut scene, &structure, &rafts, &placements, settings)?;
     }
     unreachable!()
+}
+
+/// The uniform layers the support passes slice on: the print's own height
+/// (variable layers included, R282: what holds a part does not depend on its
+/// thin layers), enough of them for everything on `base`.
+fn support_profile(
+    base: &sc_scene::Scene,
+    profile: &sc_sl1cer::profile::SliceProfile,
+) -> Result<sc_sl1cer::profile::SliceProfile, SupportError> {
+    let schedule = profile.layer_schedule();
+    let (layer_height, first_height) = (schedule.nominal_height_mm(), schedule.first_layer_height_mm());
+    let height = base
+        .aabb()
+        .map_err(SupportError::Scene)?
+        .map_or(0.0, |bb| f64::from(bb.max()[2]));
+    let needed = crate::projection::total_layers_for_height(height, layer_height, first_height)
+        .map_err(|e| SupportError::Slice(e.to_string()))?;
+    let uniform = matches!(schedule, sc_sl1cer::profile::LayerSchedule::Uniform(_));
+    if uniform && needed.get() <= schedule.total_layers() {
+        return Ok(profile.clone());
+    }
+    Ok(sc_sl1cer::profile::SliceProfile::new(
+        *profile.build_volume(),
+        *profile.pixel_resolution(),
+        sc_sl1cer::profile::LayerSchedule::uniform(layer_height, first_height, needed.get())
+            .map_err(|e| SupportError::Slice(format!("{e:?}")))?,
+        profile.mirror(),
+        profile.aa_level(),
+        profile.packing_mode(),
+    )
+    .with_accuracy(profile.accuracy())
+    .with_calibration(profile.calibration())
+    .with_support_overhang_angle(profile.support_overhang_angle_deg()))
+}
+
+/// A part's support settings with tips of `tip` mm: the tip's length and how
+/// deep it sinks in follow its width as in [`choose_supports_for_mode`]
+/// (never under two 50 um layers deep, R84).
+fn with_tip(mut settings: SupportSettings, tip: f64) -> SupportSettings {
+    let by_tip = (tip - 0.3) / 0.5;
+    settings.tip_contact_diameter_mm = tip;
+    // The lift must leave room for a shaft over the base and raft.
+    let room = settings.lift_mm
+        - settings.base_height_mm
+        - if settings.raft { settings.raft_thickness_mm } else { 0.0 }
+        - 0.5;
+    settings.tip_length_mm = (1.5 + by_tip).max(1.2).min(room).max(settings.tip_length_mm.min(room));
+    settings.contact_depth_mm = (0.1 + 0.1 * by_tip).max(0.1);
+    settings.min_column_diameter_mm = settings.min_column_diameter_mm.max(tip);
+    settings.shaft_diameter_mm = settings.shaft_diameter_mm.max(settings.min_column_diameter_mm);
+    settings.max_column_diameter_mm = settings.max_column_diameter_mm.max(settings.shaft_diameter_mm);
+    settings
+}
+
+/// For each model that is an identical copy of an earlier one on the plate
+/// (same mesh, turn and scale, placed the same way): that model and the
+/// offset from it.
+fn copy_sources(
+    scene: &sc_scene::Scene,
+    placements: &Placements,
+) -> std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, [f64; 3])> {
+    use sc_mesh_core::transform::Transform3D;
+    let pose = |id: sc_scene::NodeId| {
+        let mesh = std::sync::Arc::as_ptr(scene.leaf_mesh_arc(id)?) as usize;
+        Some(match scene.world_transform_of(id).ok()? {
+            Transform3D::Affine(a) => (mesh, *a.linear(), *a.translation()),
+            Transform3D::Identity => (mesh, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]),
+        })
+    };
+    let mut firsts: Vec<(sc_scene::NodeId, Placement, (usize, [[f64; 3]; 3], [f64; 3]))> = Vec::new();
+    let mut out = std::collections::BTreeMap::new();
+    for (&id, &place) in placements {
+        let Some((mesh, linear, t)) = pose(id) else {
+            continue;
+        };
+        let same = firsts.iter().find(|(_, p, (m, l, _))| {
+            *p == place && *m == mesh && (0..3).all(|r| (0..3).all(|c| (linear[r][c] - l[r][c]).abs() < 1e-9))
+        });
+        match same {
+            Some(&(first, _, (_, _, u))) => {
+                out.insert(id, (first, [t[0] - u[0], t[1] - u[1], t[2] - u[2]]));
+            }
+            None => firsts.push((id, place, (mesh, linear, t))),
+        }
+    }
+    out
+}
+
+/// How far a structure's supports reach into the models ([`support_clipping`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Clipping {
+    /// The deepest any support goes past what its tips may sink, mm.
+    pub deepest_mm: f64,
+    /// Where, in scene coordinates.
+    pub at: [f64; 3],
+    /// Columns reaching more than [`CLIP_TOLERANCE_MM`] past it.
+    pub columns: usize,
+    /// At the deepest, how deep into the part, mm.
+    pub depth_mm: f64,
+    /// At the deepest, how far from the nearest tip's contact or foot, mm.
+    pub from_tip_mm: f64,
+    /// That contact's position inside the part (negative: outside), mm.
+    pub contact_inside_mm: f64,
+    /// The angle between that contact's normal and its face's, degrees.
+    pub normal_off_deg: f64,
+    /// The angle between that contact's normal and the face nearest the
+    /// deepest point, degrees (large: another face, an inside corner).
+    pub face_off_deg: f64,
+    /// The angle between that contact's normal and the way from it to the
+    /// deepest point, degrees (near 90: along its own surface).
+    pub along_deg: f64,
+    /// How far out along that contact's normal it is clear of the part, mm
+    /// (2 when clear that far): small where a face is right below it.
+    pub free_mm: f64,
+    /// How close the part comes beside that contact, mm: the nearest of
+    /// eight points 0.4 mm out along its surface and 0.1 mm off it
+    /// (negative: inside the part).
+    pub beside_mm: f64,
+    /// Columns passing closer to a part than [`CROWD_GAP_MM`] away from
+    /// their tips (R349): they cure into it.
+    pub crowded: usize,
+    /// The least gap between a part and a support away from its tips, mm
+    /// (the column gap when none comes closer).
+    pub least_gap_mm: f64,
+    /// Where that is.
+    pub gap_at: [f64; 3],
+}
+
+/// Whether `point`'s support keeps [`CROWD_GAP_MM`] from the parts past its
+/// tip's cone (R349): in the planner's strict check (`islands` given), unless
+/// it is one of the islands' contacts given the last resort there.
+fn keeps_gap(islands: &Option<std::collections::HashSet<[u32; 3]>>, point: &SupportPoint) -> bool {
+    islands.as_ref().is_some_and(|set| !set.contains(&point.position.map(f32::to_bits)))
+}
+
+/// How close a support may come to a part away from its tips' cones, mm
+/// (R349): the planner's check and the builders' near the tips (shafts keep
+/// [`COLUMN_GAP_MM`]); light bleeding past a lit pixel cures a support closer
+/// than that into the part.
+pub const CROWD_GAP_MM: f64 = 0.2;
+
+/// The share of a tip's length from its contact where its cone may come down
+/// to the part (R349): past it, the cone, its base and what it joins keep
+/// [`CROWD_GAP_MM`].
+pub(crate) const CONE_SHARE: f64 = 0.7;
+
+/// How far past its allowance a support may reach before it counts as
+/// clipping the part, mm ([`support_clipping`]).
+pub const CLIP_TOLERANCE_MM: f64 = 0.03;
+
+/// How far `structure`'s supports reach into the models of the supported
+/// `scene`, past what their tips may sink (R348's measure of clipping, for
+/// the prepare benchmark and tests): a tip's end sinks its contact depth
+/// within its own radius of its axis (its contact's, or a column's foot's on
+/// a part); anywhere else, any depth into a part is clipping. Corners and
+/// points every 0.05 mm along each edge near a part are measured.
+pub fn support_clipping(
+    scene: &sc_scene::Scene,
+    structure: &SupportStructure,
+    settings: &SupportSettings,
+) -> Result<Clipping, SupportError> {
+    use glam::DVec3;
+    use rayon::prelude::*;
+    let mut models = Vec::new();
+    for id in scene
+        .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+        .map_err(SupportError::Scene)?
+    {
+        if scene
+            .node(id)
+            .and_then(|n| n.meta.as_ref())
+            .and_then(|m| m.comment.as_deref())
+            .is_some_and(|s| s.starts_with("sc-generated-support"))
+        {
+            continue;
+        }
+        if let Ok(mesh) = sc_scene::bake::bake_leaf_to_world(scene, id) {
+            models.push(mesh);
+        }
+    }
+    let Some(all) = merge_meshes(models.iter()) else {
+        return Ok(Clipping::default());
+    };
+    let index = ModelIndex::new(&all)?;
+    let solid = &index.solid;
+    // The planner builds a contact without a tip of its own with the plan's.
+    let base = match structure.plan_report() {
+        Some(plan) if plan.tip_mm > 0.0 => tip_settings(settings, plan.tip_mm),
+        _ => *settings,
+    };
+    // Each tip's buried end: its centre on the surface, depth, radius and
+    // the way out of the part.
+    let mut tips: Vec<(DVec3, f64, f64, DVec3)> = structure
+        .points
+        .iter()
+        .map(|p| {
+            let own = contact_settings(&base, &structure.contact_tips, p);
+            let n = DVec3::from_array(p.normal.map(f64::from)).normalize_or(DVec3::NEG_Z);
+            (DVec3::from_array(p.position.map(f64::from)), own.contact_depth_mm, own.tip_contact_diameter_mm / 2.0, n)
+        })
+        .collect();
+    // Feet on a part: tips too.
+    for foot in &structure.feet {
+        let n = DVec3::from_array(foot.normal.map(f64::from)).normalize_or(DVec3::Z);
+        tips.push((
+            DVec3::from_array(foot.position.map(f64::from)),
+            base.contact_depth_mm,
+            base.tip_contact_diameter_mm / 2.0,
+            n,
+        ));
+    }
+    // Within a tip's own width of its axis, from the depth its end may
+    // follow a curve down to ([`CONFORM_REACH_MM`]) up to as far out: its
+    // own buried end.
+    let allowed = |q: DVec3| {
+        tips.iter()
+            .filter(|(c, depth, radius, n)| {
+                let along = (q - *c).dot(*n);
+                let across = ((q - *c) - *n * along).length();
+                across <= radius + 0.05 && along >= -(depth + CONFORM_REACH_MM + 0.05) && along <= CONFORM_REACH_MM + 0.05
+            })
+            .map(|(_, depth, _, _)| *depth)
+            .fold(0.0, f64::max)
+    };
+    // Inside seen along +X and +Z both: a mesh with holes makes one ray's
+    // answer wrong (two models had points in the air in front of a contact
+    // counted 0.5 and 1.2 mm deep).
+    let past = |q: DVec3| -> f64 {
+        if !solid.near(q, 2.0) || !solid.inside(q) || !solid.inside_along(q, DVec3::Z) {
+            return 0.0;
+        }
+        let mut depth = 2.0;
+        solid.nearest(q, &mut depth);
+        depth - allowed(q)
+    };
+    // Away from a tip's cone, a support keeps a gap from the parts: the cone
+    // alone comes down to the part, and only on the way to its own contact
+    // (its last 70% of a tip's length; past that, its base and what it joins
+    // keep the gap: a pillar under a steep tip touched the surface it held).
+    let tip_reach = base.tip_length_mm * 0.7;
+    let near_a_tip = |q: DVec3| tips.iter().any(|(c, _, _, _)| (q - *c).length() <= tip_reach);
+    let gap_of = |q: DVec3| -> f64 {
+        let mut gap = COLUMN_GAP_MM;
+        solid.nearest(q, &mut gap);
+        gap
+    };
+    let measured: Vec<((f64, DVec3), (f64, DVec3))> = structure
+        .columns
+        .par_iter()
+        .map(|column| {
+            let corner = |i: u32| DVec3::from_array(column.vertices[i as usize].coords().map(f64::from));
+            let mut worst = (0.0, DVec3::ZERO);
+            let mut least = (COLUMN_GAP_MM, DVec3::ZERO);
+            let mut seen = std::collections::HashSet::new();
+            for face in &column.faces {
+                let v = face.vertices.map(u32::from);
+                for k in 0..3 {
+                    let (i, j) = (v[k], v[(k + 1) % 3]);
+                    if !seen.insert((i.min(j), i.max(j))) {
+                        continue;
+                    }
+                    let (a, b) = (corner(i), corner(j));
+                    let length = (b - a).length();
+                    if !solid.near((a + b) / 2.0, length / 2.0 + COLUMN_GAP_MM) {
+                        continue;
+                    }
+                    let steps = (length / 0.05).ceil().max(1.0) as usize;
+                    for s in 0..=steps {
+                        let q = a + (b - a) * (s as f64 / steps as f64);
+                        let excess = past(q);
+                        if excess > worst.0 {
+                            worst = (excess, q);
+                        }
+                        if excess <= 0.0 && !near_a_tip(q) && !solid.inside(q) {
+                            let gap = gap_of(q);
+                            if gap < least.0 {
+                                least = (gap, q);
+                            }
+                        }
+                    }
+                }
+            }
+            (worst, least)
+        })
+        .collect();
+    let worst: Vec<(f64, DVec3)> = measured.iter().map(|(w, _)| *w).collect();
+    let gaps: Vec<(f64, DVec3)> = measured.iter().map(|(_, g)| *g).collect();
+    let mut clipping = Clipping::default();
+    let describe = |q: DVec3, clipping: &mut Clipping| {
+        let mut depth = 2.0;
+        solid.nearest(q, &mut depth);
+        clipping.depth_mm = depth;
+        let (nearest, from) = tips
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _, _, _))| (i, (q - *c).length()))
+            .fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+        clipping.from_tip_mm = from;
+        if let Some(point) = structure.points.get(nearest) {
+            let c = DVec3::from_array(point.position.map(f64::from));
+            let mut off = 2.0;
+            solid.nearest(c, &mut off);
+            clipping.contact_inside_mm = if solid.inside(c) { off } else { -off };
+            let n = DVec3::from_array(point.normal.map(f64::from)).normalize_or_zero();
+            let mut face: Option<(f64, DVec3)> = None;
+            index.heights.visit(&index.tris, c.x, c.y, &mut |t, at| {
+                let [a, b, cc] = index.tris[t].map(|v| DVec3::from_array(v.coords().map(f64::from)));
+                let fnormal = (b - a).cross(cc - a).normalize_or_zero();
+                let gap = (at - c.z).abs();
+                if face.is_none_or(|(g, _)| gap < g) {
+                    face = Some((gap, fnormal));
+                }
+            });
+            if let Some((_, fnormal)) = face {
+                clipping.normal_off_deg = n.dot(fnormal).clamp(-1.0, 1.0).acos().to_degrees();
+            }
+            let angle = |a: DVec3, b: DVec3| a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees();
+            clipping.along_deg = angle(n, q - c);
+            // The face nearest the deepest point (one point: every face).
+            let closest = |p: DVec3, [a, b, c]: [DVec3; 3]| {
+                // Nearest point on the triangle (Ericson, Real-Time Collision
+                // Detection 5.1.5).
+                let (ab, ac, ap) = (b - a, c - a, p - a);
+                let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+                if d1 <= 0.0 && d2 <= 0.0 { return a; }
+                let bp = p - b;
+                let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+                if d3 >= 0.0 && d4 <= d3 { return b; }
+                let vc = d1 * d4 - d3 * d2;
+                if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return a + ab * (d1 / (d1 - d3)); }
+                let cp = p - c;
+                let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+                if d6 >= 0.0 && d5 <= d6 { return c; }
+                let vb = d5 * d2 - d1 * d6;
+                if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return a + ac * (d2 / (d2 - d6)); }
+                let va = d3 * d6 - d5 * d4;
+                if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                    return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                }
+                let denom = 1.0 / (va + vb + vc);
+                a + ab * (vb * denom) + ac * (vc * denom)
+            };
+            let mut best = (f64::INFINITY, DVec3::ZERO);
+            for t in &index.tris {
+                let tri = t.map(|v| DVec3::from_array(v.coords().map(f64::from)));
+                let d = (closest(q, tri) - q).length();
+                if d < best.0 {
+                    best = (d, (tri[1] - tri[0]).cross(tri[2] - tri[0]));
+                }
+            }
+            clipping.face_off_deg = angle(n, best.1);
+            clipping.free_mm = (1..=40)
+                .map(|k| f64::from(k) * 0.05)
+                .find(|&t| solid.inside(c + n * t))
+                .unwrap_or(2.0);
+            let u = n.any_orthonormal_vector();
+            let v = n.cross(u);
+            clipping.beside_mm = (0..8)
+                .map(|k| {
+                    let a = f64::from(k) * std::f64::consts::TAU / 8.0;
+                    let q = c + (u * a.cos() + v * a.sin()) * 0.4 + n * 0.1;
+                    let mut d = 2.0;
+                    solid.nearest(q, &mut d);
+                    if solid.inside(q) { -d } else { d }
+                })
+                .fold(f64::INFINITY, f64::min);
+        }
+    };
+    for (excess, at) in &worst {
+        if *excess > CLIP_TOLERANCE_MM {
+            clipping.columns += 1;
+        }
+        if *excess > clipping.deepest_mm {
+            clipping.deepest_mm = *excess;
+            clipping.at = at.to_array();
+        }
+    }
+    if clipping.deepest_mm > 0.0 {
+        let at = DVec3::from_array(clipping.at);
+        describe(at, &mut clipping);
+    }
+    clipping.least_gap_mm = COLUMN_GAP_MM;
+    for (gap, at) in &gaps {
+        if *gap < CROWD_GAP_MM {
+            clipping.crowded += 1;
+        }
+        if *gap < clipping.least_gap_mm {
+            clipping.least_gap_mm = *gap;
+            clipping.gap_at = at.to_array();
+        }
+    }
+    // SLEPTIC_CLIP_DETAIL: every clipping or crowding column.
+    if std::env::var_os("SLEPTIC_CLIP_DETAIL").is_some() {
+        for (i, (gap, at)) in gaps.iter().enumerate() {
+            if *gap < CROWD_GAP_MM {
+                let low = structure.columns[i].vertices.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+                let (from, tip_normal) = tips
+                    .iter()
+                    .map(|(c, _, _, n)| ((*at - *c).length(), *n))
+                    .fold((f64::INFINITY, DVec3::ZERO), |a, b| if b.0 < a.0 { b } else { a });
+                // How the part's surface there faces, and whether a column
+                // near it runs up or across it.
+                let mut best = (f64::INFINITY, DVec3::ZERO);
+                for t in &index.tris {
+                    let tri = t.map(|v| DVec3::from_array(v.coords().map(f64::from)));
+                    let (e1, e2) = (tri[1] - tri[0], tri[2] - tri[0]);
+                    let centre = (tri[0] + tri[1] + tri[2]) / 3.0;
+                    let d = (centre - *at).length();
+                    if d < best.0 {
+                        best = (d, e1.cross(e2).normalize_or_zero());
+                    }
+                }
+                eprintln!(
+                    "CROWDCOL {i}: low {low:.2} gap {gap:.3} at {:.3?} from tip {from:.2} face normal {:.2?} off the tip's {:.0} deg, tip facing down {:.2}",
+                    at.to_array(),
+                    best.1.to_array(),
+                    best.1.dot(tip_normal).clamp(-1.0, 1.0).acos().to_degrees(),
+                    -tip_normal.z
+                );
+            }
+        }
+        for (i, (excess, at)) in worst.iter().enumerate() {
+            if *excess > CLIP_TOLERANCE_MM {
+                let mut one = Clipping { deepest_mm: *excess, at: at.to_array(), ..Clipping::default() };
+                describe(*at, &mut one);
+                let low = structure.columns[i].vertices.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+                eprintln!("CLIPCOL {i}: low {low:.2} {one:.3?}");
+                // The nearest tip: where, which way, how wide and deep.
+                if let Some((c, depth, radius, n)) =
+                    tips.iter().min_by(|a, b| (*at - a.0).length().total_cmp(&(*at - b.0).length()))
+                {
+                    eprintln!("  tip at {:.3?} normal {:.3?} radius {radius:.3} depth {depth:.3}", c.to_array(), n.to_array());
+                }
+            }
+        }
+    }
+    Ok(clipping)
+}
+
+/// How much of the part's surface at each of `points` people see when the
+/// part `id` stands as loaded (its own frame), 0 to 1: the support planner's
+/// visibility (rays toward the viewing directions, weighted toward eye
+/// level, blocked by the part itself), for reports and the prepare benchmark.
+pub fn contact_visibility(
+    scene: &sc_scene::Scene,
+    id: sc_scene::NodeId,
+    points: &[SupportPoint],
+) -> Result<Vec<f64>, SupportError> {
+    use glam::DVec3;
+    let mesh = sc_scene::bake_leaf_to_world(scene, id).map_err(SupportError::Scene)?;
+    let solid = crate::hollow::Tree::from_mesh(&mesh);
+    let views = plan::surface::views(display_frame(scene, id).unwrap_or(glam::DMat3::IDENTITY));
+    Ok(points
+        .iter()
+        .map(|p| {
+            let n = DVec3::from_array(p.normal.map(f64::from)).normalize_or_zero();
+            if n == DVec3::ZERO {
+                return 1.0;
+            }
+            plan::surface::visibility(&solid, DVec3::from_array(p.position.map(f64::from)), n, &views)
+        })
+        .collect())
+}
+
+fn display_frame(scene: &sc_scene::Scene, id: sc_scene::NodeId) -> Option<glam::DMat3> {
+    match scene.world_transform_of(id).ok()? {
+        sc_mesh_core::transform::Transform3D::Affine(a) => {
+            Some(glam::DMat3::from_cols_array_2d(a.linear()).transpose())
+        }
+        sc_mesh_core::transform::Transform3D::Identity => Some(glam::DMat3::IDENTITY),
+    }
+}
+
+/// A support standing on the part, for an island's contact nothing else can
+/// hold (no straight drop, no arm, no branch to another support reaches the
+/// plate, as a tooth over the other jaw): a pillar with a contact tip at each
+/// end, from the part surface below the contact up to it. Supports stand on
+/// the plate wherever they can (R325); an island left unsupported prints as
+/// loose flakes, which is worse than a second mark, so the planner allows it
+/// only there, last (docs/SUPPORT_REBUILD_PLAN.md, decision 1). `None` when
+/// there is no surface below, or the pillar would run into the part.
+fn on_part_column(
+    index: &ModelIndex,
+    point: &SupportPoint,
+    settings: &SupportSettings,
+    floor: f64,
+) -> Result<Option<(IndexedMesh, SupportPoint)>, SupportError> {
+    use glam::DVec3;
+    let [x, y, z] = point.position.map(f64::from);
+    // Its tip goes straight up into the contact (R348).
+    if -f64::from(point.normal[2]) < MIN_TIP_FACING * f64::from(glam::Vec3::from_array(point.normal).length()) {
+        return Ok(None);
+    }
+    let mut below: Option<f64> = None;
+    index.heights.visit(&index.tris, x, y, &mut |_, h| {
+        if h > floor + 1e-5 && h < z - 0.2 {
+            below = Some(below.map_or(h, |m: f64| m.max(h)));
+        }
+    });
+    let Some(bottom) = below else {
+        return Ok(None);
+    };
+    let gap = z - bottom;
+    let tip_radius = settings.tip_contact_diameter_mm / 2.0;
+    let shaft = settings.min_column_diameter_mm.max(settings.tip_contact_diameter_mm) / 2.0;
+    let tip = tip_length_above(settings, gap / 2.0);
+    let end = tip_end_radius(settings, tip, shaft);
+    // Tip down into the surface below, the shaft, tip up into the contact;
+    // each tip meets the part at its own width (R346).
+    let below_normal = normal_at(&index.tris, &index.heights, x, y, bottom);
+    let mut tips = Vec::new();
+    let mut rings = Vec::new();
+    if gap > 2.0 * tip + 0.2 {
+        rings.extend([(bottom + tip, end), (bottom + tip + (shaft - end), shaft)]);
+        rings.extend([(z - tip - (shaft - end), shaft), (z - tip, end)]);
+        if !bar_clear(&index.solid, [x, y, bottom + tip + (shaft - end)], [x, y, z - tip - (shaft - end)], shaft + COLUMN_GAP_MM) {
+            return Ok(None);
+        }
+        tips.push(contact_tip(DVec3::new(x, y, bottom), below_normal, DVec3::new(x, y, bottom + tip), end, settings, Some(&index.solid))?);
+        tips.push(contact_tip(
+            DVec3::new(x, y, z),
+            DVec3::from_array(point.normal.map(f64::from)),
+            DVec3::new(x, y, z - tip),
+            end,
+            settings,
+            Some(&index.solid),
+        )?);
+    } else {
+        // Too short for a shaft: a rod of the tip's width between the two.
+        rings.extend([(bottom + 0.02 - settings.contact_depth_mm, tip_radius), (z + settings.contact_depth_mm, tip_radius)]);
+    }
+    let mut ordered: Vec<(f64, f64)> = Vec::with_capacity(rings.len());
+    for ring in rings {
+        if ordered.last().is_none_or(|last| ring.0 > last.0 + 1e-6) {
+            ordered.push(ring);
+        }
+    }
+    let sides = sides_for(shaft);
+    let vertices = ordered
+        .iter()
+        .flat_map(|(height, radius)| {
+            (0..sides).map(move |i| {
+                let a = f64::from(i) * std::f64::consts::TAU / f64::from(sides);
+                Vertex::new([(x + radius * a.cos()) as f32, (y + radius * a.sin()) as f32, *height as f32])
+            })
+        })
+        .collect();
+    tips.insert(0, closed_rings(vertices, sides)?);
+    let mesh = merge_meshes(tips.iter()).ok_or(SupportError::UnrepresentableGeometry)?;
+    let foot = SupportPoint {
+        position: [x as f32, y as f32, bottom as f32],
+        normal: below_normal.to_array().map(|v| v as f32),
+    };
+    Ok(Some((mesh, foot)))
+}
+
+/// Whether a support for `point` alone reaches the plate: a pillar
+/// straight down or an arm to a clear drop (the builder's head), or a column
+/// leaning to the plate where no part is below. (Branching off another
+/// support is not tried: that depends on the others.)
+fn reaches_plate_alone(
+    index: &ModelIndex,
+    point: &SupportPoint,
+    settings: &SupportSettings,
+    floor: f64,
+    plate: Option<[f64; 2]>,
+) -> bool {
+    let wanted = column_diameter(settings, 0.0);
+    let thinnest = settings.min_column_diameter_mm.min(wanted);
+    if standard::head(&index.solid, &index.heights, &index.tris, 0, point, wanted, thinnest, settings, floor, plate, true)
+        .is_some()
+    {
+        return true;
+    }
+    let [x, y, z] = point.position.map(f64::from);
+    !index.heights.any_between(&index.tris, x, y, floor + 1e-5, z - 1e-4)
+        && lean_route(
+            &index.solid,
+            &index.heights,
+            &index.tris,
+            [x, y, z],
+            glam::DVec3::from_array(point.normal.map(f64::from)),
+            &[wanted, thinnest],
+            settings,
+            floor,
+            plate,
+            Onto::Plate,
+            true,
+        )
+        .is_some()
+}
+
+/// Whether a support for `point` can stand on the part below it, touching
+/// it only at its two tips ([`on_part_column`], as [`stand_on_part`] builds it).
+fn stands_on_part_alone(
+    index: &ModelIndex,
+    point: &SupportPoint,
+    settings: &SupportSettings,
+    floor: f64,
+) -> Result<bool, SupportError> {
+    Ok(match on_part_column(index, point, settings, floor)? {
+        Some((mesh, foot)) => {
+            model_touches_holding(std::slice::from_ref(&mesh), &[*point, foot], index.islands.borrow().as_ref(), &index.solid, settings).is_empty()
+        }
+        None => false,
+    })
+}
+
+/// Whether a support can be built for the contact `point` (not an
+/// island's) before the structure is: nothing of the part below it (a
+/// pillar), or the builder's head (a tip and pillar, or an arm at most 45
+/// degrees from vertical to a clear drop). A branch off another support
+/// needs the same, an arm from below the contact to a point the plate can
+/// be reached from, so a contact the head cannot hold is never built either
+/// (no support starts on the part, R325), and the planner leaves it out up
+/// front. (Only room for the branch's first stretch was not enough: 3 mm
+/// over a block, every arm out runs into it.)
+fn plannable(
+    solid: &crate::hollow::Tree,
+    heights: &HeightTree,
+    tris: &[[Vertex; 3]],
+    point: &SupportPoint,
+    settings: &SupportSettings,
+    floor: f64,
+    plate: Option<[f64; 2]>,
+) -> bool {
+    let [x, y, z] = point.position.map(f64::from);
+    if !heights.any_between(tris, x, y, floor + 1e-5, z - 1e-4) {
+        return true;
+    }
+    let wanted = column_diameter(settings, 0.0);
+    let thinnest = settings.min_column_diameter_mm.min(wanted);
+    standard::head(solid, heights, tris, 0, point, wanted, thinnest, settings, floor, plate, true).is_some()
+}
+
+/// Rounds of leaving out planned contacts no support can be built for
+/// ([`plannable`]) and planning the part again, before the first build.
+const SCREENS: usize = 4;
+
+/// Islands' contacts the structure left out, stood on the part instead
+/// ([`on_part_column`]) where the column touches the part only at its two
+/// tips; where a straight column would touch it on the way down, a column
+/// leaning at most 40 degrees onto the part ([`lean_route`], R347: hard
+/// models' boxed-in islands had no other way). Returns how many.
+#[allow(clippy::too_many_arguments)]
+fn stand_on_part(
+    structure: &mut SupportStructure,
+    wanted: &[SupportPoint],
+    tips: &ContactTips,
+    index: &ModelIndex,
+    settings: &SupportSettings,
+    floor: f64,
+    plate: Option<[f64; 2]>,
+) -> Result<usize, SupportError> {
+    let key = |p: &SupportPoint| p.position.map(f32::to_bits);
+    let made: std::collections::HashSet<[u32; 3]> = structure.points.iter().map(key).collect();
+    let mut stood = 0;
+    let debug = std::env::var_os("SLEPTIC_DEBUG_PLAN").is_some();
+    for point in wanted.iter().filter(|p| !made.contains(&key(p))) {
+        let point = &on_surface(index, point);
+        let own_tip = contact_settings(settings, tips, point);
+        let settings = &own_tip;
+        if let Some((mesh, foot)) = on_part_column(index, point, settings, floor)?
+            && model_touches_holding(std::slice::from_ref(&mesh), &[*point, foot], index.islands.borrow().as_ref(), &index.solid, settings).is_empty()
+        {
+            // Each column's own contact sits at its index in `points` (the
+            // trees' other contacts follow them).
+            structure.points.insert(structure.columns.len(), *point);
+            structure.columns.push(mesh);
+            structure.feet.push(foot);
+            stood += 1;
+            continue;
+        }
+        let [x, y, z] = point.position.map(f64::from);
+        let wanted_d = column_diameter(settings, 0.0);
+        let thinnest = settings.min_column_diameter_mm.min(wanted_d);
+        let normal = glam::DVec3::from_array(point.normal.map(f64::from));
+        let keep_gap = keeps_gap(&index.islands.borrow(), point);
+        if let Some(lean) = lean_route(
+            &index.solid,
+            &index.heights,
+            &index.tris,
+            [x, y, z],
+            normal,
+            &[wanted_d, thinnest],
+            settings,
+            floor,
+            plate,
+            Onto::Part,
+            keep_gap,
+        ) {
+            let (mesh, _) = lean_column(&lean, [x, y, z], normal, &index.solid, settings, floor)?;
+            let mut touching = vec![*point];
+            if let Some(h) = lean.lower {
+                touching.push(SupportPoint {
+                    position: [lean.knee[0] as f32, lean.knee[1] as f32, h as f32],
+                    normal: [0.0, 0.0, 1.0],
+                });
+            }
+            if model_touches_holding(std::slice::from_ref(&mesh), &touching, index.islands.borrow().as_ref(), &index.solid, settings).is_empty() {
+                structure.points.insert(structure.columns.len(), *point);
+                structure.columns.push(mesh);
+                structure.feet.extend(touching.get(1).copied());
+                stood += 1;
+                continue;
+            }
+        }
+        if !debug {
+            continue;
+        }
+        match on_part_column(index, point, settings, floor)? {
+            Some(_) => eprintln!("plan debug: on-part column at {:.2?} touches the part", point.position),
+            None => {
+                let mut below = Vec::new();
+                index.heights.visit(&index.tris, x, y, &mut |_, h| {
+                    if h < z {
+                        below.push(h);
+                    }
+                });
+                below.sort_by(|a, b| b.total_cmp(a));
+                below.truncate(4);
+                eprintln!("plan debug: no on-part column at ({x:.2}, {y:.2}, {z:.2}), surfaces below {below:.2?}");
+            }
+        }
+    }
+    Ok(stood)
+}
+
+/// The columns standing on a part (R347): their lowest point is a tip sunk
+/// into a part's surface above the floor. That covers every way one gets
+/// there: an island's column stood on the part ([`stand_on_part`], a straight
+/// or a leaning one), and an island repair's column started on the surface
+/// below it, which the report did not count before. Parts printing on the
+/// plate are left out (their feet are on the plate, at 0).
+pub(crate) fn columns_on_parts(columns: &[IndexedMesh], index: &ModelIndex, floor: f64) -> usize {
+    use glam::DVec3;
+    columns
+        .iter()
+        .filter(|column| {
+            let low = column.vertices.iter().map(|v| v.coords()).min_by(|a, b| a[2].total_cmp(&b[2]));
+            low.is_some_and(|v| {
+                let p = DVec3::from_array(v.map(f64::from));
+                // A tip is sunk at most 0.2 mm (the heaviest tip's depth).
+                p.z > floor + 0.05 && index.solid.near(p, 0.3)
+            })
+        })
+        .count()
+}
+
+/// [`auto_supported_pass`] with the support planner (`plan`,
+/// docs/SUPPORT_REBUILD_PLAN.md): each part is planned once on its own
+/// layers and pixels (an identical copy takes its part's contacts), built,
+/// planned again without any spot the structure could not build, and then
+/// checked once with the same island scan; anything still unsupported gets
+/// a contact where it starts, at most twice, as the classic pass does.
+#[allow(clippy::too_many_arguments)]
+fn planned_pass(
+    source: &sc_scene::Scene,
+    settings: &SupportSettings,
+    parts: &PartSettings,
+    profile: &sc_sl1cer::profile::SliceProfile,
+    allow_tolerant: bool,
+    lift: &std::collections::BTreeSet<sc_scene::NodeId>,
+    low: &mut std::collections::BTreeSet<sc_scene::NodeId>,
+    mode: crate::orient::PrepareMode,
+) -> Result<
+    (
+        sc_scene::Scene,
+        SupportStructure,
+        sc_print_job::LayerAnalysis,
+    ),
+    SupportError,
+> {
+    let setup = std::time::Instant::now();
+    let setup_note = |step: &str| {
+        if std::env::var_os("SLEPTIC_PROFILE_PLAN").is_some() {
+            eprintln!("pass setup {step}: {:.3} s", setup.elapsed().as_secs_f64());
+        }
+    };
+    let (base, placements) = lifted_scene(source, settings, Some(profile), lift)?;
+    setup_note("lifted");
+    let fills = fill_copies(&base);
+    let cache = IndexCache::default();
+    let profile = &support_profile(&base, profile)?;
+    let raft_top = if settings.raft { settings.raft_thickness_mm } else { 0.0 };
+    let alone = without_copies(&base, &fills)?;
+    let copies = copy_sources(&alone, &placements);
+    let mut plans: std::collections::BTreeMap<sc_scene::NodeId, plan::ModelPlan> = Default::default();
+    // Each part is studied once (its spots and layers); a second attempt
+    // only plans it again without the spots its structure could not use.
+    let mut studies: std::collections::BTreeMap<sc_scene::NodeId, plan::Study> = Default::default();
+    let mut tuned = parts.clone();
+    let mut excluded: std::collections::BTreeMap<sc_scene::NodeId, Vec<[f64; 3]>> = Default::default();
+    // Spots left out before any build: no support could be built there.
+    let mut screened: std::collections::BTreeMap<sc_scene::NodeId, Vec<[f64; 3]>> = Default::default();
+    // The plate's models, to check planned contacts before building them
+    // (and for the builds), and the parts' studies (their spots and layers),
+    // made at once: they do not depend on each other (the maintainer: Auto
+    // prepare as fast as PreForm). Each study's outcome is taken, its error
+    // returned, where the first attempt below used to make it.
+    let study_part = |id: sc_scene::NodeId, place: Placement| -> Result<plan::Study, SupportError> {
+        let own = part_settings(settings, parts, id);
+        let mesh = sc_scene::bake_leaf_to_world(&base, id).map_err(SupportError::Scene)?;
+        plan::study(&plan::PlanInput {
+            mesh: &mesh,
+            display: display_frame(&base, id),
+            settings: &own,
+            mode,
+            profile,
+            allow_tolerant,
+            plate: if place == Placement::Lifted { raft_top } else { 0.0 },
+        })
+    };
+    let to_study: Vec<(sc_scene::NodeId, Placement)> = placements
+        .iter()
+        .filter(|(id, place)| **place != Placement::Direct && !fills.contains_key(id) && !copies.contains_key(id))
+        .map(|(&id, &place)| (id, place))
+        .collect();
+    setup_note("copies and profile");
+    let (plate_index, early_studies) = rayon::join(
+        || -> Result<Option<ModelIndex>, SupportError> {
+            match base.merge_meshes().map_err(SupportError::Scene)? {
+                Some(all_models) => Ok(Some(ModelIndex::new(&all_models)?)),
+                None => Ok(None),
+            }
+        },
+        || -> std::collections::BTreeMap<sc_scene::NodeId, Result<plan::Study, SupportError>> {
+            to_study.iter().map(|&(id, place)| (id, study_part(id, place))).collect()
+        },
+    );
+    let mut early_studies = early_studies;
+    if let Some(index) = plate_index? {
+        let _ = cache.plate.set(std::rc::Rc::new(index));
+    }
+    setup_note("plate index and studies");
+    let plate_half = {
+        let volume = profile.build_volume();
+        Some([volume.x_mm() / 2.0, volume.y_mm() / 2.0])
+    };
+    // Islands held from another point of their first layer: (planned, now).
+    let mut moves: std::collections::BTreeMap<sc_scene::NodeId, Vec<([f64; 3], [f64; 3])>> = Default::default();
+    let key = |p: &SupportPoint| p.position.map(f32::to_bits);
+    // SLEPTIC_PROFILE_PLAN: each step's time on stderr.
+    let profiling = std::env::var_os("SLEPTIC_PROFILE_PLAN").is_some();
+    let started = std::time::Instant::now();
+    let note = |step: &str| {
+        if profiling {
+            eprintln!("pass {step}: {:.3} s", started.elapsed().as_secs_f64());
+        }
+    };
+    let mut built = None;
+    // Islands' contacts, which must be held (on the part if nothing else
+    // reaches), and how many stood on the part.
+    let mut must_hold: Vec<SupportPoint> = Vec::new();
+    let mut on_part = 0;
+    // Contacts whose tip is not their part's (R347).
+    let mut tips = ContactTips::new();
+    for attempt in 0..2 {
+        for (&id, &place) in &placements {
+            if place == Placement::Direct || fills.contains_key(&id) || copies.contains_key(&id) {
+                continue;
+            }
+            if attempt > 0 && !excluded.contains_key(&id) {
+                continue;
+            }
+            let own = part_settings(settings, parts, id);
+            if !studies.contains_key(&id) {
+                let study = match early_studies.remove(&id) {
+                    Some(study) => study?,
+                    None => study_part(id, place)?,
+                };
+                studies.insert(id, study);
+            }
+            // Spots no support could be built for even with the mode's
+            // lightest tip (the part right below, no arm to a clear drop, no
+            // room for a branch) are left out before the part is planned, so
+            // the cover holds what it can reach instead of picking spots the
+            // structure would drop (and then their neighbours, which fail
+            // the same way).
+            if !screened.contains_key(&id)
+                && let Some(index) = cache.plate.get()
+            {
+                use rayon::prelude::*;
+                let floor = if place == Placement::Lifted { raft_top } else { 0.0 };
+                let check = with_tip(own, studies[&id].lightest_tip_mm());
+                let (solid, heights, tris) = (&index.solid, &index.heights, &index.tris[..]);
+                let unbuildable: Vec<[f64; 3]> = studies[&id]
+                    .spot_points()
+                    .par_iter()
+                    .filter(|c| !plannable(solid, heights, tris, c, &check, floor, plate_half))
+                    .map(|c| c.position.map(f64::from))
+                    .collect();
+                screened.insert(id, unbuildable);
+                note("screened");
+            }
+            let plan_without = |screened: &[[f64; 3]]| {
+                let mut left_out = screened.to_vec();
+                left_out.extend(excluded.get(&id).into_iter().flatten().copied());
+                plan::plan_study(&studies[&id], &left_out, moves.get(&id).map_or(&[], Vec::as_slice))
+            };
+            let mut planned = plan_without(screened.get(&id).map_or(&[], Vec::as_slice));
+            note("first plan");
+            // With the tip the plan chose (heavier than the lightest), its
+            // contacts no support could be built for are left out too and the
+            // part planned again, before anything is built.
+            if let Some(index) = cache.plate.get() {
+                let floor = if place == Placement::Lifted { raft_top } else { 0.0 };
+                for _ in 0..SCREENS {
+                    let check = with_tip(own, planned.tip_mm);
+                    let unbuildable: Vec<[f64; 3]> = planned
+                        .contacts
+                        .iter()
+                        .zip(&planned.reasons)
+                        .filter(|(c, r)| {
+                            **r != plan::Reason::Island
+                                && !plannable(&index.solid, &index.heights, &index.tris, c, &check, floor, plate_half)
+                        })
+                        .map(|(c, _)| c.position.map(f64::from))
+                        .collect();
+                    if unbuildable.is_empty() {
+                        break;
+                    }
+                    screened.entry(id).or_default().extend(unbuildable);
+                    planned = plan_without(&screened[&id]);
+                }
+            }
+            if planned.report.too_low > 0 && place != Placement::Lifted {
+                low.insert(id);
+            }
+            tuned.insert(id, with_tip(own, planned.tip_mm));
+            plans.insert(id, planned);
+            note("part planned");
+        }
+        let mut contacts = Vec::new();
+        let mut island = Vec::new();
+        tips.clear();
+        for plan in plans.values() {
+            contacts.extend(plan.contacts.iter().copied());
+            island.extend(plan.reasons.iter().map(|r| *r == plan::Reason::Island));
+            for (c, &t) in plan.contacts.iter().zip(&plan.tips) {
+                if t != plan.tip_mm {
+                    tips.insert(key(c), t);
+                }
+            }
+        }
+        for (copy, (part, d)) in &copies {
+            let Some(plan) = plans.get(part) else {
+                continue;
+            };
+            if let Some(&s) = tuned.get(part) {
+                tuned.insert(*copy, s);
+            }
+            for (c, &t) in plan.contacts.iter().zip(&plan.tips) {
+                let mut c = *c;
+                for (axis, offset) in d.iter().enumerate() {
+                    c.position[axis] += *offset as f32;
+                }
+                if t != plan.tip_mm {
+                    tips.insert(key(&c), t);
+                }
+                contacts.push(c);
+            }
+            island.extend(plan.reasons.iter().map(|r| *r == plan::Reason::Island));
+        }
+        // An island thinner than a pixel lights a pixel whose centre is off
+        // the part (as in the classic completion): moved onto it. Where each
+        // was planned is kept, to tell the plan which it could not build.
+        let owners = support_owners(&alone, &contacts);
+        let mut planned_at: std::collections::HashMap<[u32; 3], [f32; 3]> = Default::default();
+        for (c, owner) in contacts.iter_mut().zip(owners) {
+            if owner.is_none()
+                && let Some(on) = snap_onto_model(&alone, c.position)
+            {
+                planned_at.insert(on.map(f32::to_bits), c.position);
+                if let Some(t) = tips.remove(&key(c)) {
+                    tips.insert(on.map(f32::to_bits), t);
+                }
+                c.position = on;
+            }
+        }
+        // Islands' contacts onto the surface itself, and the others where
+        // their tips have room (R348). An island's contact stays on its
+        // island: moved, the island it held was left (Jaw_Assm tilted, 19
+        // islands to 27).
+        if let Some(index) = cache.plate.get() {
+            let owners = support_owners(&alone, &contacts);
+            for ((c, owner), &on_island) in contacts.iter_mut().zip(owners).zip(&island) {
+                let mut settled = settle_onto_surface(index, c);
+                if !on_island {
+                    let tip = tips
+                        .get(&key(c))
+                        .copied()
+                        .or_else(|| owner.and_then(|o| tuned.get(&o)).map(|s| s.tip_contact_diameter_mm))
+                        .unwrap_or(settings.tip_contact_diameter_mm);
+                    settled = tip_room(index, &settled, tip / 2.0);
+                }
+                if settled.position != c.position {
+                    let (old, new) = (key(c), key(&settled));
+                    if let Some(t) = tips.remove(&old) {
+                        tips.insert(new, t);
+                    }
+                    let planned = planned_at.remove(&old).unwrap_or(c.position);
+                    planned_at.insert(new, planned);
+                }
+                *c = settled;
+            }
+        }
+        must_hold = contacts.iter().zip(&island).filter(|(_, i)| **i).map(|(c, _)| *c).collect();
+        // Every support is first built to touch the part only with its tips'
+        // own ends (R348).
+        if let Some(index) = cache.plate.get() {
+            *index.islands.borrow_mut() = Some(Default::default());
+        }
+        apply_painted_regions(&base, settings, &mut contacts)?;
+        if settings.symmetric_supports {
+            mirror_scene_contacts(&base, &mut contacts)?;
+            apply_painted_regions(&base, settings, &mut contacts)?;
+        }
+        // Painting may have taken an island's contact away: it stays away.
+        let kept: std::collections::HashSet<[u32; 3]> = contacts.iter().map(key).collect();
+        must_hold.retain(|c| kept.contains(&key(c)));
+        note("planned");
+        let (mut structure, rafts) =
+            build_per_model(&base, &placements, &contacts, &tips, settings, &tuned, 1e-4, Some(profile), &cache)?;
+        note("built");
+        // Contacts the structure could not build: their spots are left out,
+        // and an island is held from the nearest other point of its first
+        // layer a support reaches the plate from, or, when its own contact
+        // cannot stand on the part either, from one that can (decision 1:
+        // on the part only when nothing reaches from the plate); their part
+        // is planned again, once.
+        if attempt == 0 {
+            let made: std::collections::HashSet<[u32; 3]> = structure.points.iter().map(key).collect();
+            let islands: std::collections::HashSet<[u32; 3]> = plans
+                .values()
+                .flat_map(|p| {
+                    p.contacts
+                        .iter()
+                        .zip(&p.reasons)
+                        .filter(|(_, r)| **r == plan::Reason::Island)
+                        .map(|(c, _)| key(c))
+                })
+                .collect();
+            let dropped: Vec<SupportPoint> = contacts.iter().filter(|c| !made.contains(&key(c))).copied().collect();
+            let index = cache.plate.get();
+            for (c, owner) in dropped.iter().zip(support_owners(&alone, &dropped)) {
+                let Some(owner) = owner.filter(|o| plans.contains_key(o)) else {
+                    continue;
+                };
+                let at = planned_at.get(&key(c)).copied().unwrap_or(c.position);
+                if !islands.contains(&at.map(f32::to_bits)) {
+                    excluded.entry(owner).or_default().push(at.map(f64::from));
+                    continue;
+                }
+                let (Some(index), Some(own)) = (index, tuned.get(&owner)) else {
+                    continue;
+                };
+                let down = |p: [f64; 3]| SupportPoint {
+                    position: p.map(|v| v as f32),
+                    normal: [0.0, 0.0, -1.0],
+                };
+                let options = studies[&owner].island_alternatives(at.map(f64::from));
+                let mut chosen = None;
+                for &option in &options {
+                    if reaches_plate_alone(index, &down(option), own, raft_top, plate_half) {
+                        chosen = Some(option);
+                        break;
+                    }
+                }
+                if chosen.is_none() && !stands_on_part_alone(index, c, own, raft_top)? {
+                    for &option in &options {
+                        if stands_on_part_alone(index, &down(option), own, raft_top)? {
+                            chosen = Some(option);
+                            break;
+                        }
+                    }
+                }
+                if let Some(option) = chosen {
+                    moves.entry(owner).or_default().push((at.map(f64::from), option));
+                    excluded.entry(owner).or_default();
+                }
+            }
+            if !excluded.is_empty() {
+                continue;
+            }
+        }
+        if let Some(index) = cache.plate.get() {
+            on_part = stand_on_part(&mut structure, &must_hold, &tips, index, settings, raft_top, plate_half)?;
+        }
+        built = Some((contacts, structure, rafts));
+        break;
+    }
+    let (mut contacts, mut structure, mut rafts) = built.expect("the second attempt always builds");
+    let mut summary = PlanReport::default();
+    for plan in plans.values() {
+        summary.add(&plan.report);
+    }
+    summary.on_part = on_part;
+    // Specks too small for a tip (decision 2) are reported by the plan, not
+    // repaired, and not counted as islands.
+    let specks: Vec<(usize, (f64, f64))> = plans
+        .values()
+        .flat_map(|p| p.specks.iter().map(|i| (i.layer, i.contact_px)))
+        .collect();
+    let speck_within = |island: &sc_print_job::Island, reach: f64| {
+        specks.iter().any(|&(layer, (x, y))| {
+            layer == island.layer && (x - island.contact_px.0).abs() <= reach && (y - island.contact_px.1).abs() <= reach
+        })
+    };
+    let is_speck = |island: &sc_print_job::Island| speck_within(island, 1.0);
+    // A copy's speck, moved onto its part: its lit pixel can be one over
+    // from the part's (another place on the pixel grid).
+    let is_copy_speck = |island: &sc_print_job::Island| speck_within(island, 1.5);
+    // A region on the plate's outermost pixels is cut off by the plate's
+    // edge, not unsupported: what holds it is past the edge, and the layout
+    // (which moves or leaves out a part whose supports leave the plate) deals
+    // with that, not an island contact (a filled plate of Benchies: the
+    // copies' supports in the row at the edge, before the layout left that
+    // row out, said "Some islands remain").
+    let at_plate_edge = |island: &sc_print_job::Island| cut_by_plate_edge(profile, island);
+    // The whole plate is checked below, so the report needs no second check.
+    let no_fills: std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, CopyPlace)> = Default::default();
+    let mut scene = base.clone();
+    append_structure(&mut scene, &structure, &rafts, &placements, settings)?;
+    // The same pixels the island scan used (calibration included).
+    let map = profile.pixel_map();
+    let grid = profile.layer_schedule();
+    let tolerance = grid.nominal_height_mm().max(grid.first_layer_height_mm()) + 1e-4;
+    let lowest = settings.lowest_contact_mm();
+    const REPAIRS: usize = 2;
+    // The parts' slices, from their studies.
+    let mut known: KnownSlices = studies.iter().map(|(&id, study)| (id, study.stack().clone())).collect();
+    // Islands' contacts allowed to brush the part near their tips (R348).
+    let mut last_resort: std::collections::HashSet<[u32; 3]> = Default::default();
+    for pass in 0..=REPAIRS {
+        // The whole plate, Fill plate copies included: a copy sits elsewhere
+        // on the pixel grid and can print an island its part does not (a
+        // filled plate of Benchies, once its copies took their part's
+        // supports: "Some islands remain"). An island on a copy is moved
+        // onto its part (`analysis`), which every copy takes, so the copies
+        // stay identical; `real` keeps where it is, for the report. Without
+        // copies this is the part check as before.
+        // An identical copy that is not a Fill plate copy (a row Fill
+        // turned a quarter: the first of it is planned, the rest take its
+        // contacts) builds its own supports where its islands are, but its
+        // specks are its first's, found where that one is on the grid.
+        let (stack, mut analysis) = analyze_known(&scene, profile, allow_tolerant, &mut known)?;
+        let mut real = analysis.clone();
+        let on_fill = islands_on_copies(&base, &fills, &map, &analysis.islands);
+        let twins: std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, CopyPlace)> =
+            copies.iter().map(|(&copy, &(part, d))| (copy, (part, CopyPlace::shift(d)))).collect();
+        let on_twin = islands_on_copies(&base, &twins, &map, &analysis.islands);
+        let edge: Vec<bool> = analysis.islands.iter().map(at_plate_edge).collect();
+        let keep: Vec<bool> = analysis
+            .islands
+            .iter_mut()
+            .zip(on_fill.iter().zip(&on_twin))
+            .zip(&edge)
+            .map(|((island, (fill, twin)), &edge)| {
+                if edge {
+                    false
+                } else if let Some(d) = fill {
+                    *island = shifted_island(island, *d, &map);
+                    !is_copy_speck(island)
+                } else if let Some(d) = twin {
+                    !is_copy_speck(&shifted_island(island, *d, &map))
+                } else {
+                    !is_speck(island)
+                }
+            })
+            .collect();
+        let mut kept = keep.iter();
+        analysis.islands.retain(|_| *kept.next().unwrap_or(&true));
+        let mut kept = keep.iter();
+        real.islands.retain(|_| *kept.next().unwrap_or(&true));
+        note("checked");
+        // SLEPTIC_DEBUG_PLAN: each island still left, and whether a planned
+        // contact near it was left unbuilt.
+        if std::env::var_os("SLEPTIC_DEBUG_PLAN").is_some() {
+            let made: std::collections::HashSet<[u32; 3]> = structure.points.iter().map(key).collect();
+            for island in &analysis.islands {
+                let p = map.pixel_to_mm(island.contact_px);
+                let z = stack.layers()[island.layer].z_mm();
+                let near = contacts
+                    .iter()
+                    .map(|c| {
+                        let d = ((f64::from(c.position[0]) - p.x).powi(2)
+                            + (f64::from(c.position[1]) - p.y).powi(2)
+                            + (f64::from(c.position[2]) - z).powi(2))
+                        .sqrt();
+                        (d, made.contains(&key(c)), c.normal)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                eprintln!(
+                    "plan debug pass {pass}: island left at ({:.2}, {:.2}, {z:.2}) area {:.4}, nearest contact {:?}",
+                    p.x, p.y, island.area_mm2, near
+                );
+            }
+        }
+        if analysis.islands.is_empty() || pass == REPAIRS || placements.is_empty() {
+            if let Some(index) = cache.plate.get() {
+                summary.on_part = columns_on_parts(&structure.columns, index, raft_top);
+            }
+            structure.plan = Some(summary);
+            structure.contact_tips = tips.clone();
+            if profiling {
+                eprintln!("support builder steps (CPU s): {}", build_step_report());
+            }
+            note("summarised");
+            let (scene, structure, analysis) =
+                report(scene, structure, real, &Shifts::new(), &no_fills, profile, allow_tolerant)?;
+            note("reported");
+            return Ok((scene, structure, analysis));
+        }
+        let before = contacts.len();
+        let mut seeds: Vec<[f32; 3]> = Vec::new();
+        for island in &analysis.islands {
+            let p = map.pixel_to_mm(island.contact_px);
+            let z = stack.layers()[island.layer].z_mm();
+            let mut position = [p.x as f32, p.y as f32, z as f32];
+            let probe = SupportPoint {
+                position,
+                normal: [0.0, 0.0, -1.0],
+            };
+            if support_owners(&alone, &[probe])[0].is_none()
+                && let Some(on) = snap_onto_model(&alone, position)
+            {
+                position = on;
+            }
+            if z <= lowest {
+                let point = SupportPoint {
+                    position,
+                    normal: [0.0, 0.0, -1.0],
+                };
+                if let Some(owner) = support_owners(&alone, &[point])[0]
+                    && placements.get(&owner) != Some(&Placement::Lifted)
+                {
+                    low.insert(owner);
+                }
+                continue;
+            }
+            let mut contact = SupportPoint {
+                position,
+                normal: [0.0, 0.0, -1.0],
+            };
+            // On the surface itself (R348).
+            if let Some(index) = cache.plate.get() {
+                contact = settle_onto_surface(index, &contact);
+            }
+            if !new_completion_contact(&contacts[..before], &seeds, contact.position, Some(settings.spacing_mm)) {
+                continue;
+            }
+            seeds.push(contact.position);
+            contacts.push(contact);
+        }
+        // Islands are left: the islands' contacts the build so far could not
+        // hold cleanly may now brush the part near their tips, a last resort
+        // (R348: an island prints as loose flakes; allowed from the first
+        // build, it let a Functional 0.8 mm tip sink 0.4 mm into an assembly
+        // where a clean support was there too). Each is tried so once.
+        let made: std::collections::HashSet<[u32; 3]> = structure.points.iter().map(key).collect();
+        let unheld: std::collections::HashSet<[u32; 3]> =
+            must_hold.iter().map(key).filter(|k| !made.contains(k) && !last_resort.contains(k)).collect();
+        if contacts.len() == before && unheld.is_empty() {
+            if let Some(index) = cache.plate.get() {
+                summary.on_part = columns_on_parts(&structure.columns, index, raft_top);
+            }
+            structure.plan = Some(summary);
+            structure.contact_tips = tips.clone();
+            let (scene, structure, analysis) =
+                report(scene, structure, real, &Shifts::new(), &no_fills, profile, allow_tolerant)?;
+            return Ok((scene, structure, analysis));
+        }
+        // The same contact on every identical copy (as the classic pass).
+        let found = contacts[before..].to_vec();
+        let offsets = identical_copies(&alone, &placements);
+        for (point, owner) in found.iter().zip(support_owners(&alone, &found)) {
+            for d in owner.and_then(|o| offsets.get(&o)).into_iter().flatten() {
+                let mut copy = *point;
+                for (axis, offset) in d.iter().enumerate() {
+                    copy.position[axis] += *offset as f32;
+                }
+                let near = |q: &SupportPoint| {
+                    (0..3).map(|a| f64::from(q.position[a] - copy.position[a]).powi(2)).sum::<f64>() < 0.05f64.powi(2)
+                };
+                if !contacts.iter().any(near) {
+                    contacts.push(copy);
+                }
+            }
+        }
+        // Repair contacts are islands' too, and get the last resort with the
+        // contacts left unheld.
+        must_hold.extend(contacts[before..].iter().copied());
+        last_resort.extend(unheld);
+        last_resort.extend(contacts[before..].iter().map(key));
+        if let Some(index) = cache.plate.get() {
+            *index.islands.borrow_mut() = Some(last_resort.clone());
+        }
+        note("repairs placed");
+        let (rebuilt, more) =
+            build_per_model(&base, &placements, &contacts, &tips, settings, &tuned, tolerance, Some(profile), &cache)?;
+        structure = rebuilt;
+        rafts = more;
+        note("rebuilt");
+        if let Some(index) = cache.plate.get() {
+            summary.on_part = stand_on_part(&mut structure, &must_hold, &tips, index, settings, raft_top, plate_half)?;
+        }
+        scene = base.clone();
+        append_structure(&mut scene, &structure, &rafts, &placements, settings)?;
+    }
+    unreachable!()
+}
+
+/// Whether `island` lies on the plate's outermost pixels: cut off there by
+/// the plate's edge, held by what is past it ([`planned_pass`]).
+pub(crate) fn cut_by_plate_edge(profile: &sc_sl1cer::profile::SliceProfile, island: &sc_print_job::Island) -> bool {
+    let map = profile.pixel_map();
+    let resolution = profile.resolution();
+    let pitch = [
+        map.plate_x_mm() / f64::from(resolution.x()),
+        map.plate_y_mm() / f64::from(resolution.y()),
+    ];
+    let p = map.pixel_to_mm(island.contact_px);
+    p.x.abs() > map.plate_x_mm() / 2.0 - pitch[0] || p.y.abs() > map.plate_y_mm() / 2.0 - pitch[1]
+}
+
+/// For each island, the offset from its part to the copy it is on, among
+/// `copies` (copy -> (its part, offset)), or `None` when it is on no copy. An
+/// island is on the copy whose footprint (its part's, offset) holds its
+/// contact. A copy at another height than its part is left out (its layers
+/// are not the part's).
+fn islands_on_copies(
+    base: &sc_scene::Scene,
+    copies: &std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, CopyPlace)>,
+    map: &sc_sl1cer::raster::pixel_map::PixelMap,
+    islands: &[sc_print_job::Island],
+) -> Vec<Option<CopyPlace>> {
+    if copies.is_empty() || islands.is_empty() {
+        return vec![None; islands.len()];
+    }
+    let mut footprints: std::collections::BTreeMap<sc_scene::NodeId, Option<([f64; 2], [f64; 2])>> = Default::default();
+    for (part, _) in copies.values() {
+        footprints.entry(*part).or_insert_with(|| {
+            let mesh = sc_scene::bake_leaf_to_world(base, *part).ok()?;
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for v in &mesh.vertices {
+                for axis in 0..2 {
+                    lo[axis] = lo[axis].min(f64::from(v[axis]));
+                    hi[axis] = hi[axis].max(f64::from(v[axis]));
+                }
+            }
+            (lo[0] <= hi[0]).then_some((lo, hi))
+        });
+    }
+    // A lit pixel's centre can sit just past the mesh's own bounds.
+    const SLACK_MM: f64 = 0.1;
+    islands
+        .iter()
+        .map(|island| {
+            let p = map.pixel_to_mm(island.contact_px);
+            copies
+                .values()
+                .find(|(part, place)| {
+                    let on_part = place.undo([p.x, p.y, 0.0]);
+                    place.offset[2] == 0.0
+                        && footprints.get(part).copied().flatten().is_some_and(|(lo, hi)| {
+                            (0..2).all(|axis| {
+                                let c = on_part[axis];
+                                c >= lo[axis] - SLACK_MM && c <= hi[axis] + SLACK_MM
+                            })
+                        })
+                })
+                .map(|(_, place)| *place)
+        })
+        .collect()
+}
+
+/// `island` moved from a copy onto its part.
+fn shifted_island(
+    island: &sc_print_job::Island,
+    place: CopyPlace,
+    map: &sc_sl1cer::raster::pixel_map::PixelMap,
+) -> sc_print_job::Island {
+    let shift = |px: (f64, f64)| {
+        let q = map.pixel_to_mm(px);
+        let on_part = place.undo([q.x, q.y, 0.0]);
+        map.mm_to_pixel(sc_sl1cer::geom2d::Point2D::new(on_part[0], on_part[1]))
+    };
+    sc_print_job::Island {
+        contact_px: shift(island.contact_px),
+        centroid_px: shift(island.centroid_px),
+        ..island.clone()
+    }
+}
+
+/// Whether a completion pass adds a contact at `position` for an island:
+/// not within `spacing` (when given) of a seed this pass already added, and
+/// not at the spot of a contact already built (`existing`). R327: a contact
+/// built there did not hold the island, and the same contact again only
+/// stacked another column on it (Body26 added one at one spot ten passes
+/// running, 12 of its 21 s).
+pub(crate) fn new_completion_contact(
+    existing: &[SupportPoint],
+    seeds: &[[f32; 3]],
+    position: [f32; 3],
+    spacing: Option<f64>,
+) -> bool {
+    let distance = |a: [f32; 3]| {
+        (0..3)
+            .map(|i| f64::from(a[i] - position[i]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    !spacing.is_some_and(|s| seeds.iter().any(|&seed| distance(seed) < s))
+        && !existing.iter().any(|q| distance(q.position) < 0.05)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Slice-and-scan passes run on this thread (tests count the completion
+    /// loop's passes with it).
+    pub(crate) static ANALYZE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 type Shifts = std::collections::BTreeMap<sc_scene::NodeId, [f32; 2]>;
@@ -1239,7 +2886,82 @@ fn shifted_scene(
     Ok(out)
 }
 
-fn analyze(
+/// A support pass's slices of the parts, by leaf: a part does not change
+/// between the passes of one run, only the supports do, so each pass slices
+/// the supports alone and takes the parts' slices from here (seeded from the
+/// planner's own study of each part). Slicing a part again each pass was
+/// up to three more slicings of the largest mesh on the plate.
+pub(crate) type KnownSlices = std::collections::HashMap<sc_scene::NodeId, sc_sl1cer::contour::ContourStack>;
+
+/// [`analyze`], slicing only the leaves `known` does not hold; the parts
+/// (any leaf that is not a support) it slices are kept there for the next
+/// pass. The stacks are merged in the scene's leaf order, as slicing them
+/// all together does, so the result is the same.
+pub(crate) fn analyze_known(
+    scene: &sc_scene::Scene,
+    profile: &sc_sl1cer::profile::SliceProfile,
+    allow_tolerant: bool,
+    known: &mut KnownSlices,
+) -> Result<
+    (
+        sc_sl1cer::contour::ContourStack,
+        sc_print_job::LayerAnalysis,
+    ),
+    SupportError,
+> {
+    let profiling = std::env::var_os("SLEPTIC_PROFILE_PLAN").is_some();
+    let started = std::time::Instant::now();
+    let ids = sc_sl1cer::api::sliceable_leaves(scene).map_err(|e| SupportError::Slice(format!("{e:?}")))?;
+    let todo: Vec<sc_scene::NodeId> = ids.iter().copied().filter(|id| !known.contains_key(id)).collect();
+    let outcome = sc_sl1cer::api::slice_leaves_with_fallback(
+        scene,
+        &todo,
+        profile,
+        &sc_sl1cer::CancelToken::new(),
+        |_| {},
+        allow_tolerant,
+    )
+    .map_err(|e| SupportError::Slice(format!("{e:?}")))?;
+    let sc_sl1cer::SliceOutcome::Completed(leaves) = outcome else {
+        unreachable!("fresh token is never cancelled");
+    };
+    let mut sliced: std::collections::HashMap<sc_scene::NodeId, sc_sl1cer::contour::ContourStack> =
+        leaves.into_iter().map(|l| (l.leaf(), l.into_stack())).collect();
+    let is_support = |id: sc_scene::NodeId| {
+        scene
+            .node(id)
+            .and_then(|n| n.meta.as_ref())
+            .and_then(|m| m.comment.as_deref())
+            .is_some_and(|c| c.starts_with("sc-generated-support"))
+    };
+    let mut stacks = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(stack) = known.get(id) {
+            stacks.push(stack.clone());
+        } else if let Some(stack) = sliced.remove(id) {
+            if !is_support(*id) {
+                known.insert(*id, stack.clone());
+            }
+            stacks.push(stack);
+        }
+    }
+    let stack = sc_sl1cer::contour::merge_stacks(stacks).map_err(|e| SupportError::Slice(format!("{e:?}")))?;
+    let sliced_s = started.elapsed().as_secs_f64();
+    let analysis = sc_print_job::analyze_islands(&stack, profile);
+    if profiling {
+        eprintln!(
+            "analyze: sliced {sliced_s:.3} s ({} of {} leaves), islands {:.3} s",
+            todo.len(),
+            ids.len(),
+            started.elapsed().as_secs_f64() - sliced_s
+        );
+    }
+    #[cfg(test)]
+    ANALYZE_PASSES.with(|n| n.set(n.get() + 1));
+    Ok((stack, analysis))
+}
+
+pub(crate) fn analyze(
     scene: &sc_scene::Scene,
     profile: &sc_sl1cer::profile::SliceProfile,
     allow_tolerant: bool,
@@ -1250,6 +2972,9 @@ fn analyze(
     ),
     SupportError,
 > {
+    // SLEPTIC_PROFILE_PLAN: the slicing and the island scan apart.
+    let profiling = std::env::var_os("SLEPTIC_PROFILE_PLAN").is_some();
+    let started = std::time::Instant::now();
     let outcome = sc_sl1cer::api::slice_scene_with_fallback(
         scene,
         profile,
@@ -1264,7 +2989,13 @@ fn analyze(
     let stack =
         sc_sl1cer::contour::merge_stacks(leaves.into_iter().map(|l| l.into_stack()).collect())
             .map_err(|e| SupportError::Slice(format!("{e:?}")))?;
+    let sliced = started.elapsed().as_secs_f64();
     let analysis = sc_print_job::analyze_islands(&stack, profile);
+    if profiling {
+        eprintln!("analyze: sliced {sliced:.3} s, islands {:.3} s", started.elapsed().as_secs_f64() - sliced);
+    }
+    #[cfg(test)]
+    ANALYZE_PASSES.with(|n| n.set(n.get() + 1));
     Ok((stack, analysis))
 }
 
@@ -1275,7 +3006,7 @@ fn report(
     structure: SupportStructure,
     aligned: sc_print_job::LayerAnalysis,
     shifts: &Shifts,
-    fills: &std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, [f64; 3])>,
+    fills: &std::collections::BTreeMap<sc_scene::NodeId, (sc_scene::NodeId, CopyPlace)>,
     profile: &sc_sl1cer::profile::SliceProfile,
     allow_tolerant: bool,
 ) -> Result<
@@ -1324,67 +3055,165 @@ fn height_at(t: &[Vertex; 3], x: f64, y: f64) -> Option<f64> {
     (u >= -1e-8 && v >= -1e-8 && w >= -1e-8).then_some(u * a[2] + v * b[2] + w * c[2])
 }
 
+/// How far (mm) past its faces' corner heights a node's height test may still
+/// find a face ([`HeightTree::any_between`]): the barycentric slack (1e-8 of
+/// a face's height) and rounding are far below it.
+const HEIGHT_MARGIN_MM: f64 = 1e-4;
+
 // A vertical-query BVH: exact triangle tests, bounded storage, no duplicated
 // triangle references for large faces. Branch clearance visits nearby surfaces.
+//
+// Flat (R327): nodes in one array, leaves ranges of one index array. Built
+// per orientation finalist, the boxed tree with a Vec per node spent most of
+// its time allocating while finalists built theirs at once. Splits and
+// visiting order are unchanged, so every query answers as before.
 struct HeightTree {
-    lo: [f64; 2],
-    hi: [f64; 2],
-    children: Option<(Box<Self>, Box<Self>)>,
-    indices: Vec<usize>,
+    nodes: Vec<HeightNode>,
+    indices: Vec<u32>,
+}
+
+/// Bounds as f32 (minima and maxima of f32 vertices, so the same values
+/// widened) and u32 indices: half the memory each orientation finalist's
+/// tree took (the maintainer: Auto prepare twice as fast, the same result).
+#[derive(Clone, Copy)]
+struct HeightNode {
+    lo: [f32; 2],
+    hi: [f32; 2],
+    /// The lowest and highest corner of its faces.
+    z: [f32; 2],
+    /// Children's node indices, or (for a leaf) `first..end` of `indices`.
+    a: u32,
+    b: u32,
+    leaf: bool,
+}
+
+/// A triangle as the height tree's build moves it: its index, its centre
+/// (times three) on X and Y as the split compares them, and its bounds, side
+/// by side, so each level reads them in order (the maintainer: Auto prepare
+/// as fast as PreForm; read through the index array, every level of every
+/// orientation finalist's tree jumped about the whole mesh).
+#[derive(Clone, Copy)]
+struct HeightRecord {
+    index: u32,
+    centre: [f32; 2],
+    lo: [f32; 3],
+    hi: [f32; 3],
 }
 
 impl HeightTree {
     fn new(tris: &[[Vertex; 3]]) -> Self {
-        Self::build(tris, (0..tris.len()).collect())
+        let mut records: Vec<HeightRecord> = tris
+            .iter()
+            .enumerate()
+            .map(|(i, t)| HeightRecord {
+                index: i as u32,
+                centre: [0, 1].map(|axis| t.iter().map(|v| v[axis]).sum::<f32>()),
+                lo: [0, 1, 2].map(|axis| t.iter().map(|v| v[axis]).fold(f32::INFINITY, f32::min)),
+                hi: [0, 1, 2].map(|axis| t.iter().map(|v| v[axis]).fold(f32::NEG_INFINITY, f32::max)),
+            })
+            .collect();
+        let empty = HeightNode { lo: [0.0; 2], hi: [0.0; 2], z: [0.0; 2], a: 0, b: 0, leaf: true };
+        let mut nodes = vec![empty; crate::hollow::subtree_nodes(tris.len())];
+        Self::build(&mut records, 0, &mut nodes, 0);
+        Self { nodes, indices: records.iter().map(|r| r.index).collect() }
     }
-    fn build(tris: &[[Vertex; 3]], mut indices: Vec<usize>) -> Self {
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        for &i in &indices {
-            for v in &tris[i] {
-                for axis in 0..2 {
-                    lo[axis] = lo[axis].min(f64::from(v[axis]));
-                    hi[axis] = hi[axis].max(f64::from(v[axis]));
-                }
+    /// Writes the subtree over `records` into `nodes` (exactly its size, its
+    /// root first at index `base`, then its lower half's, then its upper's),
+    /// a big one's halves at once: node for node the tree built a half at a
+    /// time (as the solid's, [`crate::hollow::Tree`]). The records are split
+    /// by the same comparisons an index array was, so they end in its order.
+    fn build(records: &mut [HeightRecord], offset: usize, nodes: &mut [HeightNode], base: u32) {
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        let mut z = [f32::INFINITY, f32::NEG_INFINITY];
+        for r in records.iter() {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(r.lo[axis]);
+                hi[axis] = hi[axis].max(r.hi[axis]);
             }
+            z = [z[0].min(r.lo[2]), z[1].max(r.hi[2])];
         }
-        let children = if indices.len() > 8 {
-            let axis = usize::from(hi[1] - lo[1] > hi[0] - lo[0]);
-            let centre = |i: usize| tris[i].iter().map(|v| v[axis]).sum::<f32>();
-            let middle = indices.len() / 2;
-            indices.select_nth_unstable_by(middle, |&a, &b| {
-                centre(a).total_cmp(&centre(b)).then(a.cmp(&b))
-            });
-            let other = indices.split_off(middle);
-            Some((
-                Box::new(Self::build(tris, std::mem::take(&mut indices))),
-                Box::new(Self::build(tris, other)),
-            ))
+        let count = records.len();
+        if count <= 8 {
+            nodes[0] = HeightNode {
+                lo,
+                hi,
+                z,
+                a: offset as u32,
+                b: (offset + count) as u32,
+                leaf: true,
+            };
+            return;
+        }
+        let axis = usize::from(f64::from(hi[1]) - f64::from(lo[1]) > f64::from(hi[0]) - f64::from(lo[0]));
+        let middle = count / 2;
+        records.select_nth_unstable_by(middle, |a, b| {
+            a.centre[axis].total_cmp(&b.centre[axis]).then(a.index.cmp(&b.index))
+        });
+        let (low, high) = records.split_at_mut(middle);
+        let (root, rest) = nodes.split_first_mut().expect("a node per subtree");
+        let (lower, upper) = rest.split_at_mut(crate::hollow::subtree_nodes(middle));
+        let (a, b) = (base + 1, base + 1 + lower.len() as u32);
+        *root = HeightNode { lo, hi, z, a, b, leaf: false };
+        if count >= crate::hollow::PARALLEL_BUILD_MIN {
+            rayon::join(|| Self::build(low, offset, lower, a), || Self::build(high, offset + middle, upper, b));
         } else {
-            None
-        };
-        Self {
-            lo,
-            hi,
-            children,
-            indices,
+            Self::build(low, offset, lower, a);
+            Self::build(high, offset + middle, upper, b);
         }
     }
-    fn any(&self, tris: &[[Vertex; 3]], x: f64, y: f64, predicate: &impl Fn(f64) -> bool) -> bool {
-        let padding = 2e-8 * (self.hi[0] - self.lo[0]).max(self.hi[1] - self.lo[1]) + 1e-7;
-        if x < self.lo[0] - padding
-            || x > self.hi[0] + padding
-            || y < self.lo[1] - padding
-            || y > self.hi[1] + padding
+    fn reaches(node: &HeightNode, x: f64, y: f64) -> bool {
+        let (lo, hi) = (node.lo.map(f64::from), node.hi.map(f64::from));
+        let padding = 2e-8 * (hi[0] - lo[0]).max(hi[1] - lo[1]) + 1e-7;
+        !(x < lo[0] - padding
+            || x > hi[0] + padding
+            || y < lo[1] - padding
+            || y > hi[1] + padding)
+    }
+    /// Whether a face over (`x`, `y`) lies strictly between heights `lo` and
+    /// `hi` there: `any(tris, x, y, &|h| h > lo && h < hi)`, without visiting
+    /// the nodes whose faces all lie above `hi` or below `lo` (a face's height
+    /// over a point is within its corners', give or take its barycentric
+    /// slack, far below [`HEIGHT_MARGIN_MM`]). The supports' "is the part
+    /// under this point" test walked every face over the point, all the way
+    /// up through the part above (the maintainer: Auto prepare twice as fast,
+    /// the same result).
+    fn any_between(&self, tris: &[[Vertex; 3]], x: f64, y: f64, lo: f64, hi: f64) -> bool {
+        self.between_at(0, tris, x, y, lo, hi)
+    }
+    fn between_at(&self, at: u32, tris: &[[Vertex; 3]], x: f64, y: f64, lo: f64, hi: f64) -> bool {
+        let node = &self.nodes[at as usize];
+        if !Self::reaches(node, x, y)
+            || f64::from(node.z[0]) - HEIGHT_MARGIN_MM >= hi
+            || f64::from(node.z[1]) + HEIGHT_MARGIN_MM <= lo
         {
             return false;
         }
-        if let Some((a, b)) = &self.children {
-            a.any(tris, x, y, predicate) || b.any(tris, x, y, predicate)
+        if !node.leaf {
+            self.between_at(node.a, tris, x, y, lo, hi) || self.between_at(node.b, tris, x, y, lo, hi)
         } else {
-            self.indices
+            self.indices[node.a as usize..node.b as usize]
                 .iter()
-                .filter_map(|&i| height_at(&tris[i], x, y))
+                .filter_map(|&i| height_at(&tris[i as usize], x, y))
+                .any(|h| h > lo && h < hi)
+        }
+    }
+    #[cfg(test)]
+    fn any(&self, tris: &[[Vertex; 3]], x: f64, y: f64, predicate: &impl Fn(f64) -> bool) -> bool {
+        self.any_at(0, tris, x, y, predicate)
+    }
+    #[cfg(test)]
+    fn any_at(&self, at: u32, tris: &[[Vertex; 3]], x: f64, y: f64, predicate: &impl Fn(f64) -> bool) -> bool {
+        let node = &self.nodes[at as usize];
+        if !Self::reaches(node, x, y) {
+            return false;
+        }
+        if !node.leaf {
+            self.any_at(node.a, tris, x, y, predicate) || self.any_at(node.b, tris, x, y, predicate)
+        } else {
+            self.indices[node.a as usize..node.b as usize]
+                .iter()
+                .filter_map(|&i| height_at(&tris[i as usize], x, y))
                 .any(predicate)
         }
     }
@@ -1393,21 +3222,20 @@ impl HeightTree {
     /// supports were "often very slow"; a Benchy scanned ~225k triangles
     /// for each of hundreds of columns, on every completion pass).
     fn visit(&self, tris: &[[Vertex; 3]], x: f64, y: f64, f: &mut impl FnMut(usize, f64)) {
-        let padding = 2e-8 * (self.hi[0] - self.lo[0]).max(self.hi[1] - self.lo[1]) + 1e-7;
-        if x < self.lo[0] - padding
-            || x > self.hi[0] + padding
-            || y < self.lo[1] - padding
-            || y > self.hi[1] + padding
-        {
+        self.visit_at(0, tris, x, y, f);
+    }
+    fn visit_at(&self, at: u32, tris: &[[Vertex; 3]], x: f64, y: f64, f: &mut impl FnMut(usize, f64)) {
+        let node = &self.nodes[at as usize];
+        if !Self::reaches(node, x, y) {
             return;
         }
-        if let Some((a, b)) = &self.children {
-            a.visit(tris, x, y, f);
-            b.visit(tris, x, y, f);
+        if !node.leaf {
+            self.visit_at(node.a, tris, x, y, f);
+            self.visit_at(node.b, tris, x, y, f);
         } else {
-            for &i in &self.indices {
-                if let Some(h) = height_at(&tris[i], x, y) {
-                    f(i, h);
+            for &i in &self.indices[node.a as usize..node.b as usize] {
+                if let Some(h) = height_at(&tris[i as usize], x, y) {
+                    f(i as usize, h);
                 }
             }
         }
@@ -1417,6 +3245,10 @@ impl HeightTree {
 #[cfg(test)]
 #[path = "tests_support_height.rs"]
 mod tests_height;
+
+#[cfg(test)]
+#[path = "tests_support_speed.rs"]
+mod tests_speed;
 
 /// Sample downward faces on a world-aligned XY grid and include local minimum
 /// vertices. Grid placement does not depend on triangle size or stored normals.
@@ -1456,7 +3288,8 @@ pub(crate) fn sample_contacts_placed(
 /// Only the geometry-dependent predicates are repeated for each pose.
 pub(crate) struct ContactTopology {
     neighbours: Vec<Vec<usize>>,
-    edges: std::collections::HashMap<(u32, u32), Vec<usize>>,
+    /// Edges shared by exactly two faces: (end, end, face, face).
+    edges: Vec<(u32, u32, usize, usize)>,
 }
 impl ContactTopology {
     pub(crate) fn new(mesh: &IndexedMesh) -> Self {
@@ -1479,15 +3312,35 @@ fn vertex_neighbours(mesh: &IndexedMesh) -> Vec<Vec<usize>> {
     neighbours
 }
 
-fn face_edges(mesh: &IndexedMesh) -> std::collections::HashMap<(u32, u32), Vec<usize>> {
-    let mut edges: std::collections::HashMap<_, Vec<usize>> = Default::default();
+/// The edges shared by exactly two faces, as (end, end, face, face): the
+/// only ones a wall can be found on (R327: a list, not the hash map it was,
+/// which every finalist pose walked).
+///
+/// From a sorted list of every face's edges (each edge's faces then follow
+/// one another, in face order): the map of lists it was built with before
+/// took most of this for a large mesh, and gave the edges in a random order
+/// each run (so no caller depends on their order; sorted they come the same
+/// every time).
+fn face_edges(mesh: &IndexedMesh) -> Vec<(u32, u32, usize, usize)> {
+    let mut ends: Vec<(u32, u32, u32)> = Vec::with_capacity(mesh.faces.len() * 3);
     for (f, face) in mesh.faces.iter().enumerate() {
         let [a, b, c] = face.vertices.map(|i| i.get());
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            edges.entry((u.min(v), u.max(v))).or_default().push(f);
+            ends.push((u.min(v), u.max(v), f as u32));
         }
     }
-    edges
+    if ends.len() >= crate::hollow::PARALLEL_BUILD_MIN {
+        use rayon::prelude::*;
+        ends.par_sort_unstable();
+    } else {
+        ends.sort_unstable();
+    }
+    ends.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1))
+        .filter_map(|faces| match faces {
+            &[(u, v, f), (_, _, g)] => Some((u, v, f as usize, g as usize)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Overhang-only sampling with connectivity shared by orientation finalists.
@@ -1516,7 +3369,17 @@ fn sample_contacts_inner(
     let threshold = settings.overhang_angle_deg.to_radians().cos() + 1e-5;
     let mut remaining_candidates = 1_000_000.0;
     let mut minima = vec![true; mesh.vertices.len()];
-    let mut neighbours = vec![Vec::new(); mesh.vertices.len()];
+    // Vertices at the same height joined into flat patches, one array
+    // (R327: a list per vertex, rebuilt for every orientation finalist,
+    // left 24 threads waiting on the allocator).
+    let mut parent: Vec<usize> = (0..mesh.vertices.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
     let mut minimum_normals = vec![None; mesh.vertices.len()];
     for face in &mesh.faces {
         let t = face.vertices.map(|i| mesh.vertices[i.get() as usize]);
@@ -1526,7 +3389,10 @@ fn sample_contacts_inner(
             for j in face.vertices {
                 let j = j.get() as usize;
                 if i != j && (mesh.vertices[i][2] - mesh.vertices[j][2]).abs() <= 1e-5 {
-                    neighbours[i].push(j);
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
                 }
             }
             if let Some(n) = normal
@@ -1549,36 +3415,29 @@ fn sample_contacts_inner(
         None => minimum_persistence(mesh),
     };
     // Lowest points first so the grid cannot replace a true bottom contact.
-    let mut visited = vec![false; mesh.vertices.len()];
+    // Per flat patch: all its vertices minima, how long it lasts, and its
+    // lowest-index vertex with a downward face.
+    let count = mesh.vertices.len();
+    let mut patch_minimum = vec![true; count];
+    let mut patch_lasts = vec![0.0f64; count];
+    let mut patch_rep: Vec<Option<usize>> = vec![None; count];
+    for i in 0..count {
+        let r = root(&mut parent, i);
+        patch_minimum[r] &= minima[i];
+        patch_lasts[r] = patch_lasts[r].max(persistence[i]);
+        if minimum_normals[i].is_some() && patch_rep[r].is_none_or(|old| i < old) {
+            patch_rep[r] = Some(i);
+        }
+    }
     let mut candidates = Vec::new();
-    for seed in 0..mesh.vertices.len() {
-        if visited[seed] {
-            continue;
-        }
-        let mut pending = vec![seed];
-        visited[seed] = true;
-        let mut minimum = true;
-        let mut representative = None;
-        let mut lasts = 0.0f64;
-        while let Some(i) = pending.pop() {
-            minimum &= minima[i];
-            lasts = lasts.max(persistence[i]);
-            if minimum_normals[i].is_some() && representative.is_none_or(|old| i < old) {
-                representative = Some(i);
-            }
-            for &j in &neighbours[i] {
-                if !visited[j] {
-                    visited[j] = true;
-                    pending.push(j);
-                }
-            }
-        }
+    for r in 0..count {
         // A dip that rejoins lower material within MIN_ISLAND_HEIGHT_MM
         // never prints as an island (tessellation noise, a shallow bump):
         // no pin for it. Real islands the raster sees are still completed.
-        if minimum
-            && lasts >= MIN_ISLAND_HEIGHT_MM
-            && let Some(i) = representative
+        if parent[r] == r
+            && patch_minimum[r]
+            && patch_lasts[r] >= MIN_ISLAND_HEIGHT_MM
+            && let Some(i) = patch_rep[r]
         {
             candidates.push((i, &mesh.vertices[i]));
         }
@@ -1617,6 +3476,8 @@ fn sample_contacts_inner(
     // grid's own worst gap without it.
     let wall_reach = 2.0 * spacing / 2f64.sqrt() - row_pitch;
     let walls = WallEdges::new(mesh, threshold, wall_reach, topology);
+    let edges = (settings.edge_clearance_mm > 0.0)
+        .then(|| SharpEdges::new(mesh, &tris, threshold, settings.edge_clearance_mm, topology));
     for (face, t) in tris.iter().enumerate() {
         let Ok(normal) = compute_normal_from_triangle_vertices(t) else {
             continue;
@@ -1663,11 +3524,15 @@ fn sample_contacts_inner(
                 if let Some(z) = height_at(t, x, y)
                     && !walls.near([x, y, z])
                 {
+                    let (position, normal) = match &edges {
+                        Some(edges) => edges.clear(&tris, [x, y, z], normal.coords().map(f64::from)),
+                        None => ([x, y, z], normal.coords().map(f64::from)),
+                    };
                     add_spaced(
                         &mut points,
                         SupportPoint {
-                            position: [x as f32, y as f32, z as f32],
-                            normal: normal.coords(),
+                            position: position.map(|v| v as f32),
+                            normal: normal.map(|v| v as f32),
                         },
                         spacing,
                     );
@@ -1705,13 +3570,170 @@ fn sample_contacts_inner(
     Ok(points)
 }
 
+/// Sharp edges a support mark would round off: edges where the faces either
+/// side meet at more than SHARP_EDGE_DEG and at least one faces down past
+/// the overhang angle (a crease in the underside, or the rim of a ledge),
+/// with the overhang faces bucketed in plan so a contact moved off an edge
+/// can find the surface it lands on.
+struct SharpEdges {
+    clearance: f64,
+    cell: f64,
+    edges: Vec<(glam::DVec3, glam::DVec3)>,
+    edge_cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    faces: Vec<(usize, [f64; 3])>,
+    face_cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+/// Faces meeting at more than this read as an edge rather than a curve.
+const SHARP_EDGE_DEG: f64 = 30.0;
+
+impl SharpEdges {
+    fn new(
+        mesh: &IndexedMesh,
+        tris: &[[Vertex; 3]],
+        threshold: f64,
+        clearance: f64,
+        topology: Option<&ContactTopology>,
+    ) -> Self {
+        use glam::DVec3;
+        let cell = clearance.max(0.25) * 2.0;
+        let key = |x: f64, y: f64| ((x / cell).floor() as i64, (y / cell).floor() as i64);
+        let normals: Vec<Option<[f64; 3]>> = tris
+            .iter()
+            .map(|t| compute_normal_from_triangle_vertices(t).ok().map(|n| n.coords().map(f64::from)))
+            .collect();
+        let overhang = |f: usize| normals.get(f).copied().flatten().is_some_and(|n| -n[2] >= threshold);
+        let own;
+        let pairs = match topology {
+            Some(t) => &t.edges,
+            None => {
+                own = face_edges(mesh);
+                &own
+            }
+        };
+        let vertex = |i: u32| DVec3::from_array(mesh.vertices[i as usize].coords().map(f64::from));
+        let sharp = SHARP_EDGE_DEG.to_radians().cos();
+        let mut edges = Vec::new();
+        let mut edge_cells: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
+        for &(u, v, f, g) in pairs {
+            let (Some(a), Some(b)) = (normals.get(f).copied().flatten(), normals.get(g).copied().flatten())
+            else {
+                continue;
+            };
+            if !(overhang(f) || overhang(g)) || DVec3::from_array(a).dot(DVec3::from_array(b)) > sharp {
+                continue;
+            }
+            let (p, q) = (vertex(u), vertex(v));
+            let (lo, hi) = (p.min(q) - DVec3::splat(clearance), p.max(q) + DVec3::splat(clearance));
+            let (k0, k1) = (key(lo.x, lo.y), key(hi.x, hi.y));
+            if (k1.0 - k0.0 + 1) * (k1.1 - k0.1 + 1) > 4096 {
+                continue;
+            }
+            for i in k0.0..=k1.0 {
+                for j in k0.1..=k1.1 {
+                    edge_cells.entry((i, j)).or_default().push(edges.len());
+                }
+            }
+            edges.push((p, q));
+        }
+        let mut faces = Vec::new();
+        let mut face_cells: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
+        for (f, t) in tris.iter().enumerate() {
+            let Some(n) = normals[f].filter(|_| overhang(f)) else {
+                continue;
+            };
+            let (mut x0, mut x1, mut y0, mut y1) =
+                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for v in t {
+                x0 = x0.min(f64::from(v[0]));
+                x1 = x1.max(f64::from(v[0]));
+                y0 = y0.min(f64::from(v[1]));
+                y1 = y1.max(f64::from(v[1]));
+            }
+            let (k0, k1) = (key(x0, y0), key(x1, y1));
+            if (k1.0 - k0.0 + 1) * (k1.1 - k0.1 + 1) > 4096 {
+                continue;
+            }
+            for i in k0.0..=k1.0 {
+                for j in k0.1..=k1.1 {
+                    face_cells.entry((i, j)).or_default().push(faces.len());
+                }
+            }
+            faces.push((f, n));
+        }
+        Self { clearance, cell, edges, edge_cells, faces, face_cells }
+    }
+
+    fn key(&self, x: f64, y: f64) -> (i64, i64) {
+        ((x / self.cell).floor() as i64, (y / self.cell).floor() as i64)
+    }
+
+    /// The nearest sharp-edge point to `p` closer than the clearance, if any.
+    fn nearest(&self, p: glam::DVec3) -> Option<(f64, glam::DVec3)> {
+        let ids = self.edge_cells.get(&self.key(p.x, p.y))?;
+        ids.iter()
+            .map(|&i| {
+                let (a, b) = self.edges[i];
+                let d = b - a;
+                let t = ((p - a).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0);
+                let q = a + d * t;
+                (q.distance(p), q)
+            })
+            .filter(|(d, _)| *d < self.clearance)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// `p` (on a face with normal `n`) moved in plan straight away from the
+    /// nearest sharp edge until it is the clearance away from every edge,
+    /// onto the overhang surface there: the same surface (within the
+    /// clearance in height) and still facing down past the overhang angle.
+    /// It is tried at a quarter, half, three quarters and all of the
+    /// distance still missing, so it moves no further than it must. A point
+    /// no edge is near, or one that cannot get clear on that surface, stays
+    /// where it is.
+    fn clear(&self, tris: &[[Vertex; 3]], p: [f64; 3], n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+        let here = glam::DVec3::from_array(p);
+        let Some((distance, edge)) = self.nearest(here) else {
+            return (p, n);
+        };
+        let away = (here - edge).truncate();
+        if away.length() <= 1e-6 {
+            return (p, n);
+        }
+        let away = away.normalize();
+        let missing = self.clearance - distance;
+        for step in 1..=4 {
+            let xy = here.truncate() + away * (missing * step as f64 / 4.0 + 1e-3);
+            let Some(ids) = self.face_cells.get(&self.key(xy.x, xy.y)) else {
+                continue;
+            };
+            let landed = ids
+                .iter()
+                .filter_map(|&i| {
+                    let (f, normal) = self.faces[i];
+                    height_at(&tris[f], xy.x, xy.y).map(|z| (z, normal))
+                })
+                .filter(|(z, _)| (z - here.z).abs() <= self.clearance)
+                .min_by(|a, b| (a.0 - here.z).abs().total_cmp(&(b.0 - here.z).abs()));
+            if let Some((z, normal)) = landed {
+                let moved = glam::DVec3::new(xy.x, xy.y, z);
+                if self.nearest(moved).is_none() {
+                    return (moved.to_array(), normal);
+                }
+            }
+        }
+        (p, n)
+    }
+}
+
 /// Edges where an overhang face meets a face going down from it (a wall
 /// holding the overhang up), bucketed by `reach`-sized cells for
 /// [`WallEdges::near`]. An edge whose neighbour rises from it is a free rim
 /// and is not a wall.
 struct WallEdges {
     reach: f64,
-    cells: std::collections::HashMap<(i64, i64, i64), Vec<(glam::DVec3, glam::DVec3)>>,
+    /// Only looked up, never iterated: hashed fast ([`LookupHasher`]).
+    cells: std::collections::HashMap<(i64, i64, i64), Vec<(glam::DVec3, glam::DVec3)>, std::hash::BuildHasherDefault<LookupHasher>>,
 }
 
 impl WallEdges {
@@ -1722,7 +3744,7 @@ impl WallEdges {
         topology: Option<&ContactTopology>,
     ) -> Self {
         use glam::DVec3;
-        let mut cells: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
+        let mut cells: std::collections::HashMap<_, Vec<_>, std::hash::BuildHasherDefault<LookupHasher>> = Default::default();
         let mut walls = Self {
             reach,
             cells: Default::default(),
@@ -1731,12 +3753,17 @@ impl WallEdges {
             return walls;
         }
         let vertex = |i: u32| DVec3::from_array(mesh.vertices[i as usize].coords().map(f64::from));
-        let overhang = |f: usize| {
-            let t = mesh.faces[f]
-                .vertices
-                .map(|i| mesh.vertices[i.get() as usize]);
-            compute_normal_from_triangle_vertices(&t).is_ok_and(|n| f64::from(-n[2]) >= threshold)
-        };
+        // Each face's overhang flag once (R327: it was worked out for every
+        // edge, three times per face).
+        let overhangs: Vec<bool> = mesh
+            .faces
+            .iter()
+            .map(|face| {
+                let t = face.vertices.map(|i| mesh.vertices[i.get() as usize]);
+                compute_normal_from_triangle_vertices(&t).is_ok_and(|n| f64::from(-n[2]) >= threshold)
+            })
+            .collect();
+        let overhang = |f: usize| overhangs[f];
         let own;
         let edges = match topology {
             Some(t) => &t.edges,
@@ -1752,10 +3779,7 @@ impl WallEdges {
                 (p.z / reach).floor() as i64,
             )
         };
-        for (&(u, v), faces) in edges {
-            let &[f, g] = faces.as_slice() else {
-                continue;
-            };
+        for &(u, v, f, g) in edges {
             let other = match (overhang(f), overhang(g)) {
                 (true, false) => g,
                 (false, true) => f,
@@ -1772,7 +3796,8 @@ impl WallEdges {
             if vertex(third.get()).z >= a.z.min(b.z) - 1e-4 {
                 continue;
             }
-            // Every cell the segment passes within reach of.
+            // A segment whose reach spans more than 4096 cells is left out,
+            // as it always was.
             let (lo, hi) = (
                 cell(a.min(b) - DVec3::splat(reach)),
                 cell(a.max(b) + DVec3::splat(reach)),
@@ -1780,6 +3805,16 @@ impl WallEdges {
             if (hi.0 - lo.0 + 1) * (hi.1 - lo.1 + 1) * (hi.2 - lo.2 + 1) > 4096 {
                 continue;
             }
+            // Filed in the cells its own bounds touch (a hair wider, for the
+            // rounding of a point on it to its cell); [`WallEdges::near`]
+            // looks in the cells round a point. Filed in every cell within
+            // reach, each wall edge took 27 or more map entries, for every
+            // orient finalist (the maintainer: Auto prepare as fast as
+            // PreForm).
+            let (lo, hi) = (
+                cell(a.min(b) - DVec3::splat(WALL_FILE_SLACK_MM)),
+                cell(a.max(b) + DVec3::splat(WALL_FILE_SLACK_MM)),
+            );
             for i in lo.0..=hi.0 {
                 for j in lo.1..=hi.1 {
                     for k in lo.2..=hi.2 {
@@ -1800,15 +3835,29 @@ impl WallEdges {
             (p.y / self.reach).floor() as i64,
             (p.z / self.reach).floor() as i64,
         );
-        self.cells.get(&key).is_some_and(|segments| {
-            segments.iter().any(|&(a, b)| {
-                let d = b - a;
-                let t = ((p - a).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0);
-                (a + d * t).distance(p) <= self.reach
+        // A segment within reach of `p` has a point within reach of it, in
+        // a cell at most one away from `p`'s on each axis (cells are as
+        // wide as the reach), where the segment is filed.
+        (-1..=1).any(|i| {
+            (-1..=1).any(|j| {
+                (-1..=1).any(|k| {
+                    self.cells.get(&(key.0 + i, key.1 + j, key.2 + k)).is_some_and(|segments| {
+                        segments.iter().any(|&(a, b)| {
+                            let d = b - a;
+                            let t = ((p - a).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0);
+                            (a + d * t).distance(p) <= self.reach
+                        })
+                    })
+                })
             })
         })
     }
 }
+
+/// How much wider (mm) than its own bounds a wall segment is filed
+/// ([`WallEdges::new`]): far more than the rounding of a coordinate divided
+/// by the cell size, which could put a point just over a cell's edge.
+const WALL_FILE_SLACK_MM: f64 = 1e-6;
 
 /// Origin of a model's overhang sampling grid: its XY bounding-box centre,
 /// offset half a step so grid lines do not run along a symmetric part's
@@ -1869,7 +3918,14 @@ fn minimum_persistence_indexed(mesh: &IndexedMesh, neighbours: &[Vec<usize>]) ->
     let n = mesh.vertices.len();
     let z = |i: usize| f64::from(mesh.vertices[i][2]);
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| z(a).total_cmp(&z(b)).then(a.cmp(&b)));
+    // A total order (height, then index), so sorting on several threads gives
+    // the same order (a large mesh's finalists sort a million vertices each).
+    if n >= crate::hollow::PARALLEL_BUILD_MIN {
+        use rayon::prelude::*;
+        order.par_sort_unstable_by(|&a, &b| z(a).total_cmp(&z(b)).then(a.cmp(&b)));
+    } else {
+        order.sort_by(|&a, &b| z(a).total_cmp(&z(b)).then(a.cmp(&b)));
+    }
     let mut rank = vec![0; n];
     for (r, &i) in order.iter().enumerate() {
         rank[i] = r;
@@ -1921,22 +3977,37 @@ fn minimum_persistence_indexed(mesh: &IndexedMesh, neighbours: &[Vec<usize>]) ->
 /// regions narrower than `MIN_OVERHANG_WIDTH_MM`, measured as twice the
 /// region's plan area over its outline length (a strip's width).
 fn narrow_overhang_faces(mesh: &IndexedMesh, threshold: f64) -> Vec<bool> {
-    use std::collections::HashMap;
+    narrow_overhang_faces_within(mesh, threshold, MIN_OVERHANG_WIDTH_MM)
+}
+
+/// [`narrow_overhang_faces`] narrower than `width` mm (the support planner's
+/// modes choose their own).
+pub(crate) fn narrow_overhang_faces_within(mesh: &IndexedMesh, threshold: f64, width: f64) -> Vec<bool> {
+    use rayon::prelude::*;
     let n = mesh.faces.len();
+    let big = n >= crate::hollow::PARALLEL_BUILD_MIN;
     let corners = |f: usize| mesh.faces[f].vertices.map(|i| i.get());
-    let over: Vec<bool> = (0..n)
-        .map(|f| {
-            let t = corners(f).map(|i| mesh.vertices[i as usize]);
-            compute_normal_from_triangle_vertices(&t).is_ok_and(|nm| f64::from(-nm[2]) >= threshold)
-        })
-        .collect();
-    let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let facing = |f: usize| {
+        let t = corners(f).map(|i| mesh.vertices[i as usize]);
+        compute_normal_from_triangle_vertices(&t).is_ok_and(|nm| f64::from(-nm[2]) >= threshold)
+    };
+    let over: Vec<bool> = if big { (0..n).into_par_iter().map(facing).collect() } else { (0..n).map(facing).collect() };
+    // Each overhang face's edges by their ends, sorted: an edge's faces
+    // together, in face order (as a map of lists had them, R-speed: building
+    // that map was most of this on a large mesh, for every orient finalist).
+    let mut edges: Vec<(u32, u32, u32)> = Vec::new();
     for f in (0..n).filter(|&f| over[f]) {
         let [a, b, c] = corners(f);
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            edges.entry((u.min(v), u.max(v))).or_default().push(f);
+            edges.push((u.min(v), u.max(v), f as u32));
         }
     }
+    if big {
+        edges.par_sort_unstable();
+    } else {
+        edges.sort_unstable();
+    }
+    let groups = || edges.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1));
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -1945,9 +4016,9 @@ fn narrow_overhang_faces(mesh: &IndexedMesh, threshold: f64) -> Vec<bool> {
         }
         i
     }
-    for faces in edges.values() {
+    for faces in groups() {
         for pair in faces.windows(2) {
-            let (a, b) = (find(&mut parent, pair[0]), find(&mut parent, pair[1]));
+            let (a, b) = (find(&mut parent, pair[0].2 as usize), find(&mut parent, pair[1].2 as usize));
             if a != b {
                 parent[a.max(b)] = a.min(b);
             }
@@ -1957,27 +4028,27 @@ fn narrow_overhang_faces(mesh: &IndexedMesh, threshold: f64) -> Vec<bool> {
         let v = mesh.vertices[i as usize];
         [f64::from(v[0]), f64::from(v[1])]
     };
-    let mut area: HashMap<usize, f64> = HashMap::new();
-    let mut outline: HashMap<usize, f64> = HashMap::new();
+    // Each region's plan area and outline, by its root face.
+    let mut area = vec![0.0f64; n];
+    let mut outline = vec![0.0f64; n];
     for f in (0..n).filter(|&f| over[f]) {
         let [a, b, c] = corners(f).map(xy);
         let root = find(&mut parent, f);
-        *area.entry(root).or_default() +=
-            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0;
+        area[root] += ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0;
     }
-    for (&(u, v), faces) in &edges {
-        if faces.len() == 1 {
-            let (a, b) = (xy(u), xy(v));
-            let root = find(&mut parent, faces[0]);
-            *outline.entry(root).or_default() += (b[0] - a[0]).hypot(b[1] - a[1]);
+    for faces in groups() {
+        if let [(u, v, f)] = faces {
+            let (a, b) = (xy(*u), xy(*v));
+            let root = find(&mut parent, *f as usize);
+            outline[root] += (b[0] - a[0]).hypot(b[1] - a[1]);
         }
     }
     (0..n)
         .map(|f| {
             over[f] && {
                 let root = find(&mut parent, f);
-                let p = outline.get(&root).copied().unwrap_or(0.0);
-                p > 0.0 && 2.0 * area.get(&root).copied().unwrap_or(0.0) / p < MIN_OVERHANG_WIDTH_MM
+                let p = outline[root];
+                p > 0.0 && 2.0 * area[root] / p < width
             }
         })
         .collect()
@@ -2143,17 +4214,33 @@ pub(crate) fn build_supports_with_tolerance(
 pub(crate) struct ModelIndex {
     tris: Vec<[Vertex; 3]>,
     heights: HeightTree,
-    solid: crate::hollow::Tree,
+    pub(crate) solid: crate::hollow::Tree,
+    /// Supports already checked against these models (R325), by their
+    /// geometry: island passes rebuild most supports unchanged.
+    touches: std::cell::RefCell<std::collections::HashMap<u64, bool>>,
+    /// The strict check ([`model_touches_holding`]) and the islands' contacts
+    /// it lets brush the part as before, by position bits: the support
+    /// planner's, set before each build. `None` (manual supports, the classic
+    /// passes) keeps the reach every contact had before R348: strict, the
+    /// classic completion left 6 more islands on 60 models tilted (74 to 80).
+    islands: std::cell::RefCell<Option<std::collections::HashSet<[u32; 3]>>>,
 }
 
 impl ModelIndex {
     pub(crate) fn new(mesh: &IndexedMesh) -> Result<Self, SupportError> {
         let tris = triangles(mesh)?;
-        let heights = HeightTree::new(&tris);
+        // A big mesh's two trees are built at once (they are independent).
+        let (heights, solid) = if mesh.faces.len() >= crate::hollow::PARALLEL_BUILD_MIN {
+            rayon::join(|| HeightTree::new(&tris), || crate::hollow::Tree::from_mesh(mesh))
+        } else {
+            (HeightTree::new(&tris), crate::hollow::Tree::from_mesh(mesh))
+        };
         Ok(Self {
             tris,
             heights,
-            solid: crate::hollow::Tree::from_mesh(mesh),
+            solid,
+            touches: Default::default(),
+            islands: Default::default(),
         })
     }
 }
@@ -2183,6 +4270,7 @@ pub(crate) fn build_supports_on_plate(
         &index,
         own.as_ref(),
         contacts,
+        &ContactTips::new(),
         settings,
         surface_tolerance,
         plate,
@@ -2190,34 +4278,88 @@ pub(crate) fn build_supports_on_plate(
 }
 
 /// [`build_supports_on_plate`] from indexes already built.
+/// SLEPTIC_PROFILE_ORIENT / SLEPTIC_PROFILE_PLAN: the support builder's
+/// steps, CPU time summed over threads, nanoseconds ([`build_step_report`]).
+static BUILD_STEPS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+const BUILD_STEP_NAMES: [&str; 9] = ["loads", "head", "contacts", "grow", "touching", "branches", "braces", "extras", "raft"];
+
+fn profiling_build() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SLEPTIC_PROFILE_ORIENT").is_some() || std::env::var_os("SLEPTIC_PROFILE_PLAN").is_some()
+    })
+}
+
+/// The builder's step times since the last report, and reset.
+pub(crate) fn build_step_report() -> String {
+    BUILD_STEPS
+        .iter()
+        .zip(BUILD_STEP_NAMES)
+        .map(|(t, name)| format!("{name} {:.2}", t.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Laps of the support builder's steps into [`BUILD_STEPS`].
+struct BuildLaps(Option<std::time::Instant>);
+
+impl BuildLaps {
+    fn new() -> Self {
+        Self(profiling_build().then(std::time::Instant::now))
+    }
+    fn lap(&mut self, step: usize) {
+        if let Some(at) = self.0 {
+            BUILD_STEPS[step].fetch_add(at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.0 = Some(std::time::Instant::now());
+        }
+    }
+}
+
 pub(crate) fn build_supports_indexed(
     index: &ModelIndex,
     own: Option<&ModelIndex>,
     contacts: &[SupportPoint],
+    tips: &ContactTips,
     settings: &SupportSettings,
     surface_tolerance: f64,
     plate: Option<[f64; 2]>,
 ) -> Result<SupportStructure, SupportError> {
+    use glam::DVec3;
     settings.validate().map_err(SupportError::Settings)?;
     let (tris, heights, solid) = (&index.tris, &index.heights, &index.solid);
+    // Which contacts' supports keep the gap from the parts (R349).
+    let islands = index.islands.borrow().clone();
+    let keep_gap = |p: &SupportPoint| keeps_gap(&islands, p);
+    // Tips follow the part's own surface (R348).
+    let refined: Vec<SupportPoint> = contacts.iter().map(|p| on_surface(index, p)).collect();
+    let contacts = &refined[..];
     let floor = if settings.raft {
         settings.raft_thickness_mm
     } else {
         0.0
     };
     let mut result = SupportStructure::default();
+    // Each column's tips' wider bases (TIP_TAPER), added last.
+    let mut extras: Vec<Vec<IndexedMesh>> = Vec::new();
+    let mut laps = BuildLaps::new();
     // Loads come from the supported model's own faces: scanning every model
     // on a filled plate each pass cost more than the part's own supports.
     let loads = match own {
         Some(own) => contact_island_loads(&own.tris, &own.heights, contacts, false),
         None => contact_island_loads(tris, heights, contacts, false),
     };
+    laps.lap(0);
     // Per built column: XY, stands on the plate, shaft bottom / top, diameter.
     let mut shafts: Vec<([f64; 2], bool, f64, f64, f64)> = Vec::new();
     // Contacts with a clear way straight down: built as standard pillars and
     // trees once all are known (R86).
     let mut free = Vec::new();
+    // Contacts no column can reach from the plate (R325).
+    let mut deferred: Vec<usize> = Vec::new();
     for (index, (point, (_, area))) in contacts.iter().zip(&loads).enumerate() {
+        // The contact's own tip (R347); the rest is the part's.
+        let own_tip = contact_settings(settings, tips, point);
+        let settings = &own_tip;
         let mut diameter = column_diameter(settings, *area);
         let [x, y, z] = point.position.map(f64::from);
         if point
@@ -2230,7 +4372,7 @@ pub(crate) fn build_supports_indexed(
         {
             return Err(SupportError::InvalidContact);
         }
-        if let Some(head) = standard::head(
+        let head = standard::head(
             &solid,
             &heights,
             &tris,
@@ -2241,7 +4383,10 @@ pub(crate) fn build_supports_indexed(
             settings,
             floor,
             plate,
-        ) {
+            keep_gap(point),
+        );
+        laps.lap(1);
+        if let Some(head) = head {
             free.push(head);
             continue;
         }
@@ -2251,7 +4396,10 @@ pub(crate) fn build_supports_indexed(
                 lower_surface = Some(lower_surface.map_or(h, |m: f64| m.max(h)));
             }
         });
+        // R325: a support never starts on the part. Over the part, the
+        // contact leans to the plate or branches off another support below.
         if lower_surface.is_some() && surface_tolerance <= 1e-4 {
+            deferred.push(index);
             continue;
         }
         // Mandatory raster contacts may land on the highest model surface
@@ -2275,20 +4423,30 @@ pub(crate) fn build_supports_indexed(
             };
         let fits = |d: f64| {
             let top = z - tip_length - d;
-            top <= shaft_bottom
+            (top <= shaft_bottom
                 || bar_clear(
                     &solid,
                     [x, y, shaft_bottom],
                     [x, y, top],
                     d / 2.0 + COLUMN_GAP_MM,
-                )
+                ))
+                // Its top and the cone's last stretch keep the gap too (R349).
+                && (!keep_gap(point)
+                    || bar_clear(
+                        &solid,
+                        [x, y, top.max(shaft_bottom)],
+                        [x, y, z - tip_length * CONE_SHARE],
+                        d / 2.0 + CROWD_GAP_MM,
+                    ))
         };
         let wanted = diameter;
         let thinnest = settings.min_column_diameter_mm.min(diameter);
         while !fits(diameter) && diameter > thinnest + 1e-9 {
             diameter = (diameter * 0.8).max(thinnest);
         }
-        let straight = fits(diameter);
+        // Its tip goes straight up into the contact (R348).
+        let facing = -f64::from(point.normal[2]) >= MIN_TIP_FACING * f64::from(glam::Vec3::from_array(point.normal).length());
+        let straight = fits(diameter) && facing;
         // A column that would stand on the part (two contact marks) or does
         // not fit straight down leans away from the part instead, as far as
         // the branch angle allows, and drops to the plate where it can: one
@@ -2300,18 +4458,19 @@ pub(crate) fn build_supports_indexed(
                 &heights,
                 &tris,
                 [x, y, z],
+                DVec3::from_array(point.normal.map(f64::from)),
                 &[wanted, thinnest],
                 settings,
                 floor,
                 plate,
-                // A straight column on the part is kept over a leaning one
-                // that would stand on the part all the same.
-                straight,
+                // R325: to the plate only, never onto the part.
+                Onto::Plate,
+                keep_gap(point),
             )
         {
-            result
-                .columns
-                .push(lean_column(&lean, [x, y, z], &solid, settings, floor)?);
+            let (mesh, extra) = lean_column(&lean, [x, y, z], DVec3::from_array(point.normal.map(f64::from)), &solid, settings, floor)?;
+            result.columns.push(mesh);
+            extras.push(extra);
             result.points.push(*point);
             // The leaning part, from the contact to the knee, is a member
             // like a branch: kept within MAX_LEAN_DEG (R91).
@@ -2331,7 +4490,11 @@ pub(crate) fn build_supports_indexed(
             ));
             continue;
         }
-        if surface_tolerance <= 1e-4 && !straight {
+        // R325: over the part, or with a shaft that would run into it, the
+        // contact is held from another support instead (no column stands on
+        // the part, none is fused into it).
+        if lower_surface.is_some() || !straight {
+            deferred.push(index);
             continue;
         }
         // Its base pad narrows the same way beside a part on the plate.
@@ -2354,29 +4517,33 @@ pub(crate) fn build_supports_indexed(
         // Each tip ends where a full tip of its length would (R104); a 45
         // degree shoulder widens it back to the shaft.
         let end = tip_end_radius(settings, tip_length, diameter / 2.0);
+        // The wider base, where it clears (TIP_TAPER): an extra piece added
+        // last. A column with a tip below it too keeps its tips as planned.
+        let built = if lower_surface.is_some() {
+            end
+        } else {
+            built_tip_end(
+                settings,
+                end,
+                f64::INFINITY,
+                DVec3::new(x, y, z),
+                DVec3::new(x, y, z - tip_length),
+                Member::Shoulder { down: DVec3::NEG_Z, radius: diameter / 2.0 },
+                &solid,
+            )
+        };
+        let column_extras = tip_extras(DVec3::new(x, y, z), DVec3::new(x, y, z - tip_length), settings, end, built)?;
         let shoulder = diameter / 2.0 - end;
+        // The shaft's rings end where the tips start; each tip meets the part
+        // at its own width (R346).
         let mut rings = match lower_surface {
             Some(_) => vec![
-                (
-                    column_floor + 0.02 - settings.contact_depth_mm,
-                    settings.tip_contact_diameter_mm / 2.0,
-                ),
                 (column_floor + tip_length, end),
                 (column_floor + tip_length + shoulder, diameter / 2.0),
             ],
-            None => vec![
-                (column_floor, base_radius),
-                (column_floor + base_height, diameter / 2.0),
-            ],
+            None => foot_rings(column_floor, base_radius, column_floor + base_height, diameter / 2.0),
         };
-        rings.extend([
-            (z - tip_length - shoulder, diameter / 2.0),
-            (z - tip_length, end),
-            (
-                z + settings.contact_depth_mm,
-                settings.tip_contact_diameter_mm / 2.0,
-            ),
-        ]);
+        rings.extend([(z - tip_length - shoulder, diameter / 2.0), (z - tip_length, end)]);
         // Short columns have no room for both shoulders: keep the rings in
         // order (a ring at or below the one before it is dropped).
         let mut ordered: Vec<(f64, f64)> = Vec::with_capacity(rings.len());
@@ -2385,7 +4552,29 @@ pub(crate) fn build_supports_indexed(
                 ordered.push(ring);
             }
         }
+        if ordered.len() < 2 {
+            let top = ordered.last().map_or(z - tip_length, |r| r.0);
+            ordered = vec![(top - 0.01, end), (top, end)];
+        }
         let rings = ordered;
+        let mut pieces = vec![contact_tip(
+            DVec3::new(x, y, z),
+            DVec3::from_array(point.normal.map(f64::from)),
+            DVec3::new(x, y, z - tip_length),
+            end,
+            settings,
+            Some(solid),
+        )?];
+        if let Some(h) = lower_surface {
+            pieces.push(contact_tip(
+                DVec3::new(x, y, h),
+                normal_at(tris, heights, x, y, h),
+                DVec3::new(x, y, column_floor + tip_length),
+                end,
+                settings,
+                Some(solid),
+            )?);
+        }
         let vertices = rings
             .iter()
             .flat_map(|(height, radius)| {
@@ -2399,7 +4588,12 @@ pub(crate) fn build_supports_indexed(
                 })
             })
             .collect();
-        result.columns.push(closed_rings(vertices, ROUND_SIDES)?);
+        // The shaft first: its lowest ring is the foot the raft is laid under.
+        pieces.insert(0, closed_rings(vertices, ROUND_SIDES)?);
+        result
+            .columns
+            .push(merge_meshes(pieces.iter()).ok_or(SupportError::UnrepresentableGeometry)?);
+        extras.push(column_extras);
         result.points.push(*point);
         shafts.push((
             [x, y],
@@ -2410,23 +4604,80 @@ pub(crate) fn build_supports_indexed(
         ));
     }
     // One contact per column first, then the other contacts of the trees.
-    let mut shared = Vec::new();
+    // Per column, the contacts it holds besides its leading one (a tree's).
+    laps.lap(2);
+    let mut held: Vec<Vec<SupportPoint>> = vec![Vec::new(); result.columns.len()];
     for built in standard::grow(&free, &solid, settings, floor)? {
         result.columns.push(built.mesh);
+        extras.push(built.extras);
         result.points.push(contacts[built.contacts[0]]);
-        shared.extend(built.contacts[1..].iter().map(|&i| contacts[i]));
+        held.push(built.contacts[1..].iter().map(|&i| contacts[i]).collect());
         let (xy, lo, hi, diameter) = built.shaft;
         shafts.push((xy, true, lo, hi, diameter));
         result.paths.extend(built.paths);
     }
-    result.points.extend(shared);
+    // R325: a contact over the part, or with no clear way down, branches off
+    // the nearest support standing on the plate.
+    let mut waiting: Vec<SupportPoint> = deferred.iter().map(|&i| contacts[i]).collect();
+    // R325: a support touches the models only at its own contacts. Any other
+    // that would (a shaft run into a part, a foot on one) is dropped, and the
+    // contacts it held branch off another support instead where they can.
+    laps.lap(3);
+    let touching: std::collections::BTreeSet<usize> =
+        touching_cached(index, &result.columns, contacts, settings);
+    laps.lap(4);
+    for &i in touching.iter().rev() {
+        result.columns.remove(i);
+        extras.remove(i);
+        waiting.push(result.points.remove(i));
+        waiting.extend(held.remove(i));
+        shafts.remove(i);
+    }
+    for point in waiting {
+        if let Some((mesh, path, extra)) = branch_to_support(&point, &shafts, &solid, &contact_settings(settings, tips, &point), keep_gap(&point))?
+            && model_touches_holding(std::slice::from_ref(&mesh), contacts, index.islands.borrow().as_ref(), solid, settings).is_empty()
+        {
+            result.columns.push(mesh);
+            extras.push(extra);
+            result.points.push(point);
+            held.push(Vec::new());
+            result.paths.push(path);
+            // Not a shaft of its own: nothing braces to a branch.
+            shafts.push(([f64::NAN; 2], false, 0.0, 0.0, 0.0));
+        }
+    }
+    result.points.extend(held.into_iter().flatten());
+    laps.lap(5);
     // Tall pillars and trunks are braced into one network (R84).
+    let before = result.columns.len();
     brace_columns(&mut result, &shafts, &solid, settings, floor, plate)?;
+    let braces = result.columns.split_off(before);
+    let bad = touching_cached(index, &braces, contacts, settings);
+    result.columns.extend(braces.into_iter().enumerate().filter(|(i, _)| !bad.contains(i)).map(|(_, m)| m));
+    laps.lap(6);
+    // The tips' wider bases (TIP_TAPER), last: each piece joins its column
+    // only where it passes the touching check the columns did, so every
+    // support, contact and branch is exactly as planned with or without
+    // them.
+    let pieces: Vec<(usize, IndexedMesh)> =
+        extras.into_iter().enumerate().flat_map(|(i, e)| e.into_iter().map(move |m| (i, m))).collect();
+    if !pieces.is_empty() {
+        let meshes: Vec<IndexedMesh> = pieces.iter().map(|(_, m)| m.clone()).collect();
+        let refused: std::collections::BTreeSet<usize> =
+            model_touches_holding(&meshes, contacts, islands.as_ref(), solid, settings).into_iter().map(|(k, _)| k).collect();
+        for (k, (i, piece)) in pieces.into_iter().enumerate() {
+            if !refused.contains(&k) {
+                result.columns[i] = merge_meshes([&result.columns[i], &piece].into_iter()).ok_or(SupportError::UnrepresentableGeometry)?;
+            }
+        }
+    }
+    laps.lap(7);
     let feet = raft_feet(&result.columns, floor);
     result.raft_target_mm2 = raft_target_area(&own.unwrap_or(index).tris);
     if settings.raft && !feet.is_empty() {
         result.raft = Some(make_raft(&feet, settings, None, result.raft_target_mm2)?);
     }
+    laps.lap(8);
     Ok(result)
 }
 
@@ -2569,24 +4820,12 @@ fn companion(
             continue;
         }
         let mut parts = vec![result.columns[index].clone()];
-        let rings = [(floor, base), (foot_top, radius), (top, radius)];
-        let vertices = rings
-            .iter()
-            .flat_map(|&(z, r)| {
-                (0..ROUND_SIDES).map(move |i| {
-                    let a = f64::from(i) * std::f64::consts::TAU / f64::from(ROUND_SIDES);
-                    Vertex::new([
-                        (cx + r * a.cos()) as f32,
-                        (cy + r * a.sin()) as f32,
-                        z as f32,
-                    ])
-                })
-            })
-            .collect();
-        parts.push(closed_rings(vertices, ROUND_SIDES)?);
         let rod_radius = (radius * 0.6).max(0.25);
         let mut z = lo + 1.0;
         let mut out = true;
+        // The highest place a brace meets the companion: it ends there
+        // (R326: it ran on above its last brace, holding nothing).
+        let mut highest = f64::NEG_INFINITY;
         while z + gap <= top {
             let (p, q) = if out {
                 ([x, y], [cx, cy])
@@ -2596,9 +4835,28 @@ fn companion(
             let (from, to) = ([p[0], p[1], z], [q[0], q[1], z + gap]);
             if bar_clear(solid, from, to, rod_radius + COLUMN_GAP_MM) {
                 parts.push(rod(from, to, rod_radius)?);
+                highest = highest.max(if out { z + gap } else { z });
             }
             z += gap;
             out = !out;
+        }
+        if highest.is_finite() {
+            let mut rings = foot_rings(floor, base, foot_top, radius);
+            rings.push((highest + rod_radius, radius));
+            let vertices = rings
+                .iter()
+                .flat_map(|&(z, r)| {
+                    (0..ROUND_SIDES).map(move |i| {
+                        let a = f64::from(i) * std::f64::consts::TAU / f64::from(ROUND_SIDES);
+                        Vertex::new([
+                            (cx + r * a.cos()) as f32,
+                            (cy + r * a.sin()) as f32,
+                            z as f32,
+                        ])
+                    })
+                })
+                .collect();
+            parts.push(closed_rings(vertices, ROUND_SIDES)?);
         }
         // A companion with no brace to its shaft steadies nothing: left out
         // (wide feet push it too far away for a short shaft, R89).
@@ -2614,7 +4872,7 @@ fn companion(
 }
 
 /// A closed six-sided rod between two points (axis to axis).
-fn rod(from: [f64; 3], to: [f64; 3], radius: f64) -> Result<IndexedMesh, SupportError> {
+pub(crate) fn rod(from: [f64; 3], to: [f64; 3], radius: f64) -> Result<IndexedMesh, SupportError> {
     let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let sides = sides_for(radius);
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -2714,6 +4972,365 @@ pub(crate) fn sides_for(radius: f64) -> u32 {
 pub(crate) const TIP_SHARE: f64 = 0.45;
 
 /// The tip length for a contact `height` mm over what its column stands on.
+/// Where support `columns` touch the models other than with their contact
+/// tips (R325): along a tip (within a tip length of its contact) a support
+/// may be in a part at most the contact depth (plus the rim of a leaning
+/// tip); anywhere else it may not be in one at all. Every edge of every column is sampled (every 0.5 mm, every
+/// 0.2 mm near a contact); samples near a part's surface, and every corner,
+/// are tested. Returns (column index, the point) for each column touching.
+#[cfg(test)]
+pub(crate) fn model_touches(
+    columns: &[IndexedMesh],
+    contacts: &[SupportPoint],
+    solid: &crate::hollow::Tree,
+    settings: &SupportSettings,
+) -> Vec<(usize, [f64; 3])> {
+    model_touches_holding(columns, contacts, None, solid, settings)
+}
+
+/// Which `columns` reach into the models where they may not. Strict (with
+/// `islands` given): only a tip's own end, as deep as its contact depth, and
+/// near the tips of the contacts in `islands` (by position bits) the reach
+/// every contact had before R348: the contact depth plus its tip's radius
+/// times sin 45 degrees, anywhere within a tip's length of them. Without
+/// `islands`, every contact has that reach ([`model_touches`]). The last resort for islands left after a strict build: an island
+/// left unheld prints as loose flakes, worse than a support brushing the
+/// part. On an assembly whose bodies leave gaps under a tip's width
+/// (Jaw_Assm tilted) the strict check alone left 22 more islands, and the
+/// contact depth alone as this reach 19 to 25 more in every mode. Everywhere
+/// else the strict rule holds.
+pub(crate) fn model_touches_holding(
+    columns: &[IndexedMesh],
+    contacts: &[SupportPoint],
+    islands: Option<&std::collections::HashSet<[u32; 3]>>,
+    solid: &crate::hollow::Tree,
+    settings: &SupportSettings,
+) -> Vec<(usize, [f64; 3])> {
+    use glam::DVec3;
+    // Each contact's tip end: where it is and the way out of the part.
+    let ends: Vec<(DVec3, DVec3)> = contacts
+        .iter()
+        .map(|c| {
+            (
+                DVec3::from_array(c.position.map(f64::from)),
+                DVec3::from_array(c.normal.map(f64::from)).normalize_or(DVec3::NEG_Z),
+            )
+        })
+        .collect();
+    let radius = settings.tip_contact_diameter_mm / 2.0;
+    let depth = settings.contact_depth_mm;
+    // Near a tip edges are sampled finer.
+    let tip_zone = settings.tip_length_mm + radius + depth;
+    // A tip's own end: within its width of its axis, as deep as it may
+    // follow a curve ([`contact_tip`]). Anywhere else a support may not
+    // reach into a part (R348: within a tip's length of a contact the
+    // contact depth plus a lean were allowed everywhere, and the nubs and
+    // cones of contacts beside a wall, over a face just below or on a curve
+    // reached up to 0.3 mm into the part, 102 columns on 60 models tilted).
+    // It reaches this far from the contact at most.
+    let own_reach = (depth + CONFORM_REACH_MM + 0.05).max(CONFORM_REACH_MM + 0.05).hypot(radius + 0.05);
+    let held: Vec<DVec3> = contacts
+        .iter()
+        .filter(|c| islands.is_none_or(|set| set.contains(&c.position.map(f32::to_bits))))
+        .map(|c| DVec3::from_array(c.position.map(f64::from)))
+        .collect();
+    let lean = radius * std::f64::consts::FRAC_1_SQRT_2;
+    // Strict, a support keeps a gap from the parts away from its tips' cones
+    // (R349, the maintainer: columns merged into the part in the sliced view;
+    // 80 columns on 60 models tilted passed within 0.2 mm of it, 15 of them
+    // touching, light bleeding the rest together): a cone comes down to the
+    // part only on its way to its own contact, its first 70% of a tip's
+    // length from it.
+    let cone_reach = settings.tip_length_mm * CONE_SHARE;
+    // Every point a column's check tests lies within the column's bounds
+    // (its corners, and points between two of them), so a contact farther
+    // from those bounds than the reach of every test below answers none of
+    // them: each column is tested against the contacts near it only, with
+    // exactly the same tests (the maintainer: Auto prepare twice as fast,
+    // the same result; scanning every contact for every sample was a sixth
+    // of auto orient's time on a detailed figure).
+    let reach_all = tip_zone.max(cone_reach).max(own_reach) + 1e-6;
+    // R327: columns are checked in parallel (they are independent); one at
+    // a time this check was most of every island pass's rebuild.
+    use rayon::prelude::*;
+    let check = |column: &IndexedMesh| -> Option<DVec3> {
+        let (mut lo, mut hi) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+        for v in &column.vertices {
+            let q = DVec3::from_array(v.coords().map(f64::from));
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        let around = |c: DVec3, reach: f64| c.cmpge(lo - reach).all() && c.cmple(hi + reach).all();
+        let ends: Vec<(DVec3, DVec3)> = ends.iter().filter(|(c, _)| around(*c, reach_all)).copied().collect();
+        let held: Vec<DVec3> = held.iter().filter(|c| around(**c, tip_zone + 1e-6)).copied().collect();
+        let near_tip = |q: DVec3| ends.iter().any(|(c, _)| (*c - q).length() <= tip_zone);
+        let in_own_end = |q: DVec3| {
+            ends.iter().any(|(c, n)| {
+                let along = (q - *c).dot(*n);
+                let across = ((q - *c) - *n * along).length();
+                across <= radius + 0.05 && along >= -(depth + CONFORM_REACH_MM + 0.05) && along <= CONFORM_REACH_MM + 0.05
+            })
+        };
+        let near_island = |q: DVec3| held.iter().any(|c| (*c - q).length() <= tip_zone);
+        let near_a_cone = |q: DVec3| ends.iter().any(|(c, _)| (*c - q).length() <= cone_reach);
+        let too_deep = |q: DVec3, corner: bool| {
+            if !corner && !solid.near(q, 0.6) {
+                return false;
+            }
+            // Whether `q` is in a part, found once (it was found twice for a
+            // point the gap rule tried).
+            let inside = std::cell::OnceCell::new();
+            let in_part = || *inside.get_or_init(|| solid.inside(q));
+            // It crowds the part.
+            if islands.is_some() && !near_a_cone(q) && !near_island(q) && solid.near(q, CROWD_GAP_MM) && !in_part() {
+                return true;
+            }
+            let allowed = if near_island(q) {
+                depth + lean + TOUCH_SLACK_MM
+            } else if in_own_end(q) {
+                depth + TOUCH_SLACK_MM
+            } else {
+                TOUCH_SLACK_MM
+            };
+            // In a part (rare: tested first), deeper than allowed.
+            in_part() && !solid.near(q, allowed)
+        };
+        let corner = |i: u32| DVec3::from_array(column.vertices[i as usize].coords().map(f64::from));
+        // Whether any of `points` could be near a part: one query for a
+        // bounding sphere round them (most of a support is far from any).
+        let reachable = |points: &mut dyn Iterator<Item = DVec3>| {
+            let points: Vec<DVec3> = points.collect();
+            let centre = points.iter().copied().sum::<DVec3>() / points.len().max(1) as f64;
+            let radius = points.iter().map(|p| (*p - centre).length()).fold(0.0, f64::max);
+            solid.near(centre, radius + 0.6)
+        };
+        let mut edges = std::collections::BTreeSet::new();
+        for chunk in column.faces.chunks(64) {
+            if !reachable(&mut chunk.iter().flat_map(|f| f.vertices.map(u32::from)).map(corner)) {
+                continue;
+            }
+            for face in chunk {
+                let v = face.vertices.map(u32::from);
+                for k in 0..3 {
+                    let (a, b) = (v[k], v[(k + 1) % 3]);
+                    edges.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+        let corners: Vec<u32> = (0..column.vertices.len() as u32)
+            .collect::<Vec<_>>()
+            .chunks(64)
+            .filter(|chunk| reachable(&mut chunk.iter().map(|&i| corner(i))))
+            .flatten()
+            .copied()
+            .collect();
+        // An edge is halved until it is short; a piece nowhere near a part
+        // is skipped whole, so long shafts cost a few queries, not one per
+        // half millimetre (R325: checking every sample quadrupled support
+        // time on a 500-contact part).
+        fn scan(a: DVec3, b: DVec3, step: f64, near: &dyn Fn(DVec3, f64) -> bool, deep: &dyn Fn(DVec3) -> Option<DVec3>) -> Option<DVec3> {
+            let half = (b - a).length() / 2.0;
+            let mid = (a + b) / 2.0;
+            // A sample is tested as it is: `deep` asks first whether it is
+            // within 0.6 mm of a part, which the reach below (more than 0.6)
+            // only repeated (the same answer with one query fewer per sample,
+            // of the two most of this check's time).
+            if half * 2.0 <= step {
+                return deep(mid);
+            }
+            if !near(mid, half + 0.6) {
+                return None;
+            }
+            scan(a, mid, step, near, deep).or_else(|| scan(mid, b, step, near, deep))
+        }
+        let near = |q: DVec3, r: f64| solid.near(q, r);
+        let deep = |q: DVec3| too_deep(q, false).then_some(q);
+        // Corners near a part, each edge longer than a step between them,
+        // and one corner tested outright (a support wholly inside a part is
+        // near no surface at all).
+        let found = column
+            .vertices
+            .first()
+            .map(|_| corner(0))
+            .filter(|&q| too_deep(q, true))
+            .or_else(|| corners.iter().map(|&i| corner(i)).find(|&q| too_deep(q, false)))
+            .or_else(|| {
+                edges.into_iter().find_map(|(a, b)| {
+                    let (a, b) = (corner(a), corner(b));
+                    let step = if near_tip(a) || near_tip(b) { 0.2 } else { 0.5 };
+                    if (b - a).length() <= step {
+                        return None;
+                    }
+                    scan(a, b, step, &near, &deep)
+                })
+            });
+        found
+    };
+    columns
+        .par_iter()
+        .enumerate()
+        .filter_map(|(index, column)| check(column).map(|q| (index, q.to_array())))
+        .collect()
+}
+
+/// [`model_touches`] for `columns`, each looked up first by its geometry in
+/// `cache` (R325: island passes rebuild most supports unchanged).
+fn touching_cached(
+    index: &ModelIndex,
+    columns: &[IndexedMesh],
+    contacts: &[SupportPoint],
+    settings: &SupportSettings,
+) -> std::collections::BTreeSet<usize> {
+    use std::hash::{Hash, Hasher};
+    let cache = &index.touches;
+    let islands = index.islands.borrow();
+    // The check's mode, and an island's contact near a column, change what
+    // it may touch.
+    let reach = settings.tip_length_mm + settings.tip_contact_diameter_mm + settings.contact_depth_mm;
+    let held: Vec<[f32; 3]> = contacts
+        .iter()
+        .filter(|c| islands.as_ref().is_some_and(|set| set.contains(&c.position.map(f32::to_bits))))
+        .map(|c| c.position)
+        .collect();
+    let key = |m: &IndexedMesh| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in &m.vertices {
+            v.coords().map(f32::to_bits).hash(&mut h);
+            for a in 0..3 {
+                lo[a] = lo[a].min(v[a]);
+                hi[a] = hi[a].max(v[a]);
+            }
+        }
+        m.faces.len().hash(&mut h);
+        let near = held
+            .iter()
+            .any(|c| (0..3).all(|a| f64::from(c[a]) >= f64::from(lo[a]) - reach && f64::from(c[a]) <= f64::from(hi[a]) + reach));
+        near.hash(&mut h);
+        islands.is_some().hash(&mut h);
+        h.finish()
+    };
+    let keys: Vec<u64> = columns.iter().map(key).collect();
+    let unknown: Vec<usize> = (0..columns.len()).filter(|&i| !cache.borrow().contains_key(&keys[i])).collect();
+    let checked: Vec<IndexedMesh> = unknown.iter().map(|&i| columns[i].clone()).collect();
+    let found: std::collections::BTreeSet<usize> = model_touches_holding(&checked, contacts, islands.as_ref(), &index.solid, settings)
+        .into_iter()
+        .map(|(i, _)| unknown[i])
+        .collect();
+    let mut cache = cache.borrow_mut();
+    for &i in &unknown {
+        cache.insert(keys[i], found.contains(&i));
+    }
+    (0..columns.len()).filter(|&i| cache.get(&keys[i]).copied().unwrap_or(false)).collect()
+}
+
+/// How far (mm) inside a model a support sample may be before it counts as
+/// touching it: rounding of faceted parts and rings, not a real overlap.
+pub(crate) const TOUCH_SLACK_MM: f64 = 0.03;
+
+/// A branch holding `point` from the nearest support standing on the plate
+/// (R325: a contact over the part, or with no clear way down, is never
+/// held by a column standing on the part). A tip straight down, a ball, and
+/// a limb at no more than the branch angle down into that support's shaft,
+/// all clear of the models; `None` when no shaft is in reach.
+pub(crate) fn branch_to_support(
+    point: &SupportPoint,
+    shafts: &[([f64; 2], bool, f64, f64, f64)],
+    solid: &crate::hollow::Tree,
+    settings: &SupportSettings,
+    keep_gap: bool,
+) -> Result<Option<(IndexedMesh, BranchPath, Vec<IndexedMesh>)>, SupportError> {
+    use glam::DVec3;
+    const REACH_MM: f64 = 30.0;
+    if !branch_start_clear(point, solid, settings, keep_gap) {
+        return Ok(None);
+    }
+    let p = DVec3::from_array(point.position.map(f64::from));
+    let tip_length = settings.tip_length_mm;
+    let joint = p - DVec3::Z * tip_length;
+    let limb = (settings.shaft_diameter_mm * 0.7).max(settings.tip_contact_diameter_mm * 1.5) / 2.0;
+    let end = tip_end_radius(settings, tip_length, limb);
+    let tan = settings.branch_angle_deg.min(MAX_LEAN_DEG).to_radians().tan();
+    let mut order: Vec<(f64, usize)> = shafts
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.1 && s.0[0].is_finite())
+        .map(|(i, s)| ((s.0[0] - joint.x).hypot(s.0[1] - joint.y), i))
+        .filter(|&(d, _)| d > 1e-6 && d <= REACH_MM)
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (distance, i) in order {
+        let ([x, y], _, bottom, top, diameter) = shafts[i];
+        // Into the shaft's axis, at the branch angle.
+        let z = joint.z - distance / tan;
+        if z > top || z < bottom + diameter {
+            continue;
+        }
+        let target = DVec3::new(x, y, z);
+        // Clear up to the shaft's skin; inside it the limb is fused.
+        let skin = target + (joint - target).with_z(0.0).normalize_or_zero() * (diameter / 2.0);
+        let skin = DVec3::new(skin.x, skin.y, z + (joint.z - z) * (diameter / 2.0) / distance);
+        if !bar_clear(solid, joint.to_array(), skin.to_array(), limb + COLUMN_GAP_MM) {
+            continue;
+        }
+        // Built with the wider base where it clears (TIP_TAPER): the ball
+        // takes the wider, and the limb narrows away from it.
+        let tip = contact_tip(p, DVec3::from_array(point.normal.map(f64::from)), joint, end, settings, Some(solid))?;
+        let knot = ball(joint.to_array(), limb)?;
+        let arm = standard::tube(joint, limb, target, limb)?;
+        let mesh = merge_meshes([&tip, &knot, &arm].into_iter()).ok_or(SupportError::UnrepresentableGeometry)?;
+        // The wider base, where it clears (TIP_TAPER): added last by the caller.
+        let built = built_tip_end(settings, end, f64::INFINITY, p, joint, Member::Bar { to: skin, radius: limb }, solid);
+        let extra = tip_extras(p, joint, settings, end, built)?;
+        let (dx, dy, dz) = (target.x - joint.x, target.y - joint.y, target.z - joint.z);
+        return Ok(Some((
+            mesh,
+            BranchPath {
+                length_mm: (dx * dx + dy * dy + dz * dz).sqrt(),
+                rise_mm: dz.abs(),
+                inclination_deg: dx.hypot(dy).atan2(dz.abs()).to_degrees(),
+            },
+            extra,
+        )));
+    }
+    Ok(None)
+}
+
+/// Whether a branch off another support could start at `point`: its tip
+/// goes straight down from the contact to a joint and keeps clear of the
+/// part except where it holds it (as [`branch_to_support`] builds it), so
+/// the part right below the contact rules a branch out.
+fn branch_start_clear(point: &SupportPoint, solid: &crate::hollow::Tree, settings: &SupportSettings, keep_gap: bool) -> bool {
+    use glam::DVec3;
+    let p = DVec3::from_array(point.position.map(f64::from));
+    let n = DVec3::from_array(point.normal.map(f64::from)).normalize_or_zero();
+    // Its tip goes straight down: not on a surface facing more sideways
+    // than that allows (R348).
+    if -n.z < MIN_TIP_FACING {
+        return false;
+    }
+    let tip_length = settings.tip_length_mm;
+    let joint = p - DVec3::Z * tip_length;
+    let limb = (settings.shaft_diameter_mm * 0.7).max(settings.tip_contact_diameter_mm * 1.5) / 2.0;
+    let end = tip_end_radius(settings, tip_length, limb);
+    let away = (-n.z).max(0.2);
+    let r = settings.tip_contact_diameter_mm / 2.0;
+    let mut s = tip_length * 0.5;
+    while s <= tip_length + 1e-9 {
+        // Past the cone's first 70%, the gap (R349).
+        let check = if keep_gap && s >= tip_length * CONE_SHARE {
+            r + (end - r).max(0.0) * s / tip_length + CROWD_GAP_MM
+        } else {
+            (0.9 * s * away).min(end + COLUMN_GAP_MM)
+        };
+        if solid.near(p - DVec3::Z * s, check) {
+            return false;
+        }
+        s += 0.1;
+    }
+    !solid.near(joint, limb.max(end) + COLUMN_GAP_MM)
+}
+
 pub(crate) fn tip_length_above(settings: &SupportSettings, height: f64) -> f64 {
     settings.tip_length_mm.min(height * TIP_SHARE).max(0.0)
 }
@@ -2729,34 +5346,451 @@ pub(crate) fn tip_end_radius(settings: &SupportSettings, length: f64, neck: f64)
     (contact + (neck - contact).max(0.0) * share).max(contact)
 }
 
-pub(crate) const MAX_LEAN_DEG: f64 = 45.0;
-
-/// The vertical lip (mm) under a raft's bevelled edge.
-const RAFT_LIP_MM: f64 = 0.2;
-
-/// Standard resin-slicer raft: a chamfered slab following the outline of the
-/// column bases (their convex hull grown by `margin`, with rounded corners),
-/// not the bounding rectangle of every support on the plate.
-fn footprint_raft(
-    points: &[SupportPoint],
-    margin: f64,
-    foot_radius: f64,
-    thickness: f64,
-    plate: Option<[f64; 2]>,
-) -> Result<IndexedMesh, SupportError> {
-    bevelled_slab(points, margin, foot_radius, thickness, plate, 96)
+/// What a tip's base meets below it, from its joint: a 45 degree shoulder
+/// narrowing to `radius` along `down` (a column), or a bar narrowing to
+/// `radius` at `to` (a branch or an arm).
+#[derive(Clone, Copy)]
+pub(crate) enum Member {
+    Shoulder { down: glam::DVec3, radius: f64 },
+    Bar { to: glam::DVec3, radius: f64 },
 }
 
-/// A slab around `points` (their convex hull grown by `margin`) with the
-/// solid raft's bevelled edge, its outline in `SIDES` steps.
-#[allow(non_snake_case)]
-fn bevelled_slab(
+/// The base radius a tip is built with (the maintainer: tips should come to
+/// a point): `planned`, every check's width, widened to `TIP_TAPER` contacts
+/// (a tip cut short widens in proportion, never past `cap`) where the wider
+/// cone past its first `CONE_SHARE`, its ball and the first stretch of the
+/// member under it keep their gaps from the parts ([`CROWD_GAP_MM`] along
+/// the cone, [`COLUMN_GAP_MM`] beyond). Planning never sees the wider base:
+/// widened while planning, near walls it pushed supports onto the part and
+/// dropped contacts (benchmark: 32 to 66 columns on a part, 5 more islands).
+pub(crate) fn built_tip_end(
+    settings: &SupportSettings,
+    planned: f64,
+    cap: f64,
+    contact: glam::DVec3,
+    joint: glam::DVec3,
+    member: Member,
+    solid: &crate::hollow::Tree,
+) -> f64 {
+    // Orient only measures each finalist's supports (footprint, branch
+    // lengths, contact areas), none of which a tip's base changes: it builds
+    // them as planned and skips the clearance checks.
+    if COARSE.with(std::cell::Cell::get) {
+        return planned;
+    }
+    let r = settings.tip_contact_diameter_mm / 2.0;
+    let length = (joint - contact).length();
+    let share = (length / settings.tip_length_mm.max(1e-6)).clamp(0.0, 1.0);
+    let wide = (r + (TIP_TAPER * r - r) * share).min(cap);
+    if !(wide > planned + 1e-6) {
+        return planned;
+    }
+    let cone_clear = [CONE_SHARE, 0.8, 0.9, 1.0].into_iter().all(|t| {
+        !solid.near(contact + (joint - contact) * t, r + (wide - r) * t + CROWD_GAP_MM)
+    });
+    let member_clear = match member {
+        Member::Shoulder { down, radius } => [0.0, 0.5, 1.0].into_iter().all(|t| {
+            let reach = (wide - radius).max(0.0);
+            !solid.near(joint + down * reach * t, wide - reach * t + COLUMN_GAP_MM)
+        }),
+        Member::Bar { to, radius } => [0.0, 0.25, 0.5, 0.75].into_iter().all(|t| {
+            !solid.near(joint + (to - joint) * t, wide + (radius - wide) * t + COLUMN_GAP_MM)
+        }),
+    };
+    if cone_clear && member_clear { wide } else { planned }
+}
+
+/// The extra piece that gives a tip its wider base (`built`, from
+/// [`built_tip_end`]): a flare from [`CONE_SHARE`] of the way from the
+/// contact `point` to the `joint`, just inside the planned cone there, out to
+/// `built` at the joint, and a ball of that width at the joint. The support
+/// itself is built exactly as planned and every decision about it (which
+/// supports touch a part, which contacts branch elsewhere or stand on the
+/// part) is made on that; the piece is added last, only where it passes the
+/// same touching check ([`build_supports_indexed`]). Widening the cone
+/// itself changed what was sliced at the contact (5 more islands on the
+/// benchmark), and widening the built support changed which supports that
+/// check dropped (4 more columns on a part). Empty when the tip keeps its
+/// planned width.
+pub(crate) fn tip_extras(
+    point: glam::DVec3,
+    joint: glam::DVec3,
+    settings: &SupportSettings,
+    planned: f64,
+    built: f64,
+) -> Result<Vec<IndexedMesh>, SupportError> {
+    if !(built > planned + 1e-6) {
+        return Ok(Vec::new());
+    }
+    let r = settings.tip_contact_diameter_mm / 2.0;
+    let mid = point + (joint - point) * CONE_SHARE;
+    let inside = (r + (planned - r).max(0.0) * CONE_SHARE) * 0.98;
+    let flare = standard::tube(mid, inside, joint, built)?;
+    let knot = ball(joint.to_array(), built)?;
+    Ok(vec![merge_meshes([&flare, &knot].into_iter()).ok_or(SupportError::UnrepresentableGeometry)?])
+}
+
+/// The least a tip's base may be against its contact, in diameters: every
+/// tip narrows to at most half its base, so it comes to a point (the
+/// maintainer: heavy parts' 0.8 mm tips sat on 1.2 mm branches, ended nearly
+/// as wide as the branch and did not come to a point). The contact keeps its
+/// width and hold. Only the tip's base widens, and only when the support is
+/// built, where it clears the parts ([`built_tip_end`]): the branch, arm or
+/// column under it keeps its own width and meets the wider base with a taper
+/// (a first version widened whole columns, and a small part's supports used
+/// as much resin as a large part's).
+pub(crate) const TIP_TAPER: f64 = 2.0;
+
+/// The least a tip's axis may face its surface (the cosine of the angle
+/// between them), 81 degrees off the normal, in every builder: a tip running
+/// nearly along its surface lies on the part. A 60 degree limit was tried
+/// (R348) and measured: on 60 models it held 97 fewer contacts and left 2,035
+/// columns clipping the part against 2,062 (`support_clipping`), so steep
+/// tips were not what clipped.
+pub(crate) const MIN_TIP_FACING: f64 = 0.15;
+
+
+/// The tip from `from` (radius `end`) to the contact at `point`, meeting the
+/// part at exactly the tip's diameter (R346). Its last stretch is a nub of the
+/// tip's own width along the surface's outward `normal`, from the contact
+/// depth inside the part to clear of it, and the cone widens only past that.
+/// A cone sunk into the part along its own axis crossed the surface wider
+/// than the tip, and wider still where the axis met the surface at a slant
+/// (an oval up to 1 / cos of the slant long): the mark was larger than the
+/// tip chosen, and a contact stronger than planned can tear the part before
+/// the support breaks off.
+pub(crate) fn contact_tip(
+    point: glam::DVec3,
+    normal: glam::DVec3,
+    from: glam::DVec3,
+    end: f64,
+    settings: &SupportSettings,
+    surface: Option<&crate::hollow::Tree>,
+) -> Result<IndexedMesh, SupportError> {
+    use glam::DVec3;
+    let r = settings.tip_contact_diameter_mm / 2.0;
+    let n = if normal.length_squared() > 1e-12 {
+        normal.normalize()
+    } else {
+        (from - point).normalize_or(DVec3::NEG_Z)
+    };
+    // The cone makes the contact (R349, the maintainer: a nub of the tip's
+    // width standing out of the part along its normal, the cone meeting it at
+    // an angle, was the support's weakest section above the surface; the
+    // support broke at that kink and left the nub on the part). The cone runs
+    // from its base straight to the contact ring on the surface, its
+    // narrowest section there, so the support breaks right at the part. Under
+    // the ring, inside the part, a plug of the tip's width along the normal,
+    // the contact depth deep: the contact is the tip's own size (R346: a cone
+    // sunk along its own axis met the surface wider than the tip). One solid
+    // through four rings: the plug's two (at half the tip's width and at it),
+    // the contact ring and the cone's base (two solids meeting in one flat
+    // disc left an empty layer where the disc fell on a slicing height, R346).
+    let w = (from - point).normalize_or(n);
+    // The cone's base is square to the cone, unless its rim would then reach
+    // back under the surface's plane (a wide base at a steep slant): turned
+    // toward the surface's normal just far enough to stay over it. A ball
+    // joins it there whatever its tilt (a circle of the ball's radius about
+    // its centre lies on it); a pillar's top ring is square to a straight
+    // tip, which needs no turn unless the slant is past 70 degrees or so.
+    let height = (from - point).dot(n);
+    let base_radius = end.max(r);
+    let base_normal = {
+        let need = (1.0 - (height / base_radius).clamp(0.0, 1.0).powi(2)).sqrt();
+        let across = w - n * w.dot(n);
+        if height <= 0.0 || w.dot(n) >= need || across.length_squared() < 1e-12 {
+            w
+        } else {
+            n * need + across.normalize() * (1.0 - need * need).max(0.0).sqrt()
+        }
+    };
+    let helper = if n.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
+    // u x v is the way along: each ring winds counter-clockwise about it, as
+    // the tubes' rings do.
+    let u = helper.cross(n).normalize();
+    let v = n.cross(u);
+    let u2 = {
+        let projected = u - base_normal * u.dot(base_normal);
+        if projected.length_squared() > 1e-9 {
+            projected.normalize()
+        } else {
+            helper.cross(base_normal).normalize()
+        }
+    };
+    let v2 = base_normal.cross(u2);
+    let sides = sides_for(r.max(end));
+    let ring = |c: DVec3, radius: f64, u: DVec3, v: DVec3| {
+        (0..sides).map(move |i| {
+            let (s, k) = (f64::from(i) * std::f64::consts::TAU / f64::from(sides)).sin_cos();
+            let p = c + (u * k + v * s) * radius;
+            Vertex::new([p.x as f32, p.y as f32, p.z as f32])
+        })
+    };
+    // The plug and the contact ring follow the surface under each of their
+    // points (R348): a flat buried disc on a curve sank its rim past the
+    // contact depth into a hollow (0.03 to 0.05 mm, on 16 of 60 models
+    // tilted) and held a dome by less than its own width. Each plug point is
+    // the contact depth under the surface straight along the normal from it,
+    // each contact ring point on the surface; where no surface is within
+    // 0.3 mm (past an edge) the point stays on the contact's plane.
+    // The surface is the exit nearest the contact's plane that leads out of
+    // the part: a body overlapping it has faces inside it too (an inner face
+    // 0.3 mm in sank a tip's rim there, on 12 of a figure's contacts).
+    let mut exits = Vec::new();
+    let mut offset = |q: DVec3| -> f64 {
+        let Some(solid) = surface else {
+            return 0.0;
+        };
+        let start = q - n * CONFORM_REACH_MM;
+        exits.clear();
+        solid.ray_exits(start, n, 0.0, 2.0 * CONFORM_REACH_MM, &mut exits);
+        exits.sort_by(|a, b| (a - CONFORM_REACH_MM).abs().total_cmp(&(b - CONFORM_REACH_MM).abs()));
+        let outside = |hit: f64| exits.len() == 1 || !solid.inside(start + n * (hit + 0.01));
+        exits.iter().copied().find(|&hit| outside(hit)).map_or(0.0, |hit| hit - CONFORM_REACH_MM)
+    };
+    // The plug has a ring at half its width too: fanned from its centre to
+    // its rim alone, it sagged a quarter of the rim's height under a dome
+    // (0.03 to 0.05 mm past the contact depth for 0.55 to 0.8 mm tips).
+    let mut vertices = Vec::with_capacity(4 * sides as usize);
+    let mut buried = Vec::with_capacity(sides as usize);
+    let mut contact = Vec::with_capacity(sides as usize);
+    let at = |q: DVec3, t: f64| Vertex::new([(q.x + n.x * t) as f32, (q.y + n.y * t) as f32, (q.z + n.z * t) as f32]);
+    for i in 0..sides {
+        let (s, k) = (f64::from(i) * std::f64::consts::TAU / f64::from(sides)).sin_cos();
+        let side = u * k + v * s;
+        let half = point + side * (r / 2.0);
+        let t_half = offset(half);
+        vertices.push(at(half, t_half - settings.contact_depth_mm));
+        let q = point + side * r;
+        let t = offset(q);
+        buried.push(at(q, t - settings.contact_depth_mm));
+        contact.push(at(q, t));
+    }
+    vertices.extend(buried);
+    vertices.extend(contact);
+    vertices.extend(ring(from, base_radius, u2, v2));
+    let buried = point - n * settings.contact_depth_mm;
+    let cone = from;
+    closed_rings_capped_at(
+        vertices,
+        sides,
+        Some(Vertex::new([buried.x as f32, buried.y as f32, buried.z as f32])),
+        Some(Vertex::new([cone.x as f32, cone.y as f32, cone.z as f32])),
+    )
+}
+
+/// How far either way along its normal a tip's nub looks for the surface
+/// under each of its points, mm ([`contact_tip`]).
+const CONFORM_REACH_MM: f64 = 0.3;
+
+/// `point` with the outward normal of the part's underside where it is,
+/// when it carries only a plain straight-down one (islands', repairs' and
+/// moved islands' contacts) (R348): a tip's nub along straight down into a
+/// sloped underside sank its radius times the slope deeper on the uphill
+/// side, into the part. A point not on a downward face keeps its normal.
+fn on_surface(index: &ModelIndex, point: &SupportPoint) -> SupportPoint {
+    match underside_at(index, point) {
+        Some((_, n)) => SupportPoint { normal: n.to_array().map(|c| c as f32), ..*point },
+        None => *point,
+    }
+}
+
+/// The downward face nearest in height to `point`, within 0.3 mm straight
+/// above or below it: its height there and outward normal. Only for a point
+/// carrying a plain straight-down normal (the ones placed without a surface).
+fn underside_at(index: &ModelIndex, point: &SupportPoint) -> Option<(f64, glam::DVec3)> {
+    if point.normal != [0.0, 0.0, -1.0] {
+        return None;
+    }
+    let [x, y, z] = point.position.map(f64::from);
+    outer_face_at(index, x, y, z, 0.3, -1e-6)
+}
+
+/// The face over (`x`, `y`) nearest in height to `z`, within `reach`, facing
+/// down at least `facing` (its normal's z at most that), whose outside is
+/// outside the models: its height there and outward normal (R348). A body
+/// overlapping another has faces inside it; a contact put on one (Body18 and
+/// a city model tilted, where the part went on right past the contact) was
+/// held by a tip buried in the part.
+fn outer_face_at(index: &ModelIndex, x: f64, y: f64, z: f64, reach: f64, facing: f64) -> Option<(f64, glam::DVec3)> {
+    use glam::DVec3;
+    let mut faces: Vec<(f64, f64, DVec3)> = Vec::new();
+    index.heights.visit(&index.tris, x, y, &mut |t, at| {
+        let [a, b, c] = index.tris[t].map(|v| DVec3::from_array(v.coords().map(f64::from)));
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        let off = (at - z).abs();
+        if n.z < facing && off < reach {
+            faces.push((off, at, n));
+        }
+    });
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let outer = |at: f64, n: DVec3| faces.len() == 1 || !index.solid.inside(DVec3::new(x, y, at) + n * 0.02);
+    faces.iter().find(|(_, at, n)| outer(*at, *n)).map(|(_, at, n)| (*at, *n))
+}
+
+/// `point` moved onto the part's underside where it is, with that surface's
+/// normal, when it carries only a plain straight-down one (R348): islands'
+/// and repairs' contacts sit at the height of the layer the island first
+/// lights, up to a layer inside the part, so their tips sank that much
+/// deeper than the contact depth (0.24 mm for a 0.2 mm depth on a part tilted
+/// 35 degrees). A point with no downward face within 0.3 mm stays.
+pub(crate) fn settle_onto_surface(index: &ModelIndex, point: &SupportPoint) -> SupportPoint {
+    match underside_at(index, point) {
+        Some((at, n)) => SupportPoint {
+            position: [point.position[0], point.position[1], at as f32],
+            normal: n.to_array().map(|c| c as f32),
+        },
+        None => *point,
+    }
+}
+
+/// How far out of the part a tip's room is checked, mm ([`tip_room`]): its
+/// nub and the start of its cone, where the builders' own checks allow it
+/// near the part (they start halfway along the tip).
+const TIP_ROOM_MM: [f64; 3] = [0.1, 0.3, 0.6];
+
+/// How far along its surface a contact may move to find its tip room, mm.
+const TIP_ROOM_REACH_MM: [f64; 6] = [0.1, 0.2, 0.3, 0.45, 0.6, 0.8];
+
+/// Whether a tip of `radius` at `point` facing `n` has room: points round its
+/// axis at [`TIP_ROOM_MM`] out of the part, as wide as the tip widening at
+/// 0.3 mm a mm plus a 0.03 mm gap, and the axis itself, are all outside the
+/// part. Returns the way out of whatever is in the way (zero when clear).
+pub(crate) fn tip_blocked(solid: &crate::hollow::Tree, point: glam::DVec3, n: glam::DVec3, radius: f64) -> Option<glam::DVec3> {
+    use glam::DVec3;
+    // Nothing but its own surface near: clear. Every point checked lies
+    // within `reach` of the axis at its furthest, and its own surface is the
+    // furthest's height away from it (one query, not 27).
+    let top = TIP_ROOM_MM[TIP_ROOM_MM.len() - 1];
+    let reach = TIP_ROOM_MM
+        .iter()
+        .map(|&h| (top - h).hypot(radius + 0.3 * h + 0.03))
+        .fold(0.0, f64::max);
+    if reach < top - 0.01 {
+        let mut nearest = top - 0.01;
+        solid.nearest(point + n * top, &mut nearest);
+        if nearest >= top - 0.01 {
+            return None;
+        }
+    }
+    let u = n.any_orthonormal_vector();
+    let v = n.cross(u);
+    let mut away = DVec3::ZERO;
+    let mut blocked = false;
+    for h in TIP_ROOM_MM {
+        let axis = point + n * h;
+        if solid.inside(axis) {
+            blocked = true;
+        }
+        let ring = radius + 0.3 * h + 0.03;
+        for k in 0..8 {
+            let a = f64::from(k) * std::f64::consts::TAU / 8.0;
+            let side = u * a.cos() + v * a.sin();
+            if solid.inside(axis + side * ring) {
+                blocked = true;
+                away -= side;
+            }
+        }
+    }
+    blocked.then_some(away)
+}
+
+/// `point` moved along its surface (at most 0.8 mm, the least that works,
+/// first the way out of what is in the way) to where its tip of `radius` has
+/// room ([`tip_blocked`]), with that spot's normal (R348); for the planner's
+/// contacts other than islands' (an island may be smaller). Artistic placed
+/// contacts within a tip's width of a wall rising beside them, or over a face
+/// just below them: the tip's nub and cone ran into it, 0.1 to 0.3 mm deep,
+/// on 16 of 60 models tilted. A contact keeps its place where no spot within
+/// reach has room, and contacts on surfaces facing sideways more than down
+/// are left (their tips leave along the surface's own slope).
+pub(crate) fn tip_room(index: &ModelIndex, point: &SupportPoint, radius: f64) -> SupportPoint {
+    use glam::DVec3;
+    let c = DVec3::from_array(point.position.map(f64::from));
+    let n = DVec3::from_array(point.normal.map(f64::from)).normalize_or_zero();
+    if n.z > -0.3 {
+        return *point;
+    }
+    let Some(away) = tip_blocked(&index.solid, c, n, radius) else {
+        return *point;
+    };
+    // The ways along the surface, the way out first.
+    let u = n.any_orthonormal_vector();
+    let v = n.cross(u);
+    let mut ways: Vec<DVec3> = (0..16)
+        .map(|k| {
+            let a = f64::from(k) * std::f64::consts::TAU / 16.0;
+            u * a.cos() + v * a.sin()
+        })
+        .collect();
+    ways.sort_by(|a, b| b.dot(away).total_cmp(&a.dot(away)));
+    for reach in TIP_ROOM_REACH_MM {
+        for way in &ways {
+            let q = c + *way * reach;
+            // The underside there: the downward face nearest in height.
+            let Some((at, fnormal)) = outer_face_at(index, q.x, q.y, q.z, 0.3, -0.3) else {
+                continue;
+            };
+            let on = DVec3::new(q.x, q.y, at);
+            if tip_blocked(&index.solid, on, fnormal, radius).is_none() {
+                return SupportPoint {
+                    position: on.to_array().map(|c| c as f32),
+                    normal: fnormal.to_array().map(|c| c as f32),
+                };
+            }
+        }
+    }
+    *point
+}
+
+/// The outward normal of the top face under (`x`, `y`) at height `h` (the
+/// surface a support stands on), straight up when none is found there.
+fn normal_at(tris: &[[Vertex; 3]], heights: &HeightTree, x: f64, y: f64, h: f64) -> glam::DVec3 {
+    use glam::DVec3;
+    let mut best: Option<(f64, DVec3)> = None;
+    heights.visit(tris, x, y, &mut |t, at| {
+        let [a, b, c] = tris[t].map(|v| DVec3::from_array(v.coords().map(f64::from)));
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        if n.z > 1e-6 && best.is_none_or(|(d, _)| (at - h).abs() < d) {
+            best = Some(((at - h).abs(), n));
+        }
+    });
+    best.filter(|(d, _)| *d < 1e-3).map_or(DVec3::Z, |(_, n)| n)
+}
+
+pub(crate) const MAX_LEAN_DEG: f64 = 45.0;
+
+/// A support foot's rings (height, radius) from `floor` up to `top`, where it
+/// has narrowed to `shaft`. Standing on the plate itself (no raft), it ends
+/// in the same cliff as the rafts (R282): an upright lip a little narrower
+/// than the foot, then a 45 degree lean out to the full `base`, so a scraper
+/// pries under its rim. On a raft the raft's own edge does that.
+pub(crate) fn foot_rings(floor: f64, base: f64, top: f64, shaft: f64) -> Vec<(f64, f64)> {
+    let lip = crate::cliff::LIP_MM;
+    let undercut = (base - shaft).min(base * 0.3).min((top - floor - lip) / 2.0);
+    if floor.abs() > 1e-9 || undercut < 0.05 {
+        return vec![(floor, base), (top, shaft)];
+    }
+    vec![
+        (floor, base - undercut),
+        (floor + lip, base - undercut),
+        (floor + lip + undercut, base),
+        (top, shaft),
+    ]
+}
+
+/// Standard resin-slicer raft: a slab following the outline of the column
+/// bases (their convex hull grown by `margin`, with rounded corners), not the
+/// bounding rectangle of every support on the plate. Its edge is a cliff
+/// (R282, `cliff.rs`): an upright lip, then the full slope (30 degrees from
+/// the plate, R292) outward,
+/// so the top overhangs the plate and a scraper pries under it. The top keeps
+/// the full outline, so it covers every foot (R89).
+pub(crate) fn footprint_raft(
     points: &[SupportPoint],
     margin: f64,
-    foot_radius: f64,
     thickness: f64,
     plate: Option<[f64; 2]>,
-    SIDES: usize,
 ) -> Result<IndexedMesh, SupportError> {
     let core = convex_hull(
         points
@@ -2764,62 +5798,113 @@ fn bevelled_slab(
             .map(|p| [f64::from(p.position[0]), f64::from(p.position[1])])
             .collect(),
     );
-    // The whole edge slopes at 45 degrees from a thin lip on the plate, as
-    // PreForm's and PrusaSlicer's pads do, so a scraper slides under it
-    // (R87; a small top chamfer left a square edge to pry at).
-    // A short vertical lip stays, since a knife edge does not cure.
-    let lip = RAFT_LIP_MM.min(thickness / 2.0);
-    // The top keeps covering every foot: with no raft margin the bevel cut
-    // in under the feet's edges (R89).
-    let chamfer = (thickness - lip)
-        .min(margin / 2.0)
-        .min((margin - foot_radius).max(0.0));
-    // With no room for a bevel the edge is straight; two rings at the same
-    // height would leave the mesh open.
-    let rings = if chamfer > 1e-3 {
-        [
-            (0.0, margin),
-            (thickness - chamfer, margin),
-            (thickness, margin - chamfer),
-        ]
-    } else {
-        [
-            (0.0, margin),
-            (thickness / 2.0, margin),
-            (thickness, margin),
-        ]
-    };
-    let clipped: Vec<Vec<[f64; 2]>> = rings
-        .iter()
-        .map(|&(_, r)| {
-            let outline = rounded_offset(&core, r);
-            match plate {
-                Some(half) => clip_to_rect(&outline, half),
-                None => outline,
-            }
-        })
-        .collect();
-    if clipped.iter().any(|o| o.len() < 3) {
+    let outline = clipped(rounded_offset(&core, margin), plate);
+    cliff_raft(&[outline], thickness, crate::cliff::full_undercut(thickness))
+}
+
+/// A dimple raft's plate contact never goes under this share of its foot
+/// (R282): fewer, smaller squares would let a heavy part tear loose.
+const DIMPLE_MIN_SHARE: f64 = 0.35;
+/// Above this share the grooves would be too few to matter: the raft is
+/// solid instead.
+const DIMPLE_MAX_SHARE: f64 = 0.8;
+/// Grooves are at least this wide, mm, so the long bottom exposure's light
+/// bleed cannot cure them shut.
+const DIMPLE_GROOVE_MM: f64 = 0.6;
+/// The smallest contact square, mm.
+const DIMPLE_MIN_ISLAND_MM: f64 = 1.0;
+
+/// A solid raft that is easy to take off (R282). The top is the solid raft's,
+/// with the same cliff edge; under it, the upright lip is cut into square
+/// contact islands by grooves that run out to the edge.
+///
+/// Why squares between grooves and not round dimples: prying, the force
+/// peaks where the most stuck-down length lies along the crack's front. A
+/// straight line between rows of round dimples is fully stuck, so dimples do
+/// not lower that peak; every line through a grid of squares crosses grooves,
+/// so the peak drops to the square root of the contact share. And grooves
+/// that reach the edge let air in under the raft, where sealed dimples hold
+/// liquid resin and suction. The contact share is what the model needs
+/// (`target`, the lattice raft's figure), at least [`DIMPLE_MIN_SHARE`];
+/// over [`DIMPLE_MAX_SHARE`] the raft stays solid.
+pub(crate) fn dimple_raft(
+    points: &[SupportPoint],
+    margin: f64,
+    thickness: f64,
+    plate: Option<[f64; 2]>,
+    target: f64,
+) -> Result<IndexedMesh, SupportError> {
+    use crate::cliff::{Shape, area, foot_of, intersect, slab, union};
+    let core = convex_hull(
+        points
+            .iter()
+            .map(|p| [f64::from(p.position[0]), f64::from(p.position[1])])
+            .collect(),
+    );
+    let outline = clipped(rounded_offset(&core, margin), plate);
+    let shapes = union(std::slice::from_ref(&outline));
+    let lip = crate::cliff::LIP_MM.min(thickness / 2.0);
+    let undercut = crate::cliff::full_undercut(thickness);
+    let feet: Vec<Shape> = shapes.iter().map(|s| foot_of(s, undercut)).collect();
+    let foot_area: f64 = feet.iter().map(area).sum();
+    let share = (target / foot_area).max(DIMPLE_MIN_SHARE);
+    if feet.is_empty() || !(share <= DIMPLE_MAX_SHARE) {
+        return cliff_raft(&[outline], thickness, crate::cliff::full_undercut(thickness));
+    }
+    let (island, pitch) = dimple_grid(share);
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in feet.iter().flat_map(|f| f.outer.iter()) {
+        for axis in 0..2 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
+        }
+    }
+    // Squares on a fixed world grid, grooves centred on its lines.
+    let groove = pitch - island;
+    let span = |axis: usize| (lo[axis] / pitch).floor() as i64..=(hi[axis] / pitch).ceil() as i64;
+    let mut squares = Vec::new();
+    for i in span(0) {
+        for j in span(1) {
+            let (x, y) = (i as f64 * pitch + groove / 2.0, j as f64 * pitch + groove / 2.0);
+            squares.push(vec![[x, y], [x + island, y], [x + island, y + island], [x, y + island]]);
+        }
+    }
+    let islands = intersect(&feet, &squares);
+    let contact = slab(&islands, 0.0, 0.0, lip, 0.0).ok_or(SupportError::UnrepresentableGeometry)?;
+    let body = slab(&shapes, lip, 0.0, thickness, undercut).ok_or(SupportError::UnrepresentableGeometry)?;
+    merge_meshes([contact, body].iter()).ok_or(SupportError::UnrepresentableGeometry)
+}
+
+/// Square contact islands and their pitch (mm) for a contact `share`: the
+/// grooves are [`DIMPLE_GROOVE_MM`] wide unless the squares would be under
+/// [`DIMPLE_MIN_ISLAND_MM`], then wider.
+fn dimple_grid(share: f64) -> (f64, f64) {
+    let root = share.sqrt();
+    let island = (DIMPLE_GROOVE_MM * root / (1.0 - root)).max(DIMPLE_MIN_ISLAND_MM);
+    (island, island / root)
+}
+
+/// A convex outline kept on the plate (`plate` is its half width and depth).
+fn clipped(outline: Vec<[f64; 2]>, plate: Option<[f64; 2]>) -> Vec<[f64; 2]> {
+    match plate {
+        Some(half) => clip_to_rect(&outline, half),
+        None => outline,
+    }
+}
+
+/// One slab over the union of `outlines`, with cliff edges cut back up to
+/// `undercut` mm (never shallower than `cliff::EDGE_SLOPE_DEG`).
+fn cliff_raft(
+    outlines: &[Vec<[f64; 2]>],
+    thickness: f64,
+    undercut: f64,
+) -> Result<IndexedMesh, SupportError> {
+    let shapes = crate::cliff::union(outlines);
+    if shapes.is_empty() {
         return Err(SupportError::UnrepresentableGeometry);
     }
-    // Resample every ring by angle around one centre so all rings have the
-    // same vertex count and line up, however the plate edge cut them.
-    let centre = polygon_centroid(&clipped[2]);
-    let outlines: Vec<Vec<[f64; 2]>> = clipped
-        .iter()
-        .map(|outline| resample_by_angle(outline, centre, SIDES))
-        .collect();
-    let sides = SIDES as u32;
-    let vertices = rings
-        .iter()
-        .zip(&outlines)
-        .flat_map(|(&(z, _), outline)| {
-            outline
-                .iter()
-                .map(move |[x, y]| Vertex::new([*x as f32, *y as f32, z as f32]))
-        })
-        .collect();
-    closed_rings_centre_capped(vertices, sides)
+    crate::cliff::cliff_slab(&shapes, thickness, undercut)
+        .ok_or(SupportError::UnrepresentableGeometry)
 }
 
 /// The raft for these columns: solid footprint slab, or the lattice when asked
@@ -2836,14 +5921,10 @@ fn make_raft(
     }
     if settings.lattice_raft {
         lattice_raft(points, settings, plate, target)
+    } else if settings.dimple_raft {
+        dimple_raft(points, margin, settings.raft_thickness_mm, plate, target)
     } else {
-        footprint_raft(
-            points,
-            margin,
-            settings.base_diameter_mm / 2.0,
-            settings.raft_thickness_mm,
-            plate,
-        )
+        footprint_raft(points, margin, settings.raft_thickness_mm, plate)
     }
 }
 
@@ -2868,42 +5949,6 @@ fn clip_to_rect(polygon: &[[f64; 2]], half: [f64; 2]) -> Vec<[f64; 2]> {
         }
     }
     out
-}
-
-fn polygon_centroid(polygon: &[[f64; 2]]) -> [f64; 2] {
-    let n = polygon.len() as f64;
-    let sum = polygon
-        .iter()
-        .fold([0.0, 0.0], |acc, p| [acc[0] + p[0], acc[1] + p[1]]);
-    [sum[0] / n, sum[1] / n]
-}
-
-/// `count` points on a convex polygon's boundary, one per ray from `centre`
-/// at evenly spaced angles (counter-clockwise).
-fn resample_by_angle(polygon: &[[f64; 2]], centre: [f64; 2], count: usize) -> Vec<[f64; 2]> {
-    (0..count)
-        .map(|k| {
-            let a = k as f64 * std::f64::consts::TAU / count as f64;
-            let d = [a.cos(), a.sin()];
-            let mut best = 0.0_f64;
-            for i in 0..polygon.len() {
-                let p = polygon[i];
-                let q = polygon[(i + 1) % polygon.len()];
-                let e = [q[0] - p[0], q[1] - p[1]];
-                let denom = d[0] * e[1] - d[1] * e[0];
-                if denom.abs() < 1e-12 {
-                    continue;
-                }
-                let w = [p[0] - centre[0], p[1] - centre[1]];
-                let t = (w[0] * e[1] - w[1] * e[0]) / denom;
-                let u = (w[0] * d[1] - w[1] * d[0]) / denom;
-                if t > 0.0 && (-1e-9..=1.0 + 1e-9).contains(&u) {
-                    best = best.max(t);
-                }
-            }
-            [centre[0] + best * d[0], centre[1] + best * d[1]]
-        })
-        .collect()
 }
 
 /// Counter-clockwise convex hull (Andrew's monotone chain); duplicates and
@@ -3071,14 +6116,22 @@ pub fn part_load(tris: &[[Vertex; 3]]) -> PartLoad {
         centre += (a + b + c) / 3.0;
     }
     centre /= tris.len() as f64;
-    // The largest layer: shoelace sums of the sections at 48 heights.
-    let mut peak: f64 = 0.0;
-    for k in 0..48 {
-        let z = lo + (hi - lo) * (f64::from(k) + 0.5) / 48.0;
-        let mut area = 0.0;
-        for t in tris {
-            let v = t.each_ref().map(p);
-            let normal = (v[1] - v[0]).cross(v[2] - v[0]);
+    // The largest layer: shoelace sums of the sections at 48 heights. Each
+    // triangle visits only the heights its z span could cross (R327: all 48
+    // over every triangle, for every orientation finalist's trial supports,
+    // was 6 CPU-s of a 370,000-triangle model's orient); each height still
+    // sums its triangles in order, so the areas are the same to the bit.
+    let heights: [f64; 48] = std::array::from_fn(|k| lo + (hi - lo) * (k as f64 + 0.5) / 48.0);
+    let mut areas = [0.0f64; 48];
+    for t in tris {
+        let v = t.each_ref().map(p);
+        let (bottom, top) = (v[0].z.min(v[1].z).min(v[2].z), v[0].z.max(v[1].z).max(v[2].z));
+        // A superset of the heights strictly inside the span (one each side
+        // spare for rounding); the test below decides exactly as before.
+        let first = heights.partition_point(|&z| z < bottom).saturating_sub(1);
+        let last = (heights.partition_point(|&z| z <= top) + 1).min(48);
+        let normal = (v[1] - v[0]).cross(v[2] - v[0]);
+        for (k, &z) in heights.iter().enumerate().take(last).skip(first) {
             let mut hits = [glam::DVec3::ZERO; 2];
             let mut count = 0;
             for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
@@ -3090,11 +6143,11 @@ pub fn part_load(tris: &[[Vertex; 3]]) -> PartLoad {
             if count == 2 {
                 let [a, b] = hits.map(|h| h - centre);
                 let sign = if (b - a).dot(glam::DVec3::Z.cross(normal)) >= 0.0 { 1.0 } else { -1.0 };
-                area += sign * (a.x * b.y - b.x * a.y) * 0.5;
+                areas[k] += sign * (a.x * b.y - b.x * a.y) * 0.5;
             }
         }
-        peak = peak.max(area.abs());
     }
+    let peak = areas.iter().fold(0.0f64, |peak, area| peak.max(area.abs()));
     PartLoad {
         peak_layer_mm2: peak,
         height_mm: hi - lo,
@@ -3107,6 +6160,46 @@ pub fn part_load(tris: &[[Vertex; 3]]) -> PartLoad {
 /// the first layers, so their areas add into one peel; the lattice holds each
 /// part with far less (a flat 36 x 24 mm part: 732 against 200 mm2).
 pub const LATTICE_PLATE_SHARE: f64 = 0.05;
+
+/// Contact spacing Auto prepare uses at every part size (R343). It is set by
+/// how far a fresh layer can reach past its nearest contact without sagging
+/// (ledges about 2 mm, Formlabs and AmeraLabs tests), which does not change
+/// with the part's size: on this hexagonal grid no point is more than about
+/// 2.8 mm from a contact. Before R343 heavier parts got 3 mm, so a large part
+/// got twice the contacts its peel needs (Body26 at full size: 1816).
+pub const AUTO_SPACING_MM: f64 = 4.0;
+
+/// Peel stress on a fresh layer, MPa: measured 12 to 19 kPa on FEP, nFEP and
+/// ACF films (AmeraLabs load cell), more with fast lifts.
+const PEEL_MPA: f64 = 0.02;
+
+/// What a support tip holds per mm2 of contact when it is peeled, MPa: about
+/// a quarter of a green part's tensile strength (25 to 38 MPa), the resin
+/// being only partly cured at that moment.
+const TIP_HOLD_MPA: f64 = 8.0;
+
+/// Margin of the tips' hold over the peel they carry.
+const TIP_SAFETY: f64 = 2.0;
+
+/// The tip diameter, mm, that holds `area_mm2` of peel with the margin.
+pub fn tip_for_peel_area(area_mm2: f64) -> f64 {
+    (4.0 * TIP_SAFETY * PEEL_MPA * area_mm2 / (std::f64::consts::PI * TIP_HOLD_MPA)).sqrt().clamp(0.3, 0.8)
+}
+
+/// The plan area, mm2, of a part's faces that face down past `angle_deg` from
+/// vertical: what its overhang contacts will be spread over.
+fn overhang_plan_area(tris: &[[Vertex; 3]], angle_deg: f64) -> f64 {
+    let threshold = angle_deg.to_radians().cos();
+    let p = |v: &Vertex| glam::DVec3::from_array(v.coords().map(f64::from));
+    tris.iter()
+        .map(|t| {
+            let [a, b, c] = t.each_ref().map(p);
+            let n = (b - a).cross(c - a);
+            let len = n.length();
+            if len < 1e-12 || -n.z / len < threshold { 0.0 } else { -n.z / 2.0 }
+        })
+        .sum()
+}
 
 /// The support settings Auto prepare tunes for a plate (R106).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3174,9 +6267,48 @@ pub fn choose_supports(
     plate_mm2: f64,
     base: &SupportSettings,
 ) -> SupportChoice {
+    choose_supports_for_mode(parts, plate_mm2, base, crate::orient::PrepareMode::Functional)
+}
+
+/// The branch angle Auto prepare builds trees with, degrees from vertical:
+/// within the 45 degree limit every member keeps (R91).
+const AUTO_BRANCH_ANGLE_DEG: f64 = 40.0;
+
+/// Smallest tip a looks mode goes down to, mm: the light end of resin
+/// slicers' miniature presets (0.2 to 0.3 mm), with margin for a layer of
+/// partly cured resin.
+const LIGHT_TIP_MM: f64 = 0.25;
+
+/// Share of the peel-sized tip a looks mode keeps at full weight
+/// (Artistic): a mark's area goes with the tip's square, so 0.65 leaves
+/// marks of about 40% the area.
+const LIGHT_TIP_SHARE: f64 = 0.65;
+
+/// Closest contact spacing a looks mode uses, mm.
+const LIGHT_SPACING_MM: f64 = 2.5;
+
+/// [`choose_supports`] for a prepare mode. Functional is `choose_supports`
+/// itself. The looks modes keep everything the part's weight and peel need
+/// and change how it is held: smaller tips (down to LIGHT_TIP_SHARE of the
+/// peel-sized tip at Artistic, never under LIGHT_TIP_MM) at spacing closer
+/// in the same ratio. A tip holds by its area (diameter squared) and
+/// carries the peel of its share of the grid (spacing squared), so the
+/// hold per square millimetre of overhang is unchanged: as strong, with
+/// smaller marks that sand flat, the way display models are supported.
+/// They also move grid contacts off sharp edges (`edge_clearance_mm`, a
+/// quarter of the spacing at Artistic).
+pub fn choose_supports_for_mode(
+    parts: &[IndexedMesh],
+    plate_mm2: f64,
+    base: &SupportSettings,
+    mode: crate::orient::PrepareMode,
+) -> SupportChoice {
     let mut load: f64 = 0.0;
     let mut raft = 0.0;
     let mut lifted = 0;
+    // R343: the peel area each contact carries, the most of any part.
+    let cell = AUTO_SPACING_MM * AUTO_SPACING_MM * 3f64.sqrt() / 2.0;
+    let mut share: f64 = 0.0;
     for mesh in parts {
         let Ok(tris) = triangles(mesh) else { continue };
         let part = part_load(&tris);
@@ -3184,6 +6316,10 @@ pub fn choose_supports(
             continue;
         }
         lifted += 1;
+        // Its contacts share its largest layer's peel: about one per grid
+        // cell of its overhangs, and never less than a cell each.
+        let contacts = (overhang_plan_area(&tris, base.overhang_angle_deg) / cell).max(1.0);
+        share = share.max((part.peak_layer_mm2 / contacts).max(cell));
         load = load.max(
             (part.peak_layer_mm2 / 2000.0)
                 .max(part.height_mm / 150.0)
@@ -3201,10 +6337,24 @@ pub fn choose_supports(
         raft += polygon_area(&rim);
     }
     let load = load.clamp(0.0, 1.0);
+    let tip = tip_for_peel_area(share);
     let share = if plate_mm2 > 0.0 { raft / plate_mm2 } else { 0.0 };
+    // Auto prepare plans its supports with the support planner for its mode
+    // (docs/SUPPORT_REBUILD_PLAN.md); the tips' size is the planner's.
+    // Auto prepare owns the structure's shape too (R346): trees, their
+    // branch angle and the feet, whatever the sidebar holds. Left to the
+    // user's settings, a small part kept feet and branches sized for any part.
+    let owned = |settings: SupportSettings, load: f64| SupportSettings {
+        tree_supports: true,
+        branch_angle_deg: AUTO_BRANCH_ANGLE_DEG,
+        base_diameter_mm: 3.0 + load,
+        base_height_mm: 0.6,
+        planned: Some(mode),
+        ..settings
+    };
     if lifted == 0 {
         return SupportChoice {
-            settings: *base,
+            settings: owned(*base, 0.0),
             load: 0.0,
             lattice: base.lattice_raft,
             raft_share: 0.0,
@@ -3214,18 +6364,36 @@ pub fn choose_supports(
     }
     let lerp = |light: f64, heavy: f64| light + (heavy - light) * load;
     let mut settings = *base;
-    settings.tip_contact_diameter_mm = lerp(0.25, 0.7);
-    settings.tip_length_mm = lerp(1.5, 2.5);
-    settings.contact_depth_mm = lerp(0.1, 0.2);
+    // R343: tips are sized to the peel each one carries (the part's largest
+    // layer shared over its contacts), not to the part's size: a large part
+    // has more contacts sharing a larger layer. The tip's length and depth
+    // follow its width.
+    let quality = mode.quality();
+    let light = (tip * LIGHT_TIP_SHARE).max(LIGHT_TIP_MM).min(tip);
+    let looks_tip = tip + (light - tip) * quality;
+    let spacing = (AUTO_SPACING_MM * looks_tip / tip).max(LIGHT_SPACING_MM);
+    let tip = looks_tip;
+    let by_tip = (tip - 0.3) / 0.5;
+    settings.tip_contact_diameter_mm = tip;
+    settings.tip_length_mm = 1.5 + by_tip;
+    // Never under two 50 um layers deep (R84), however light the tip.
+    settings.contact_depth_mm = (0.1 + 0.1 * by_tip).max(0.1);
+    // Shafts carry the leverage of tall, heavy parts: they do grow with size.
     settings.shaft_diameter_mm = lerp(0.8, 2.0);
     settings.min_column_diameter_mm = settings.shaft_diameter_mm;
     settings.max_column_diameter_mm = (settings.shaft_diameter_mm * 1.6).min(settings.base_diameter_mm);
-    settings.spacing_mm = lerp(4.5, 3.0);
+    settings.spacing_mm = spacing;
+    settings.edge_clearance_mm = quality * spacing / 4.0;
     settings.lift_mm = lerp(4.0, 6.0);
     settings.raft_thickness_mm = lerp(1.0, 1.2);
     settings.raft = true;
     settings.lattice_raft = share >= LATTICE_PLATE_SHARE;
     settings.skate_raft = false;
+    // A solid raft is the dimple raft (R282): it holds what the model needs
+    // and comes off easier; it stays solid by itself when the model needs
+    // nearly all of it.
+    settings.dimple_raft = !settings.lattice_raft;
+    let settings = owned(settings, load);
     SupportChoice {
         settings,
         load,
@@ -3234,6 +6402,40 @@ pub fn choose_supports(
         parts: parts.len(),
         lifted,
     }
+}
+
+/// [`choose_supports`] for parts named by their scene nodes (R343): the
+/// plate's choice, and each lifted part's own tuned settings (its tips and
+/// shafts from its own size and peel; the raft and lift are the plate's).
+pub fn choose_supports_for_parts(
+    parts: &[(sc_scene::NodeId, IndexedMesh)],
+    plate_mm2: f64,
+    base: &SupportSettings,
+) -> (SupportChoice, PartSettings) {
+    choose_supports_for_parts_mode(parts, plate_mm2, base, crate::orient::PrepareMode::Functional)
+}
+
+/// [`choose_supports_for_parts`] for a prepare mode (see
+/// [`choose_supports_for_mode`]).
+pub fn choose_supports_for_parts_mode(
+    parts: &[(sc_scene::NodeId, IndexedMesh)],
+    plate_mm2: f64,
+    base: &SupportSettings,
+    mode: crate::orient::PrepareMode,
+) -> (SupportChoice, PartSettings) {
+    let meshes: Vec<IndexedMesh> = parts.iter().map(|(_, m)| m.clone()).collect();
+    let plate = choose_supports_for_mode(&meshes, plate_mm2, base, mode);
+    let mut own = PartSettings::new();
+    if plate.lifted == 0 {
+        return (plate, own);
+    }
+    for (id, mesh) in parts {
+        let alone = choose_supports_for_mode(std::slice::from_ref(mesh), plate_mm2, base, mode);
+        if alone.lifted == 1 {
+            own.insert(*id, part_settings(&plate.settings, &[(*id, alone.settings)].into(), *id));
+        }
+    }
+    (plate, own)
 }
 
 fn polygon_area(polygon: &[[f64; 2]]) -> f64 {
@@ -3278,55 +6480,38 @@ fn lattice_raft(
     let half = LATTICE_STRUT_MM / 2.0;
     let struts = raft_struts(&feet);
     let pad = lattice_pad_radius(&feet, &struts, foot, half, target);
-    let at = |f: [f64; 2]| SupportPoint {
-        position: [f[0] as f32, f[1] as f32, 0.0],
-        normal: [0.0, 0.0, -1.0],
-    };
-    let mut pieces = Vec::new();
-    for &(a, b) in &struts {
-        pieces.push(web_bar(feet[a], feet[b], half, thickness)?);
-    }
-    for f in &feet {
-        pieces.push(bevelled_slab(&[at(*f)], pad, foot, thickness, plate, 40)?);
-    }
-    merge_meshes(pieces.iter()).ok_or(SupportError::InvalidContact)
+    // Pads and struts are joined into one outline (R282): left as separate
+    // overlapping solids, their inner walls met the plate level with the
+    // bottom faces and showed as thin lines from below. The cliff is cut
+    // back at most half a strut's half width, so a strut keeps a foot.
+    let mut outlines: Vec<Vec<[f64; 2]>> = struts
+        .iter()
+        .map(|&(a, b)| clipped(stadium(feet[a], feet[b], half), plate))
+        .collect();
+    outlines.extend(feet.iter().map(|&f| clipped(crate::cliff::circle(f, pad, 40), plate)));
+    outlines.retain(|o| o.len() >= 3);
+    cliff_raft(&outlines, thickness, half / 2.0)
 }
 
-/// One strut of a lattice raft: a straight bar `half` mm wide either side of
-/// a-b with round ends, its edge bevelled like the solid raft's. Built as a
-/// true stadium (resampling a thin bar by angle around its centre made it a
-/// spiky diamond).
-fn web_bar(a: [f64; 2], b: [f64; 2], half: f64, thickness: f64) -> Result<IndexedMesh, SupportError> {
+/// The outline of one lattice strut: a bar `half` mm either side of a-b with
+/// round ends (a true stadium; resampling a thin bar by angle around its
+/// centre made a spiky diamond).
+pub(crate) fn stadium(a: [f64; 2], b: [f64; 2], half: f64) -> Vec<[f64; 2]> {
     const END: usize = 8;
     let len = (b[0] - a[0]).hypot(b[1] - a[1]);
     let d = if len < 1e-9 { [1.0, 0.0] } else { [(b[0] - a[0]) / len, (b[1] - a[1]) / len] };
     let n = [-d[1], d[0]];
-    let lip = RAFT_LIP_MM.min(thickness / 2.0);
-    let chamfer = (thickness - lip).min(half / 2.0);
-    let rings = [(0.0, half), (thickness - chamfer, half), (thickness, half - chamfer)];
-    let outline = |r: f64| -> Vec<[f64; 2]> {
-        let mut out = Vec::with_capacity(2 * (END + 1));
-        for (centre, from) in [(b, -0.5), (a, 0.5)] {
-            for k in 0..=END {
-                let t = (from + k as f64 / END as f64) * std::f64::consts::PI;
-                out.push([
-                    centre[0] + r * (t.cos() * d[0] + t.sin() * n[0]),
-                    centre[1] + r * (t.cos() * d[1] + t.sin() * n[1]),
-                ]);
-            }
+    let mut out = Vec::with_capacity(2 * (END + 1));
+    for (centre, from) in [(b, -0.5), (a, 0.5)] {
+        for k in 0..=END {
+            let t = (from + k as f64 / END as f64) * std::f64::consts::PI;
+            out.push([
+                centre[0] + half * (t.cos() * d[0] + t.sin() * n[0]),
+                centre[1] + half * (t.cos() * d[1] + t.sin() * n[1]),
+            ]);
         }
-        out
-    };
-    let sides = (2 * (END + 1)) as u32;
-    let vertices = rings
-        .iter()
-        .flat_map(|&(z, r)| {
-            outline(r)
-                .into_iter()
-                .map(move |[x, y]| Vertex::new([x as f32, y as f32, z as f32]))
-        })
-        .collect();
-    closed_rings_centre_capped(vertices, sides)
+    }
+    out
 }
 
 /// The pad radius that brings a lattice raft's plate contact up to `target`:
@@ -3401,81 +6586,26 @@ pub(crate) fn raft_struts(feet: &[[f64; 2]]) -> Vec<(usize, usize)> {
     edges.into_iter().collect()
 }
 
-/// The filled cells of a raft grid as one welded slab: exposed faces only,
-/// adjacent cells share vertices and have no interior walls.
-fn extrude_cells(
-    lo: [f64; 2],
-    hi: [f64; 2],
-    pitch: f64,
-    nx: usize,
-    ny: usize,
-    filled: &[bool],
-    thickness: f64,
-) -> Result<IndexedMesh, SupportError> {
-    let mut indices = Vec::new();
-    let mut vertices = Vec::new();
-    let mut vertex_map = std::collections::BTreeMap::new();
-    for y in 0..ny {
-        for x in 0..nx {
-            if !filled[y * nx + x] {
-                continue;
-            }
-            let corners = [
-                [x, y, 0],
-                [x + 1, y, 0],
-                [x + 1, y + 1, 0],
-                [x, y + 1, 0],
-                [x, y, 1],
-                [x + 1, y, 1],
-                [x + 1, y + 1, 1],
-                [x, y + 1, 1],
-            ];
-            let faces = [
-                ([0, 3, 2, 1], true),
-                ([4, 5, 6, 7], true),
-                ([0, 1, 5, 4], y == 0 || !filled[(y - 1) * nx + x]),
-                ([1, 2, 6, 5], x + 1 == nx || !filled[y * nx + x + 1]),
-                ([2, 3, 7, 6], y + 1 == ny || !filled[(y + 1) * nx + x]),
-                ([3, 0, 4, 7], x == 0 || !filled[y * nx + x - 1]),
-            ];
-            for (face, exposed) in faces {
-                if exposed {
-                    let quad = face.map(|i| {
-                        let key = corners[i];
-                        *vertex_map.entry(key).or_insert_with(|| {
-                            let id = vertices.len() as u32;
-                            vertices.push(Vertex::new([
-                                (lo[0] + (key[0] as f64 * pitch).min(hi[0] - lo[0])) as f32,
-                                (lo[1] + (key[1] as f64 * pitch).min(hi[1] - lo[1])) as f32,
-                                (key[2] as f64 * thickness) as f32,
-                            ]));
-                            id
-                        })
-                    });
-                    indices.extend([[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]]);
-                }
-            }
-        }
-    }
-    let faces = indices
-        .into_iter()
-        .map(|ids| {
-            let normal = compute_normal_from_triangle_vertices(&ids.map(|i| vertices[i as usize]))
-                .map_err(|_| SupportError::UnrepresentableGeometry)?;
-            Ok(IndexedTriangle::from_raw_indices(normal, ids))
-        })
-        .collect::<Result<_, SupportError>>()?;
-    Ok(IndexedMesh::new(None, vertices, faces))
-}
-
 /// Like [`closed_rings`], but the bottom and top caps fan from an added
 /// centre vertex: densely sampled outlines have collinear runs, and a fan from
 /// a boundary vertex would make zero-area triangles along them.
-fn closed_rings_centre_capped(
+fn closed_rings_centre_capped(vertices: Vec<Vertex>, sides: u32) -> Result<IndexedMesh, SupportError> {
+    closed_rings_capped_at(vertices, sides, None, None)
+}
+
+/// Like [`closed_rings_centre_capped`], with the first and last caps' centres
+/// where given (else each ring's centroid): a tip's buried end follows a
+/// curved surface, and its cap's centre is the contact depth under the
+/// contact itself, not the rim's centroid (R348: on a dome the rim sits
+/// deeper than the contact, and a cap across it sank 0.05 mm past the
+/// contact depth).
+fn closed_rings_capped_at(
     mut vertices: Vec<Vertex>,
     sides: u32,
+    first: Option<Vertex>,
+    last: Option<Vertex>,
 ) -> Result<IndexedMesh, SupportError> {
-    if vertices.iter().any(|v| v.iter().any(|c| !c.is_finite())) {
+    if vertices.iter().chain(first.iter()).chain(last.iter()).any(|v| v.iter().any(|c| !c.is_finite())) {
         return Err(SupportError::UnrepresentableGeometry);
     }
     let rings = vertices.len() as u32 / sides;
@@ -3488,8 +6618,8 @@ fn closed_rings_centre_capped(
         });
         Vertex::new([sum[0] / n, sum[1] / n, sum[2] / n])
     };
-    let bottom_centre = centre_of(0, &vertices);
-    let top_centre = centre_of(rings - 1, &vertices);
+    let bottom_centre = first.unwrap_or_else(|| centre_of(0, &vertices));
+    let top_centre = last.unwrap_or_else(|| centre_of(rings - 1, &vertices));
     let bottom = vertices.len() as u32;
     vertices.push(bottom_centre);
     vertices.push(top_centre);
@@ -3518,7 +6648,7 @@ fn closed_rings_centre_capped(
     Ok(IndexedMesh::new(None, vertices, faces))
 }
 
-fn closed_rings(vertices: Vec<Vertex>, sides: u32) -> Result<IndexedMesh, SupportError> {
+pub(crate) fn closed_rings(vertices: Vec<Vertex>, sides: u32) -> Result<IndexedMesh, SupportError> {
     if vertices.iter().any(|v| v.iter().any(|c| !c.is_finite())) {
         return Err(SupportError::UnrepresentableGeometry);
     }
@@ -3661,6 +6791,23 @@ pub fn support_owners(
         if over.is_empty() {
             continue;
         }
+        // The points over the footprint in plan cells: a face is tested
+        // against the points within OWNER_REACH_MM of its plan bounds only.
+        // A point farther off is outside the face by far more than the test's
+        // slack and its rounding allow (for a face whose plan area is not
+        // tiny: those are tested against every point, as all faces were), and
+        // each point still meets the faces it passes in their order (the
+        // maintainer: Auto prepare twice as fast, the same result; every point
+        // against every face was a second per call on a drone frame).
+        let size = OWNER_CELL_MM.max((0..2).map(|axis| f64::from(hi[axis]) - f64::from(lo[axis])).fold(0.0, f64::max) / 1024.0);
+        let cell = |v: f64, axis: usize| ((v - f64::from(lo[axis])) / size).floor().max(0.0) as usize;
+        let (nx, ny) = (cell(f64::from(hi[0]), 0) + 1, cell(f64::from(hi[1]), 1) + 1);
+        let mut cells: Vec<Vec<usize>> = vec![Vec::new(); nx * ny];
+        for &i in &over {
+            let [x, y] = [0, 1].map(|axis| f64::from(points[i].position[axis]));
+            cells[cell(y, 1).min(ny - 1) * nx + cell(x, 0).min(nx - 1)].push(i);
+        }
+        let mut near: Vec<usize> = Vec::new();
         for face in &mesh.faces {
             let [a, b, c] = face
                 .vertices
@@ -3669,7 +6816,23 @@ pub fn support_owners(
             if det.abs() < 1e-15 {
                 continue;
             }
-            for &i in &over {
+            let candidates: &[usize] = if det.abs() < OWNER_GRID_MIN_DET {
+                &over
+            } else {
+                near.clear();
+                let (x0, x1) = (a[0].min(b[0]).min(c[0]) - OWNER_REACH_MM, a[0].max(b[0]).max(c[0]) + OWNER_REACH_MM);
+                let (y0, y1) = (a[1].min(b[1]).min(c[1]) - OWNER_REACH_MM, a[1].max(b[1]).max(c[1]) + OWNER_REACH_MM);
+                if x1 < f64::from(lo[0]) - 1e-3 || y1 < f64::from(lo[1]) - 1e-3 || x0 > f64::from(hi[0]) + 1e-3 || y0 > f64::from(hi[1]) + 1e-3 {
+                    continue;
+                }
+                for cy in cell(y0, 1).min(ny - 1)..=cell(y1, 1).min(ny - 1) {
+                    for cx in cell(x0, 0).min(nx - 1)..=cell(x1, 0).min(nx - 1) {
+                        near.extend_from_slice(&cells[cy * nx + cx]);
+                    }
+                }
+                &near
+            };
+            for &i in candidates {
                 let point = &points[i];
                 let [x, y, z] = point.position.map(f64::from);
                 let u = ((x - a[0]) * (c[1] - a[1]) - (y - a[1]) * (c[0] - a[0])) / det;
@@ -3687,6 +6850,20 @@ pub fn support_owners(
     }
     owners
 }
+
+/// [`support_owners`] tests a face (whose plan area is at least
+/// [`OWNER_GRID_MIN_DET`] / 2 mm2) against the points within this many mm of
+/// its plan bounds: one farther off has a barycentric coordinate past the
+/// test's slack (1e-5) by about this over the face's extent, far more than
+/// the rounding of the coordinates at plate sizes.
+const OWNER_REACH_MM: f64 = 1.0;
+/// Twice the plan area (mm2) under which a face is still tested against every
+/// point over its model ([`support_owners`]): for a sliver the barycentric
+/// coordinates' rounding grows past any reach.
+const OWNER_GRID_MIN_DET: f64 = 1e-6;
+/// The plan cells (mm) [`support_owners`] files the points in (wider on a
+/// model over 2 m, at most 1024 a side).
+const OWNER_CELL_MM: f64 = 2.0;
 
 /// Clearance (mm) a column keeps from the parts. Light bleeds past a lit
 /// pixel and edges round to whole pixels, so a column passing a wall closer
@@ -3709,13 +6886,20 @@ struct Lean {
     tip_length: f64,
 }
 
-/// The shortest leaning path from `contact` that stays clear of the parts.
-/// First within the branch angle (at most 40 degrees from vertical): to the
-/// plate if any path gets there, else onto the part unless `plate_only`.
-/// When none of those reach the plate, a side approach at 50 to 80 degrees
-/// is tried, to the plate only: one contact on the part instead of two
-/// (Sleptic, R85: a Benchy's strip in front of its cabin got a column on the
-/// deck, when a rod over the bow rail reaches it from the plate). Each of
+/// Where a leaning column may land.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Onto {
+    /// The plate (or raft) only (R325).
+    Plate,
+    /// The part below only: an island's last way to be held (R347), after
+    /// the rafts are laid, so a column landing on the plate would have none.
+    Part,
+}
+
+/// The shortest leaning path from `contact` that stays clear of the parts,
+/// within the branch angle (at most 40 degrees from vertical), landing
+/// `onto` the plate or the part. (No side approach past the branch angle: a
+/// rod leaning 50 to 80 degrees, R85, was itself an overhang, R91.) Each of
 /// `diameters` is tried in turn.
 #[allow(clippy::too_many_arguments)]
 fn lean_route(
@@ -3723,11 +6907,13 @@ fn lean_route(
     heights: &HeightTree,
     tris: &[[Vertex; 3]],
     contact: [f64; 3],
+    normal: glam::DVec3,
     diameters: &[f64],
     settings: &SupportSettings,
     floor: f64,
     plate: Option<[f64; 2]>,
-    plate_only: bool,
+    onto: Onto,
+    keep_gap: bool,
 ) -> Option<Lean> {
     use glam::DVec3;
     let p = DVec3::from_array(contact);
@@ -3745,10 +6931,15 @@ fn lean_route(
     let needed = |path: f64| (path / LEAN_MAX_SLENDERNESS).clamp(min_d, max_d);
     // One direction: the first knee from which the column drops clear, if
     // the lean gets there clear. Returns (cost, lean).
-    let walk = |theta: f64, phi: f64, diameter: f64, plate_only: bool| -> Option<(f64, Lean)> {
+    let n = normal.normalize_or(DVec3::NEG_Z);
+    let walk = |theta: f64, phi: f64, diameter: f64| -> Option<(f64, Lean)> {
         let radius = diameter / 2.0;
         let (s, c) = theta.to_radians().sin_cos();
         let dir = DVec3::new(s * phi.cos(), s * phi.sin(), -c);
+        // Its tip leaves the surface along the lean (R348).
+        if dir.dot(n) < MIN_TIP_FACING {
+            return None;
+        }
         let top = p + dir * tip_length;
         let clear_from = tip_length.max((radius + COLUMN_GAP_MM) / c + 0.05);
         // The checks are balls along the axis. Near the contact a ball wider
@@ -3757,8 +6948,14 @@ fn lean_route(
         // nothing on the way is left unchecked (a steep side approach runs
         // millimetres before the full width fits).
         let mut d = tip_length * 0.5;
+        let r = settings.tip_contact_diameter_mm / 2.0;
         while d < clear_from {
-            let ball = (0.9 * d * c).min(radius + COLUMN_GAP_MM);
+            // Past the cone's first 70%, the gap (R349).
+            let ball = if keep_gap && d >= tip_length * CONE_SHARE {
+                r + (radius - r).max(0.0) * (d / tip_length).min(1.0) + CROWD_GAP_MM
+            } else {
+                (0.9 * d * c).min(radius + COLUMN_GAP_MM)
+            };
             if solid.near(p + dir * d, ball) {
                 return None;
             }
@@ -3792,7 +6989,7 @@ fn lean_route(
             });
             let bottom = lower.map_or(floor + settings.base_height_mm, |h| h + tip_length);
             let too_thin = lower.is_none() && diameter + 1e-9 < needed(length + knee.z - floor);
-            if !(plate_only && lower.is_some())
+            if lower.is_some() == (onto == Onto::Part)
                 && !too_thin
                 && knee.z > bottom + 0.1
                 && bar_clear(
@@ -3818,12 +7015,12 @@ fn lean_route(
         }
         None
     };
-    let best_of = |thetas: &[f64], diameter: f64, plate_only: bool| -> Option<(f64, Lean)> {
+    let best_of = |thetas: &[f64], diameter: f64| -> Option<(f64, Lean)> {
         let mut best: Option<(f64, Lean)> = None;
         for &theta in thetas {
             for k in 0..16 {
                 let phi = f64::from(k) * std::f64::consts::TAU / 16.0;
-                if let Some((cost, lean)) = walk(theta, phi, diameter, plate_only)
+                if let Some((cost, lean)) = walk(theta, phi, diameter)
                     && best.as_ref().is_none_or(|(b, _)| cost < *b)
                 {
                     best = Some((cost, lean));
@@ -3844,21 +7041,7 @@ fn lean_route(
         .into_iter()
         .filter(|t| *t <= limit + 1e-9)
         .collect();
-    let mut on_part = None;
-    for &diameter in &sizes {
-        if let Some((_, lean)) = best_of(&within_branch_angle, diameter, plate_only) {
-            if lean.lower.is_none() {
-                return Some(lean);
-            }
-            on_part = Some(lean);
-            break;
-        }
-    }
-    // Side approach: only to the plate, thickest that fits first.
-    // No side approach past the branch angle: a rod leaning 50 to 80
-    // degrees (R85) was itself an overhang (R91). The contact stands on the
-    // part instead, or the island pass holds it another way.
-    on_part
+    sizes.iter().find_map(|&diameter| best_of(&within_branch_angle, diameter).map(|(_, lean)| lean))
 }
 
 /// The closed mesh of a leaning column (five rings: foot, foot top, knee,
@@ -3866,18 +7049,41 @@ fn lean_route(
 fn lean_column(
     lean: &Lean,
     contact: [f64; 3],
+    normal: glam::DVec3,
     solid: &crate::hollow::Tree,
     settings: &SupportSettings,
     floor: f64,
-) -> Result<IndexedMesh, SupportError> {
+) -> Result<(IndexedMesh, Vec<IndexedMesh>), SupportError> {
+    use glam::DVec3;
     let radius = lean.diameter / 2.0;
-    let tip_radius = settings.tip_contact_diameter_mm / 2.0;
     let [kx, ky, kz] = lean.knee;
+    let end = tip_end_radius(settings, lean.tip_length, radius);
+    // The wider base, where it clears (TIP_TAPER): an extra piece the
+    // caller adds last.
+    let built = built_tip_end(
+        settings,
+        end,
+        f64::INFINITY,
+        DVec3::from_array(contact),
+        DVec3::from_array(lean.top),
+        Member::Bar { to: DVec3::from_array(lean.knee), radius },
+        solid,
+    );
+    let extra = tip_extras(DVec3::from_array(contact), DVec3::from_array(lean.top), settings, end, built)?;
+    // Each tip meets the part at its own width (R346).
+    let mut tips = vec![contact_tip(DVec3::from_array(contact), normal, DVec3::from_array(lean.top), end, settings, Some(solid))?];
     let foot = match lean.lower {
-        Some(h) => [
-            (h + 0.02 - settings.contact_depth_mm, tip_radius),
-            (h + lean.tip_length, tip_end_radius(settings, lean.tip_length, radius)),
-        ],
+        Some(h) => {
+            tips.push(contact_tip(
+                DVec3::new(kx, ky, h),
+                DVec3::Z,
+                DVec3::new(kx, ky, h + lean.tip_length),
+                radius,
+                settings,
+                Some(solid),
+            )?);
+            vec![(h + lean.tip_length - 0.01, radius), (h + lean.tip_length, radius)]
+        }
         None => {
             let height = settings.base_height_mm.min((kz - floor) / 3.0);
             let mut base = settings.base_diameter_mm / 2.0;
@@ -3891,26 +7097,24 @@ fn lean_column(
             {
                 base = (base * 0.8).max(radius);
             }
-            [(floor, base), (floor + height, radius)]
+            foot_rings(floor, base, floor + height, radius)
         }
     };
-    let rings = [
-        (kx, ky, foot[0].0, foot[0].1),
-        (kx, ky, foot[1].0, radius),
-        (kx, ky, kz, radius),
-        (
-            lean.top[0],
-            lean.top[1],
-            lean.top[2],
-            tip_end_radius(settings, lean.tip_length, radius),
-        ),
-        (
-            contact[0],
-            contact[1],
-            contact[2] + settings.contact_depth_mm,
-            tip_radius,
-        ),
-    ];
+    // The foot's last ring is always the shaft's width.
+    let last = foot.len() - 1;
+    let mut rings: Vec<(f64, f64, f64, f64)> = foot
+        .iter()
+        .enumerate()
+        .map(|(k, &(z, r))| (kx, ky, z, if k == last { radius } else { r }))
+        .collect();
+    // The rings are level circles, so they carry the column only up to its
+    // knee; the leaning stretch is a round bar from there to the tip, with
+    // a ball where it meets the tip's cone. Level rings up a leaning stretch
+    // made it oval and cut its top level, and the cone, square to its own
+    // axis, met that cut at an angle: a wedge-shaped gap (R348).
+    rings.push((kx, ky, kz, radius));
+    let lean_bar = standard::tube(DVec3::from_array(lean.knee), radius, DVec3::from_array(lean.top), end)?;
+    let top_ball = ball(lean.top, end)?;
     let vertices = rings
         .iter()
         .flat_map(|&(cx, cy, cz, r)| {
@@ -3925,11 +7129,9 @@ fn lean_column(
         })
         .collect();
     // A ball at the bend (R84): the knee is where a leaning column breaks.
-    let parts = [
-        closed_rings(vertices, ROUND_SIDES)?,
-        ball(lean.knee, radius * 1.15)?,
-    ];
-    merge_meshes(parts.iter()).ok_or(SupportError::UnrepresentableGeometry)
+    let mut parts = vec![closed_rings(vertices, ROUND_SIDES)?, ball(lean.knee, radius * 1.15)?, lean_bar, top_ball];
+    parts.extend(tips);
+    Ok((merge_meshes(parts.iter()).ok_or(SupportError::UnrepresentableGeometry)?, extra))
 }
 
 /// A closed ball (stacked rings with centre caps) at `centre`.
@@ -4128,7 +7330,16 @@ fn skate_raft(
         filled[k] = filled[k] || !outside[k];
     }
     let filled = close_corner_touches(filled, nx, ny, |_, _| true);
-    extrude_cells(lo, hi, pitch, nx, ny, &filled, settings.raft_thickness_mm)
+    // The cells are joined into outlines and given the cliff edge (R282).
+    let cells: Vec<Vec<[f64; 2]>> = (0..nx * ny)
+        .filter(|&k| filled[k])
+        .map(|k| {
+            let (x0, y0) = (lo[0] + (k % nx) as f64 * pitch, lo[1] + (k / nx) as f64 * pitch);
+            let (x1, y1) = ((x0 + pitch).min(hi[0]), (y0 + pitch).min(hi[1]));
+            vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        })
+        .collect();
+    cliff_raft(&cells, settings.raft_thickness_mm, half / 2.0)
 }
 
 /// Whether a round bar of `radius` from `a` to `b` stays clear of the model:
@@ -4140,7 +7351,48 @@ fn bar_clear(solid: &crate::hollow::Tree, a: [f64; 3], b: [f64; 3], radius: f64)
         return true;
     }
     let steps = (length / (radius * 0.45).max(0.05)).ceil().max(1.0) as usize;
-    (0..=steps).all(|i| !solid.near(a + (b - a) * (i as f64 / steps as f64), radius))
+    clear_run(solid, 0, steps, &|i| a + (b - a) * (i as f64 / steps as f64), &|_| radius)
+}
+
+/// Whether none of the samples `lo..=hi` (at `at(i)`, needing `reach(i)`
+/// clear round it) is near the parts: exactly
+/// `(lo..=hi).all(|i| !solid.near(at(i), reach(i)))`, but a run nowhere near
+/// a part is settled by one query for a sphere round all of it (the
+/// maintainer: Auto prepare twice as fast, the same result; such queries
+/// were most of auto orient's time).
+pub(crate) fn clear_run(
+    solid: &crate::hollow::Tree,
+    lo: usize,
+    hi: usize,
+    at: &dyn Fn(usize) -> glam::DVec3,
+    reach: &dyn Fn(usize) -> f64,
+) -> bool {
+    first_near(solid, lo, hi, at, reach).is_none()
+}
+
+/// The first of the samples `lo..=hi` near the parts ([`clear_run`]):
+/// exactly `(lo..=hi).find(|&i| solid.near(at(i), reach(i)))`.
+pub(crate) fn first_near(
+    solid: &crate::hollow::Tree,
+    lo: usize,
+    hi: usize,
+    at: &dyn Fn(usize) -> glam::DVec3,
+    reach: &dyn Fn(usize) -> f64,
+) -> Option<usize> {
+    if hi < lo {
+        return None;
+    }
+    if hi - lo < 4 {
+        return (lo..=hi).find(|&i| solid.near(at(i), reach(i)));
+    }
+    let centre = (at(lo) + at(hi)) * 0.5;
+    let bound = (lo..=hi).map(|i| (at(i) - centre).length() + reach(i)).fold(0.0, f64::max)
+        + crate::hollow::NEAR_MARGIN_MM;
+    if !solid.near(centre, bound) {
+        return None;
+    }
+    let mid = lo + (hi - lo) / 2;
+    first_near(solid, lo, mid, at, reach).or_else(|| first_near(solid, mid + 1, hi, at, reach))
 }
 
 fn recompute_mesh(
@@ -4305,6 +7557,27 @@ fn within_region(r: &PaintedRegion, p: [f32; 3]) -> bool {
 // Connected downward-facing triangle patches define the islands whose projected
 // area is shared by their accepted contacts. Welding coordinates also handles
 // STL inputs that repeat vertices for every triangle.
+/// A fast hasher (multiply and rotate, as rustc's) for maps that are only
+/// looked up, never iterated, so that the order it gives is never seen.
+#[derive(Default)]
+struct LookupHasher(u64);
+
+impl std::hash::Hasher for LookupHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write(&(v as u64).to_le_bytes());
+    }
+}
+
 fn load_vertex_key(v: Vertex) -> [u32; 3] {
     // Signed zeros describe the same vertex; every other bit stays distinct.
     v.coords().map(|x| if x == 0.0 { 0 } else { x.to_bits() })
@@ -4326,8 +7599,11 @@ fn contact_island_loads(
         i
     }
     // This table is only queried, never iterated: hashing preserves the first
-    // face for each exact vertex without paying for ordered insertion.
-    let mut vertices = std::collections::HashMap::new();
+    // face for each exact vertex without paying for ordered insertion. Its
+    // hasher is a fast one for the same reason (the order it would give is
+    // never seen; SipHash was most of this step on a large mesh).
+    let mut vertices: std::collections::HashMap<[u32; 3], usize, std::hash::BuildHasherDefault<LookupHasher>> =
+        Default::default();
     let mut areas = vec![0.0; tris.len()];
     for (i, t) in tris.iter().enumerate() {
         let [a, b, c] = t.map(|v| v.coords().map(f64::from));

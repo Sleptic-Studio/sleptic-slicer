@@ -29,12 +29,33 @@ pub(crate) struct SceneLook {
     pub(crate) layer_band: f32,
     /// How deep the slice cap's UV-pink is, 0..1.
     pub(crate) cure_shade: f32,
-    /// The parts' colour (the resin's, R121), linear.
+    /// The parts' colour (the resin's, R121), sRGB 0..1.
     pub(crate) model_color: [f32; 3],
+    /// The resin is translucent (R309): its parts get a soft bright rim.
+    pub(crate) model_clear: bool,
     /// The colour of supports that need attention, sRGB 0..255.
     pub(crate) support_warning_rgb: [u32; 3],
     /// The light theme's background, plate, edges and tiles.
     pub(crate) light_scene: bool,
+    /// The variable layer height tool's shading of the models (R355), while
+    /// the tool is open.
+    pub(crate) layer_shading: Option<Box<LayerShading>>,
+}
+
+/// The models shaded by layer height (R355, as Orca's tool shows them):
+/// thinner layers bluer, each layer a faint stripe, and a line where the
+/// pointer is on the tool's graph.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LayerShading {
+    /// The plate's top, mm: the samples run from 0 to here.
+    pub(crate) top_mm: f32,
+    /// The print's own layer height and the thinnest a layer gets, mm.
+    pub(crate) height_mm: f32,
+    pub(crate) min_mm: f32,
+    /// The world height under the graph's pointer, mm; negative for none.
+    pub(crate) hover_mm: f32,
+    /// `variable_layers_tool::shading_samples`: 256 rows of two samples.
+    pub(crate) samples: Vec<[f32; 4]>,
 }
 
 impl Default for SceneLook {
@@ -46,8 +67,10 @@ impl Default for SceneLook {
             layer_band: 0.0,
             cure_shade: 0.0,
             model_color: [0.74, 0.75, 0.77],
+            model_clear: false,
             support_warning_rgb: [0; 3],
             light_scene: false,
+            layer_shading: None,
         }
     }
 }

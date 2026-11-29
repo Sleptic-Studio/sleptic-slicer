@@ -31,8 +31,42 @@ pub(super) struct FrameUniforms {
     /// only that plate's walls: plate `i`'s six bits are in word `i / 5`
     /// from bit `(i % 5) * 6`, for up to 40 plates.
     pub(super) plate_breach: [[u32; 4]; 2],
-    /// `.rgb`: the resin's colour the parts are drawn in (R121), linear.
+    /// `.rgb`: the resin's colour the parts are drawn in (R121), sRGB 0..1;
+    /// `.a`: 1 opaque, 0 a translucent resin (R309).
     pub(super) model_color: [f32; 4],
+    /// The camera's back (towards the eye) and up directions in world
+    /// space: the parts are lit from the camera (R309), as PrusaSlicer and
+    /// Orca light them, so the side in view is never left in shadow.
+    pub(super) view_back: [f32; 4],
+    pub(super) view_up: [f32; 4],
+    /// The variable layer height tool's shading (R355): `.x` the plate's
+    /// top in mm (0 when the tool is closed), `.y` the print's layer
+    /// height, `.z` the thinnest layer, `.w` the pointer's height (< 0 none).
+    pub(super) layer_shading: [f32; 4],
+    /// 512 samples over the plate's height, two to a row: the layer height
+    /// there and the layers below.
+    pub(super) layer_samples: [[f32; 4]; 256],
+}
+
+/// [`FrameUniforms::layer_shading`] and its samples for a frame.
+pub(super) fn layer_shading(look: Option<&super::renderer_trait::LayerShading>) -> ([f32; 4], [[f32; 4]; 256]) {
+    let mut samples = [[0.0; 4]; 256];
+    let Some(look) = look else {
+        return ([0.0, 0.0, 0.0, -1.0], samples);
+    };
+    for (slot, row) in samples.iter_mut().zip(&look.samples) {
+        *slot = *row;
+    }
+    ([look.top_mm.max(1e-3), look.height_mm, look.min_mm, look.hover_mm], samples)
+}
+
+/// The camera's back and up directions for [`FrameUniforms`]: the columns
+/// of the view matrix's inverse, so a view straight down still has an up.
+pub(super) fn view_basis(camera: &ViewCamera) -> ([f32; 4], [f32; 4]) {
+    let world_from_view = camera.world_to_view().inverse();
+    let up = world_from_view.y_axis.truncate().normalize_or(Vec3::Y);
+    let back = world_from_view.z_axis.truncate().normalize_or(Vec3::Z);
+    ([back.x, back.y, back.z, 0.0], [up.x, up.y, up.z, 0.0])
 }
 
 /// Packs each plate's wall bits, in plate order, into
@@ -119,7 +153,7 @@ mod tests {
 
     #[test]
     fn the_uniforms_keep_the_shaders_layout() {
-        // A 4x4 matrix and eight 16-byte rows: 192 bytes.
-        assert_eq!(size_of::<FrameUniforms>(), 64 + 8 * 16);
+        // A 4x4 matrix, eleven 16-byte rows and 256 sample rows.
+        assert_eq!(size_of::<FrameUniforms>(), 64 + 11 * 16 + 256 * 16);
     }
 }

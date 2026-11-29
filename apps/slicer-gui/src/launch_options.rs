@@ -22,6 +22,18 @@ pub(crate) struct LaunchOptions {
     pub auto_drains: bool,
     pub fill_plate: bool,
     pub auto_prepare: bool,
+    /// Scales the opened model to fit the printer (as Scale to fit does) before anything else.
+    pub scale_to_fit: bool,
+    /// Auto prepare's mode for this run (`functional`, `hybrid` or `artistic`): automated runs do
+    /// not read the saved one.
+    pub prepare_mode: Option<String>,
+    /// Saves the plate as a project here when the run is done (beside the screenshot).
+    pub save_project: Option<PathBuf>,
+    /// With the Stack tiers panel (`--verify-input panel-stack`): this many tiers, or as many as fit.
+    pub stack_tiers: Option<i32>,
+    /// The gap between parts for Arrange, Fill plate and Auto prepare, mm (a
+    /// stacking run otherwise leaves leg-wide aisles).
+    pub arrange_gap: Option<String>,
     pub mirror: Option<i32>,
     pub verify_printer_error: bool,
     pub verify_measure: bool,
@@ -103,6 +115,10 @@ impl LaunchOptions {
                 result.auto_prepare = true;
                 continue;
             }
+            if flag == "--scale-to-fit" {
+                result.scale_to_fit = true;
+                continue;
+            }
             if flag == "--slice-all" {
                 result.slice_all = true;
                 continue;
@@ -182,6 +198,7 @@ impl LaunchOptions {
                             | "popup-export"
                             | "popup-navigation"
                             | "popup-more"
+                            | "popup-prepare"
                             | "hub-home"
                             | "confirm"
                             | "setup-0"
@@ -192,7 +209,10 @@ impl LaunchOptions {
                             | "hub-project"
                             | "panel-hollow"
                             | "panel-supports"
+                            | "panel-variable-layers"
+                            | "panel-stack"
                             | "chooser-printer"
+                            | "chooser-resin"
                             | "object-panel-hidden"
                             | "place-face"
                             | "cube-face"
@@ -236,11 +256,14 @@ impl LaunchOptions {
                 "--theme" if matches!(string.as_str(), "light" | "dark") => {
                     result.theme = Some(string)
                 }
-                "--preview-view" if matches!(string.as_str(), "2d" | "3d") => {
+                "--preview-view" if matches!(string.as_str(), "2d" | "3d" | "sim") => {
                     result.preview_view = Some(string)
                 }
                 "--workspace" if matches!(string.as_str(), "prepare" | "preview") => {
                     result.workspace = Some(string)
+                }
+                "--prepare-mode" if matches!(string.as_str(), "functional" | "hybrid" | "artistic") => {
+                    result.prepare_mode = Some(string)
                 }
                 "--risk-jump" => {
                     result.risk_jump = Some(
@@ -287,6 +310,18 @@ impl LaunchOptions {
                 "--layer-height" => result.layer_height = Some(string),
                 "--screenshot" => result.screenshot = Some(value.into()),
                 "--dump-state" => result.dump_state = Some(value.into()),
+                "--save-project" => result.save_project = Some(value.into()),
+                "--arrange-gap" => {
+                    if !string.parse::<f64>().is_ok_and(|g| g.is_finite() && g >= 0.0) {
+                        return Err(LaunchError("Invalid arrange gap".into()));
+                    }
+                    result.arrange_gap = Some(string)
+                }
+                "--stack-tiers" => {
+                    result.stack_tiers = Some(
+                        string.parse().ok().filter(|n: &i32| *n >= 2).ok_or_else(|| LaunchError("Invalid stack tiers".into()))?,
+                    )
+                }
                 _ => {
                     return Err(LaunchError(format!(
                         "Invalid option or value: {flag} {string}"

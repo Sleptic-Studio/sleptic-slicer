@@ -1,0 +1,2 @@
+<!-- SPDX-License-Identifier: LicenseRef-Sleptic-Source-1.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"><path d="M3 7.5h18M3 14.5h18M3 21h18"/><path d="M6 7.5v7M18 7.5v7M6 14.5V21M18 14.5V21"/></g><g fill="#ffffff"><rect x="8" y="3" width="3" height="3.5" rx="0.6"/><rect x="13" y="3" width="3" height="3.5" rx="0.6"/><rect x="8" y="10" width="3" height="3.5" rx="0.6"/><rect x="13" y="10" width="3" height="3.5" rx="0.6"/></g></svg>

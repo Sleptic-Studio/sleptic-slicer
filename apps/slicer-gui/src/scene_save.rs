@@ -108,6 +108,20 @@ impl ProjectSnapshot {
         })
     }
 
+    /// [`Self::of_document`] without the slices: a crash snapshot keeps the
+    /// plate and its settings, and slicing again remakes the slices. Kept,
+    /// a 306-part stack's 7 GB of slices were written every two minutes,
+    /// and working out whether they still fitted froze the window 6 s.
+    pub(crate) fn of_document_without_slices(document: &SceneDocument, payload: ProjectPayload, target: PathBuf) -> Option<Self> {
+        document.read_scene(|spatial| ProjectSnapshot { scene: spatial.graph().clone(), payload, slices: None, target })
+    }
+
+    /// Whether the snapshot keeps slices.
+    #[cfg(test)]
+    pub(crate) fn keeps_slices(&self) -> bool {
+        self.slices.is_some()
+    }
+
     /// Plate `index` (counted from 1) on its own with its slices, as a
     /// project that opens by itself.
     pub(crate) fn of_plate(document: &SceneDocument, index: usize, sliced: &SliceResult, target: PathBuf) -> Option<Self> {
@@ -182,9 +196,14 @@ impl ProjectSnapshot {
 /// and resin give the layers, and the document says whether its slices
 /// match them. A profile missing or not resolving keeps none.
 fn slices_worth_keeping(document: &SceneDocument, payload: &ProjectPayload, scene: &Scene) -> Option<(PlateSlices, String)> {
+    // No slice held, nothing to keep: the layers are not worked out (they
+    // take every part's height; on a 306-part stack the recovery snapshot
+    // froze the window 6 s mid-slice working them out for nothing).
+    document.layer_total()?;
     let printer = payload.printer.as_ref()?;
     let resin = payload.resin.as_ref()?;
-    let layers = layers_for_choice(printer, resin, document.chosen_first_layer(), scene).ok()?;
+    let overrides = document.process_overrides.borrow().clone();
+    let layers = layers_for_choice(printer, resin, document.chosen_first_layer(), scene, &overrides).ok()?;
     document.slices_to_save(&layers)
 }
 

@@ -338,7 +338,7 @@ fn accurate_bottom_transition_and_normal_layers() {
     let profile = SliceProfile::new(
         *options(3).build_volume(),
         *options(3).pixel_resolution(),
-        *options(3).layer_schedule(),
+        options(3).layer_schedule().clone(),
         Mirror::default(),
         AaLevel::X4,
         PackingMode::None,

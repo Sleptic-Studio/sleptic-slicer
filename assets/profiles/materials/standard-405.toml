@@ -13,6 +13,7 @@ density_g_ml = 1.1
 transition_layers = 0
 light_off_delay_s = 0.0
 bottom_layer_count = 5
+price_per_liter = 32.99
 support_overhang_angle_deg = 45.0
 
 [defaults.scale_compensation_pct]

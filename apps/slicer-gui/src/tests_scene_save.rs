@@ -221,12 +221,12 @@ fn hold_slice(doc: &SceneDocument, printer: &PrinterId, resin: &MaterialId) {
     use crate::slice_projection::resolve_current_profile;
     use sc_sl1cer::contour::{ContourLayer, ContourStack};
     let scene = doc.read_scene(|s| s.graph().clone()).unwrap();
-    let profile = resolve_current_profile(printer, resin, None, AaLevel::Off, &scene).unwrap();
-    let schedule = *profile.layer_schedule();
+    let profile = resolve_current_profile(printer, resin, None, AaLevel::Off, &scene, &Default::default()).unwrap();
+    let schedule = profile.layer_schedule().clone();
     let token = sc_print_glue::slice_input_fingerprint(&scene, &schedule).unwrap().to_token();
     let layers = (0..schedule.total_layers()).map(|_| ContourLayer::new(0.05, vec![])).collect();
     doc.keep_slice(SliceResult {
-        merged: ContourStack::new_unchecked(layers),
+        merged: Arc::new(ContourStack::new_unchecked(layers)),
         schedule,
         token,
         params: SliceParams {
@@ -276,4 +276,24 @@ fn a_prepared_save_writes_on_its_own_reporting_each_phase_in_order() {
     // Serialize, then compress, then writing: one run of each.
     phases.dedup();
     assert_eq!(phases, [WriteStep::Serialize, WriteStep::Compress, WriteStep::Writing]);
+}
+
+/// A crash snapshot keeps the plate, not its slices: slicing again remakes
+/// them (a 306-part stack's 7 GB of slices were written every two minutes,
+/// and checking they still fitted froze the window 6 s). A save keeps them.
+#[test]
+fn a_recovery_snapshot_leaves_the_slices_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mars = printer("anycubic-photon-mono-m7-pro-pwsz");
+    let clear = resin("anycubic-craftsman");
+    let doc = from_mesh(dir.path().join("widget.stl"));
+    assert!(doc.choose_printer(Some(mars.clone())));
+    hold_slice(&doc, &mars, &clear);
+    let payload = doc.project_payload(Some(mars.clone()), Some(clear.clone()));
+    let saved = ProjectSnapshot::of_document(&doc, payload.clone(), dir.path().join("save.3mf")).unwrap();
+    assert!(saved.keeps_slices(), "a save keeps its slices");
+    let crash = ProjectSnapshot::of_document_without_slices(&doc, payload, dir.path().join("crash.3mf")).unwrap();
+    assert!(!crash.keeps_slices());
+    let recovery = include_str!("recovery.rs");
+    assert!(recovery.contains("ProjectSnapshot::of_document_without_slices("), "recovery takes the slice-less snapshot");
 }

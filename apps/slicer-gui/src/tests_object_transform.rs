@@ -23,3 +23,15 @@ fn shear_is_never_silently_decomposed() {
     assert!(components(t).is_none());
     assert!(edit(t, false, 0, 10.0).is_none());
 }
+#[test]
+fn a_uniform_scale_sets_all_three_axes_in_one_edit() {
+    let t = Transform3D::Affine(AffineTransform3D::from_translation([2.0, 3.0, 4.0]));
+    let t = edit(t, false, 2, 30.0).unwrap();
+    let t = edit(t, true, ALL_AXES, 250.0).unwrap();
+    let (angles, scales) = components(t).unwrap();
+    assert!(scales.iter().all(|s| (s - 250.0).abs() < 1e-8), "{scales:?}");
+    assert!((angles[2] - 30.0).abs() < 1e-8, "the rotation stays");
+    // All axes is a scale edit only.
+    assert!(edit(t, false, ALL_AXES, 10.0).is_none());
+    assert!(edit(t, true, 4, 10.0).is_none());
+}

@@ -945,7 +945,9 @@ fn repair_work_isolated_from_external_snapshot_and_inline_alias() {
     assert_eq!(arc.faces[0].normal.coords(), [0.; 3]);
     assert!(Arc::ptr_eq(snapshot.leaf_mesh_arc(inline).unwrap(), &arc));
     assert!(!Arc::ptr_eq(s.leaf_mesh_arc(resource_leaf).unwrap(), &arc));
-    assert!(!Arc::ptr_eq(
+    // The two still share one mesh, repaired once: a project's part (a
+    // resource) and its Fill plate copies (inline) stay copies.
+    assert!(Arc::ptr_eq(
         s.leaf_mesh_arc(inline).unwrap(),
         s.leaf_mesh_arc(resource_leaf).unwrap()
     ));
@@ -1109,6 +1111,42 @@ fn every_error_display_template() {
     );
 }
 
+/// Fill plate copies share their part's mesh; repaired, they must still share
+/// one mesh (support generation pastes a copy's supports only when it does),
+/// with the bytes and report each would get repaired on its own.
+#[test]
+fn leaves_sharing_a_mesh_still_share_it_after_repair() {
+    let mut m = mesh();
+    m.faces[0].normal = Normal::new([0.; 3]);
+    let arc = Arc::new(m.clone());
+    let mut s = Scene::new();
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| {
+            s.add_leaf(None, shift(10. * f64::from(i), 0., 0.), LeafPayload::Mesh(arc.clone()))
+                .unwrap()
+        })
+        .collect();
+    let snapshot = s.clone();
+    let passes = RepairPasses {
+        face_normals: true,
+        ..RepairPasses::default()
+    };
+    let out = s.repair_meshes(passes);
+    assert_eq!(out.len(), 3);
+    assert!(!out[0].fixes.is_empty(), "{out:?}");
+    let first = s.leaf_mesh_arc(ids[0]).unwrap();
+    assert!(!Arc::ptr_eq(first, &arc), "the snapshot keeps the unrepaired mesh");
+    for (o, &id) in out.iter().zip(&ids) {
+        assert!(Arc::ptr_eq(first, s.leaf_mesh_arc(id).unwrap()), "copies split apart");
+        assert_eq!(o.target, MeshTarget::InlineLeaf(id));
+        assert_eq!((&o.fixes, &o.refusal, o.edge_manifold_after), (&out[0].fixes, &out[0].refusal, out[0].edge_manifold_after));
+    }
+    assert!(Arc::ptr_eq(snapshot.leaf_mesh_arc(ids[2]).unwrap(), &arc));
+    let mut alone = Scene::from(m);
+    let single = alone.repair_meshes(passes);
+    assert_eq!(single[0].fixes, out[0].fixes);
+    assert_eq!(alone.mesh_at_leaf(alone.roots()[0]).unwrap().faces, first.faces);
+}
 #[test]
 fn unique_and_shared_repair_paths_have_identical_reports_and_bytes() {
     let clean = IndexedMesh::new(None, vec![], vec![]);
@@ -1297,4 +1335,113 @@ fn repair_reports_each_stored_mesh_target_in_order() {
         vec![MeshTarget::Resource(resource), MeshTarget::InlineLeaf(inline)]
     );
     assert!(Scene::new().repair_meshes(RepairPasses::default()).is_empty());
+}
+
+// A part baked into storage that held another part is the part baked
+// afresh: moved, mirrored or left in place, large enough to bake in
+// parallel or not.
+#[test]
+fn baking_into_kept_storage_is_baking_afresh() {
+    let small = mesh();
+    let mut big = mesh();
+    while big.vertices.len() < 20_000 {
+        let n = big.vertices.len() as u32;
+        let copy: Vec<_> = big.vertices.iter().map(|v| {
+            let [x, y, z] = v.coords();
+            Vertex::new([x + 1.5, y, z * 1.25])
+        }).collect();
+        let faces: Vec<_> = big.faces.iter().map(|f| {
+            let mut f = f.clone();
+            f.vertices = f.vertices.map(|i| i.offset(n));
+            f
+        }).collect();
+        big.vertices.extend(copy);
+        big.faces.extend(faces);
+    }
+    let places = [
+        Transform3D::Identity,
+        Transform3D::Affine(AffineTransform3D::from_translation([2.0, -1.0, 0.5]).compose(&AffineTransform3D::from_rotation_z(0.3))),
+        Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([-1.0, 1.0, 2.0])),
+    ];
+    let mut kept = IndexedMesh::new(None, Vec::new(), Vec::new());
+    for mesh in [&big, &small, &big] {
+        for place in &places {
+            bake_mesh_into(mesh, place, &mut kept).unwrap();
+            assert_eq!(kept, bake_mesh_to_world(mesh, place).unwrap());
+        }
+    }
+}
+
+// The scene's boxes are every part's box, the parts measured at once and
+// a shared mesh's own box once: the same boxes as part by part, for parts
+// moved, turned (whose every vertex counts for the tight box) or not.
+#[test]
+fn scene_boxes_measured_at_once_are_the_part_by_part_boxes() {
+    let shared = Arc::new(mesh());
+    let mut scene = Scene::new();
+    let places = [
+        Transform3D::Identity,
+        Transform3D::Affine(AffineTransform3D::from_translation([3.0, 0.5, 1.0])),
+        Transform3D::Affine(AffineTransform3D::from_translation([-6.0, 4.0, 0.0]).compose(&AffineTransform3D::from_rotation_z(0.7))),
+        Transform3D::Affine(AffineTransform3D::from_rotation_x(0.4).compose(&AffineTransform3D::from_non_uniform_scale([-1.0, 1.0, 2.0]))),
+    ];
+    for place in places {
+        let id = scene.add_leaf(None, place, LeafPayload::Mesh(shared.clone())).unwrap();
+        scene.add_root(id).unwrap();
+    }
+    let by_part = |tight: bool| {
+        let mut bounds = sc_mesh_core::Aabb::empty();
+        for place in &places {
+            let local = shared.local_aabb().unwrap();
+            match place {
+                Transform3D::Identity => bounds.union(&local),
+                Transform3D::Affine(a) if tight && a.linear().iter().any(|row| row.iter().filter(|&&v| v != 0.).count() > 1) => {
+                    for v in &shared.vertices {
+                        bounds.extend(place.apply_to_vertex(*v));
+                    }
+                }
+                Transform3D::Affine(a) => bounds.union(&local.transformed_arvo(a)),
+            }
+        }
+        bounds
+    };
+    assert_eq!(scene.tight_aabb().unwrap().unwrap(), by_part(true));
+    assert_eq!(scene.aabb().unwrap().unwrap(), by_part(false));
+    assert!(Scene::new().tight_aabb().unwrap().is_none());
+}
+
+// The scene's parts merged into one mesh are baked at once and laid end to
+// end in leaf order: the mesh one-after-another baking gives.
+#[test]
+fn merged_parts_are_the_parts_baked_one_after_another() {
+    let shared = Arc::new(mesh());
+    let mut scene = Scene::new();
+    for (i, place) in [
+        Transform3D::Identity,
+        Transform3D::Affine(AffineTransform3D::from_translation([3.0, 0.5, 1.0])),
+        Transform3D::Affine(AffineTransform3D::from_non_uniform_scale([-1.0, 1.0, 2.0])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = if i == 1 { Arc::new(mesh()) } else { shared.clone() };
+        let id = scene.add_leaf(None, place, LeafPayload::Mesh(m)).unwrap();
+        scene.add_root(id).unwrap();
+    }
+    let mut vertices = vec![];
+    let mut faces = vec![];
+    scene
+        .for_each_expanded_leaf(CsgPolicy::Refuse, |_, t, m| {
+            let baked = bake_mesh_to_world(m, t)?;
+            let offset = vertices.len() as u32;
+            vertices.extend(baked.vertices);
+            faces.extend(baked.faces.into_iter().map(|mut f| {
+                f.vertices = f.vertices.map(|v| v.offset(offset));
+                f
+            }));
+            Ok::<_, SceneError>(())
+        })
+        .unwrap();
+    assert_eq!(scene.merge_meshes().unwrap().unwrap(), IndexedMesh::new(None, vertices, faces));
+    assert!(Scene::new().merge_meshes().unwrap().is_none());
 }

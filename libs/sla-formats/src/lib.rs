@@ -4,6 +4,7 @@ pub mod debug;
 pub mod error;
 pub mod format;
 pub mod gcode_zip;
+pub mod native;
 pub mod options;
 pub mod threemf;
 pub mod write;

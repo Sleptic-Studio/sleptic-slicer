@@ -76,9 +76,14 @@ pub(crate) fn printer_choices(catalog: &[CatalogPrinter]) -> Vec<(PrinterId, Str
     catalog.iter().map(|p| (p.id.clone(), printer_caption(&p.printer_maker, &p.name))).collect()
 }
 
-/// Every catalog resin as an `(id, caption)` choice.
+/// Every catalog resin as an `(id, caption)` choice; the built-in ones are
+/// not offered (R314).
 pub(crate) fn resin_choices(catalog: &[CatalogResin]) -> Vec<(MaterialId, String)> {
-    catalog.iter().map(|r| (r.id.clone(), resin_caption(&r.brand, &r.name))).collect()
+    catalog
+        .iter()
+        .filter(|r| !r.is_builtin())
+        .map(|r| (r.id.clone(), resin_caption(&r.brand, &r.name)))
+        .collect()
 }
 
 /// A profile as the full chooser sorts it: under its brand, then its group
@@ -177,6 +182,34 @@ pub(crate) fn chooser_lines<Id: Clone>(
     lines
 }
 
+/// A brand's groups (a printer's series, a resin's kind) as the chooser's
+/// cards (R293: a brand's whole list was one long scroll): each group's name,
+/// how many items it holds and its first item (for the card's picture), in
+/// the chooser's order. Items without a group make one unnamed group.
+pub(crate) fn chooser_groups<Id: Clone>(items: &[ChooserItem<Id>], brand: &str) -> Vec<(String, usize, Id)> {
+    let mut kept: Vec<&ChooserItem<Id>> =
+        items.iter().filter(|item| item.brand.eq_ignore_ascii_case(brand)).collect();
+    kept.sort_by_cached_key(|item| (natural(&item.group), natural(&item.label)));
+    let mut groups: Vec<(String, usize, Id)> = Vec::new();
+    for item in kept {
+        match groups.last_mut() {
+            Some((name, count, _)) if name.eq_ignore_ascii_case(item.group.trim()) => *count += 1,
+            _ => groups.push((item.group.trim().to_owned(), 1, item.id.clone())),
+        }
+    }
+    groups
+}
+
+/// The items of one brand's group, by name, without headings.
+pub(crate) fn chooser_group_lines<Id: Clone>(items: &[ChooserItem<Id>], brand: &str, group: &str) -> Vec<ChooserLine<Id>> {
+    let mut kept: Vec<&ChooserItem<Id>> = items
+        .iter()
+        .filter(|item| item.brand.eq_ignore_ascii_case(brand) && item.group.trim().eq_ignore_ascii_case(group.trim()))
+        .collect();
+    kept.sort_by_cached_key(|item| natural(&item.label));
+    kept.into_iter().map(|item| ChooserLine::Choice { id: item.id.clone(), label: item.label.clone() }).collect()
+}
+
 /// Every catalog printer as a chooser item: its maker, its series and its
 /// name without the maker.
 pub(crate) fn printer_items(catalog: &[CatalogPrinter]) -> Vec<ChooserItem<PrinterId>> {
@@ -203,6 +236,9 @@ pub(crate) fn resin_kind_label(family: &str) -> String {
         "plant-based" => tr!("Plant-based").to_string(),
         "engineering" => tr!("Engineering").to_string(),
         "clear" => tr!("Clear").to_string(),
+        "castable" => tr!("Castable").to_string(),
+        "high-temp" => tr!("High temperature").to_string(),
+        "dental" => tr!("Dental").to_string(),
         "" | "other" => tr!("Other").to_string(),
         other => other.to_owned(),
     }
@@ -212,6 +248,7 @@ pub(crate) fn resin_kind_label(family: &str) -> String {
 pub(crate) fn resin_items(catalog: &[CatalogResin]) -> Vec<ChooserItem<MaterialId>> {
     catalog
         .iter()
+        .filter(|r| !r.is_builtin())
         .map(|r| ChooserItem {
             id: r.id.clone(),
             brand: r.brand.trim().to_owned(),

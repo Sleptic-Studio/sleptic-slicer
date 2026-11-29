@@ -3,7 +3,7 @@ id = "sunlu-water-washable"
 brand = "Sunlu"
 family = "water-washable"
 name = "Water Washable Resin"
-profile_version = "1.0.0"
+profile_version = "1.1.0"
 
 [intent]
 target_layer_height_mm = 0.05
@@ -11,6 +11,7 @@ target_layer_height_mm = 0.05
 [defaults]
 density_g_ml = 1.1
 bottom_layer_count = 5
+price_per_liter = 21.99
 support_overhang_angle_deg = 45.0
 
 [defaults.scale_compensation_pct]
@@ -19,8 +20,9 @@ y = 0.0
 z = 0.0
 
 [per_printer.generic-machine]
-normal_exposure_sec = 2.5
-bottom_exposure_sec = 30.0
-lift_distance_mm = 6.0
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 35.0
+bottom_layer_count = 8
+lift_distance_mm = 8.0
 lift_speed_mm_min = 60.0
 retract_speed_mm_min = 150.0

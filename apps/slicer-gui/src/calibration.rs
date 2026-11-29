@@ -160,6 +160,7 @@ pub(crate) fn wire(ui: &MainWindow, ctrl: Rc<ViewController>, prefs: Rc<Preferen
                     intent: *effective.intent(),
                     defaults: *effective.defaults(),
                     per_printer: effective.per_printer().clone(),
+                    variants: effective.variants.clone(),
                 };
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -253,6 +254,7 @@ fn wire_overhang(ui: &MainWindow, ctrl: Rc<ViewController>, prefs: Rc<Preference
                     intent: *effective.intent(),
                     defaults: *effective.defaults(),
                     per_printer: effective.per_printer().clone(),
+                    variants: effective.variants.clone(),
                 };
                 let name = format!("{} - overhang {angle:.0}", source.identity.name);
                 let mut existing = BTreeSet::new();

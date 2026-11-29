@@ -77,7 +77,7 @@ fn slice(geometry: Revision, count: u32) -> SliceResult {
         PackingMode::None,
     );
     SliceResult {
-        merged: ContourStack::new(vec![ContourLayer::new(0.05, vec![])]).unwrap(),
+        merged: Arc::new(ContourStack::new(vec![ContourLayer::new(0.05, vec![])]).unwrap()),
         schedule: layers(count, 0.05),
         token: "sample-token".into(),
         params: SliceParams {

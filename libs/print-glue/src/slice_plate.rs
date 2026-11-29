@@ -60,6 +60,17 @@ impl<'a> PlateJob<'a> {
     /// The profile the job slices with: the selection's layers for this
     /// scene, with the job's accuracy settings over the material's.
     pub fn profile(&self) -> Result<SliceProfile, UnsliceableSelection> {
+        Ok(crate::adaptive_layers::with_variable_layers(
+            self.base_profile()?,
+            self.scene,
+            &self.params.process_overrides,
+        ))
+    }
+
+    /// The profile before variable layers: the print's own uniform layers
+    /// with the job's accuracy settings. The variable layer height tool
+    /// (R355) builds its live layers from it.
+    pub fn base_profile(&self) -> Result<SliceProfile, UnsliceableSelection> {
         let choice = self.params;
         let layers = slice_profile_for_selection(
             self.scene,
@@ -80,7 +91,7 @@ impl<'a> PlateJob<'a> {
 
     /// Only the layers the job would have: no slicing, no rasterizing.
     pub fn schedule(&self) -> Result<LayerSchedule, UnsliceableSelection> {
-        self.profile().map(|profile| *profile.schedule())
+        self.profile().map(|profile| profile.schedule().clone())
     }
 
     /// Slices the plate. A part that is not a closed solid fails the slice,

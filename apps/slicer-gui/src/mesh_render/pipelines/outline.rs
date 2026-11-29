@@ -36,6 +36,7 @@ impl OutlinePipeline {
                 depth: None,
                 samples: 1,
                 blend: None,
+                color_writes: true,
             };
             let layout = pipeline_layout(device, "mesh-viewer outline pll", &[&bind_group_layout]);
             OutlinePipeline { pipeline: render_pipeline(device, &layout, recipe), bind_group_layout }

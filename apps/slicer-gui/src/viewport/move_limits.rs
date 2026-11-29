@@ -26,18 +26,30 @@ pub(super) fn clamp_move_edit(
     let Some(mut bounds) = leaf.transformed_aabb(old_world) else {
         return proposed_after;
     };
+    let offset = |t: Transform3D| match t {
+        Transform3D::Identity => [0.0; 3],
+        Transform3D::Affine(a) => *a.translation(),
+    };
+    // Supports follow their model on every edit, so during a drag they
+    // already stand where the part was last frame, not where `before`
+    // puts it. Shift them back by the part's move since `before`, or the
+    // box spans both places and the part hits a wall too early.
+    let now = offset(parent.compose(&leaf.local_transform()));
+    let start = offset(old_world);
+    let back = [start[0] - now[0], start[1] - now[1], start[2] - now[2]].map(|v| v as f32);
     for id in crate::scene_document::owned_support_ids(spatial.graph(), node_id) {
         if let Some(other) = spatial
             .leaf(id)
             .and_then(|q| q.transformed_aabb(q.world_transform()))
         {
-            bounds.union(&other);
+            let shift = |v: sc_mesh_core::primitives::Vertex| {
+                let c = v.coords();
+                sc_mesh_core::primitives::Vertex::new([c[0] + back[0], c[1] + back[1], c[2] + back[2]])
+            };
+            let moved = sc_mesh_core::aabb::Aabb::from_min_max(shift(other.min()), shift(other.max()));
+            bounds.union(&moved);
         }
     }
-    let offset = |t: Transform3D| match t {
-        Transform3D::Identity => [0.0; 3],
-        Transform3D::Affine(a) => *a.translation(),
-    };
     let a = offset(old_world);
     let b = offset(new_world);
     let requested = Vec3::new(

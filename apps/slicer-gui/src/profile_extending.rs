@@ -75,6 +75,7 @@ pub(crate) fn extension_with_calibration(
             intent: Default::default(),
             defaults: Default::default(),
             per_printer: Default::default(),
+            variants: Vec::new(),
         }
     };
     file.per_printer.insert(printer.clone(), calibration);

@@ -3,7 +3,8 @@
 import { Palette } from "std-widgets.slint";
 export global ShellTheme {
     in-out property <bool> light: false;
-    // Sleptic palette: neutral greys and white, one primary-blue accent.
+    // Sleptic palette: neutral greys and white; the accent is the area's
+    // colour (blue, yellow or red, see `area`).
     // Red (error/islands) and yellow (warning) are reserved for meaning;
     // supports are a light neutral grey so they read apart from the model.
     out property <color> background: light ? #f3f4f6 : #1b1c1f;
@@ -15,9 +16,19 @@ export global ShellTheme {
     out property <color> support: #c9ced6;
     // Lit area of a layer in the 2D layer view.
     out property <color> layer-fill: light ? #4b5563 : #d5d9df;
-    out property <color> accent: light ? #1565c0 : #2f81f7;
-    // Text and icons drawn on an accent fill (primary buttons).
-    out property <color> accent-text: #ffffff;
+    // Sand, from the castle logo (R299): one warm accent on neutral greys
+    // for the main button, the open tab, toggles and selections. Blue,
+    // yellow and red stay small accents (the workspace tab's underline, the
+    // icons' meanings), so no one colour floods the app.
+    out property <color> accent: light ? #8a6131 : #d4b183;
+    // Text and icons on a sand fill: dark on the light sand, white on the
+    // deeper one of the light theme.
+    out property <color> accent-text: light ? #ffffff : #1c1e21;
+    // The workspace's own colour (R293): 0 blue (Prepare), 1 yellow
+    // (Preview), 2 red (Device), 3 none (Project), 4 sand (Home, R304). Only the open workspace
+    // tab wears it.
+    in-out property <int> area: 0;
+    out property <color> area-color: area == 1 ? icon-yellow : area == 2 ? icon-red : area == 3 ? muted : area == 4 ? accent : icon-blue;
     // Sleptic's three colours, each with one meaning (R94; R53 spread them
     // evenly over every icon, which said nothing): blue for navigation and
     // selection (tabs, Slice, section icons, the active tool), yellow for the
@@ -30,9 +41,10 @@ export global ShellTheme {
         if tint == 0 { return icon-blue; }
         if tint == 1 { return icon-yellow; }
         if tint == 2 { return icon-red; }
+        if tint == 3 { return accent; }
         return text;
     }
-    out property <color> accent-hover: light ? #0d4fa0 : #4a93f8;
+    out property <color> accent-hover: light ? #74512a : #e0c299;
     out property <length> radius: 6px;
     // Kept equal to slice_cap.rs's SLICE_VIEW_ISLAND_RGB (island painting).
     out property <color> axis-x: #e45252;
@@ -44,7 +56,7 @@ export global ShellTheme {
     // Text/glyphs drawn onto the 3D scene (plate tool tiles); the scene
     // follows the theme (light grey bed in light mode).
     out property <color> canvas-text: light ? #2b2f36 : #e6e8eb;
-    out property <color> canvas-accent: light ? #1565c0 : #2f81f7;
+    out property <color> canvas-accent: accent;
     out property <color> dim: #888;
     out property <color> preview: light ? #dfe2e6 : #121315;
     out property <color> shadow: #00000040;

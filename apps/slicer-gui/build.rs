@@ -29,6 +29,18 @@ const UNTRANSLATED_CODE: &str = "en";
 #[cfg(windows)]
 const APP_ICON_ICO: &str = "assets/icons/sleptic.ico";
 
+/// The application manifest: only the heap choice.
+#[cfg(windows)]
+const SEGMENT_HEAP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
 fn main() {
     // Slint's resolver recurses deeply; the default 1 MiB main stack
     // overflows on Windows, so the build runs on a thread with more.
@@ -55,6 +67,11 @@ fn embed_icon_and_version() {
     println!("cargo:rerun-if-changed={APP_ICON_ICO}");
     let mut res = winresource::WindowsResource::new();
     res.set_icon(APP_ICON_ICO);
+    // The segment heap (Windows 10 2004 and later; older Windows ignore it).
+    // With the default heap, freeing a 306-part stack's slice (millions of
+    // contour rings) took 27 s, and everything that allocated meanwhile
+    // crawled with it: an Auto prepare took 28 s instead of 2.5.
+    res.set_manifest(SEGMENT_HEAP_MANIFEST);
     res.compile().expect("could not embed the icon and version in the executable");
 }
 

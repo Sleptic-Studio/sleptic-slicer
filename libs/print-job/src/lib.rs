@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 mod estimate;
 pub mod islands;
+pub mod layer_model;
 pub mod risks;
 pub use estimate::{
     estimated_cost, estimated_seconds, estimated_volume_mm3, format_cost, format_duration,
@@ -21,6 +22,7 @@ pub use islands::{
     Island, LayerAnalysis, analyze_islands, analyze_layers, cure_bleed_px, find_islands,
     has_islands, island_spans, self_supporting_reach_px,
 };
+pub use layer_model::{Component, LayerModel, ModelLayer, layer_model};
 pub use risks::{PrintRisk, RiskKind, RiskSettings, Severity, analyze_layers_with_settings};
 
 /// Per-layer process data. Speeds are mm/min and Z is the slab's top surface.
@@ -66,19 +68,29 @@ pub struct ExposureSchedule {
 impl ExposureSchedule {
     /// Build from the exact geometry layer grid, using integer nanometres for Z math.
     pub fn new(material: &MaterialResolved, grid: &LayerSchedule) -> Self {
-        let LayerSchedule::Uniform(g) = grid;
-        Self::uniform(
-            material,
-            g.total_layers().get(),
-            g.first_layer_height().value(),
-            g.layer_height().value(),
-        )
+        match grid {
+            LayerSchedule::Uniform(g) => Self::uniform(
+                material,
+                g.total_layers().get(),
+                g.first_layer_height().value(),
+                g.layer_height().value(),
+            ),
+            LayerSchedule::Variable(v) => Self::from_tops(material, v.tops_nm()),
+        }
     }
 
     pub fn uniform(m: &MaterialResolved, count: u32, first_mm: f64, height_mm: f64) -> Self {
         let first = (first_mm * 1_000_000.0).round() as i64;
         let height = (height_mm * 1_000_000.0).round() as i64;
-        let layers = (0..count)
+        let tops: Vec<i64> = (0..i64::from(count)).map(|i| first + i * height).collect();
+        Self::from_tops(m, &tops)
+    }
+
+    /// One layer per top (whole nanometres, rising): its height is the
+    /// distance from the layer below. Variable layers (R282) keep the
+    /// resin's exposure: they are never thicker than its layer height.
+    pub fn from_tops(m: &MaterialResolved, tops: &[i64]) -> Self {
+        let layers = (0..tops.len() as u32)
             .map(|i| {
                 let is_bottom = i < m.bottom_layer_count;
                 let t = i.saturating_sub(m.bottom_layer_count);
@@ -94,8 +106,8 @@ impl ExposureSchedule {
                 } else {
                     normal
                 };
-                let z_nm = first + i64::from(i) * height;
-                let height_nm = if i == 0 { first } else { height };
+                let z_nm = tops[i as usize];
+                let height_nm = if i == 0 { z_nm } else { z_nm - tops[i as usize - 1] };
                 let fallback = sc_print_profiles::motion::Motion::legacy(m);
                 let normal = fallback.overlay(m.motion.normal);
                 let bottom = normal.overlay(m.motion.bottom);
@@ -209,7 +221,7 @@ pub fn raster_volume_ml(stack: &ContourStack, profile: &SliceProfile) -> f64 {
     let map =
         PixelMap::new(b.x(), b.y(), *r, profile.mirror()).with_calibration(profile.calibration());
     let area = b.x_mm() * b.y_mm() / (f64::from(r.x()) * f64::from(r.y()));
-    let LayerSchedule::Uniform(grid) = profile.layer_schedule();
+    let grid = profile.layer_schedule();
     stack
         .layers()
         .iter()
@@ -222,11 +234,7 @@ pub fn raster_volume_ml(stack: &ContourStack, profile: &SliceProfile) -> f64 {
                 .iter()
                 .map(|r| f64::from(r.value) * f64::from(r.length) / 255.0)
                 .sum();
-            let height = if i == 0 {
-                grid.first_layer_height().value()
-            } else {
-                grid.layer_height().value()
-            };
+            let height = grid.height_mm(i);
             alpha * area * height / 1000.0
         })
         .sum()

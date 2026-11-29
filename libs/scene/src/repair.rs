@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Sleptic-Source-1.0
 //! Shared targets are assessed before copy-on-write; unique targets repair in place.
 use crate::{LeafPayload, NodeKind, Scene, mesh_health::sound, mesh_targets::MeshTarget};
+use sc_mesh_core::IndexedMesh;
 use sc_mesh_core::indexed_mesh::{MeshFix, RepairAssessment, RepairPasses, RepairRefusal, assess_repair};
 use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq)]
@@ -13,25 +14,28 @@ pub struct SceneRepairOutcome {
 }
 impl Scene {
     pub fn repair_meshes(&mut self, passes: RepairPasses) -> Vec<SceneRepairOutcome> {
-        let mut pending = self.mesh_targets().into_iter();
+        let pending = self.mesh_targets();
         let mut outcomes = Vec::with_capacity(pending.len());
-        while let Some(target) = pending.next() {
+        // Targets that share one mesh (Fill plate copies, and the part they
+        // copy, which a project keeps as a mesh resource) are repaired once
+        // and keep sharing the result. Copy-on-write per leaf gave every
+        // copy its own repaired mesh: support generation no longer knew them
+        // for copies and planned each one again (a filled plate of Benchies:
+        // nine plans, a different set of supports on each copy), and the same
+        // mesh was repaired once per copy. Repair is deterministic, so each
+        // leaf gets exactly the bytes and report it got repaired on its own.
+        let mut repaired: Vec<(Arc<IndexedMesh>, Arc<IndexedMesh>, SceneRepairOutcome)> = Vec::new();
+        for target in pending {
+            if let Some(arc) = self.target_arc_mut(target)
+                && let Some((_, after, outcome)) = repaired.iter().find(|(before, _, _)| Arc::ptr_eq(before, arc))
+            {
+                *arc = Arc::clone(after);
+                outcomes.push(SceneRepairOutcome { target, ..outcome.clone() });
+                continue;
+            }
             // A unique allocation needs no assessment to avoid a copy. Repair's
             // own policy preserves clean/refused bytes and supplies the same report.
-            let arc = match target {
-                MeshTarget::Resource(id) => {
-                    self.meshes.get_mut(id.index()).and_then(Option::as_mut)
-                }
-                MeshTarget::InlineLeaf(id) => self
-                    .nodes
-                    .get_mut(id.index())
-                    .and_then(Option::as_mut)
-                    .and_then(|node| match &mut node.kind {
-                        NodeKind::Leaf(LeafPayload::Mesh(arc)) => Some(arc),
-                        _ => None,
-                    }),
-            };
-            if let Some(mesh) = arc.and_then(Arc::get_mut) {
+            if let Some(mesh) = self.target_arc_mut(target).and_then(Arc::get_mut) {
                 let report = mesh.repair(passes);
                 outcomes.push(SceneRepairOutcome {
                     target,
@@ -41,6 +45,7 @@ impl Scene {
                 });
                 continue;
             }
+            let before = self.target_arc_mut(target).map(|arc| Arc::clone(arc));
             let Some(mesh) = self.target_mesh(target) else {
                 continue;
             };
@@ -65,8 +70,24 @@ impl Scene {
                     }
                 }
             }
+            if let Some(before) = before
+                && let Some(after) = self.target_arc_mut(target)
+            {
+                repaired.push((before, Arc::clone(after), outcome.clone()));
+            }
             outcomes.push(outcome);
         }
         outcomes
+    }
+
+    /// The shared mesh a target holds: a resource's, or a leaf's own.
+    fn target_arc_mut(&mut self, target: MeshTarget) -> Option<&mut Arc<IndexedMesh>> {
+        match target {
+            MeshTarget::Resource(id) => self.meshes.get_mut(id.index()).and_then(Option::as_mut),
+            MeshTarget::InlineLeaf(id) => match &mut self.nodes.get_mut(id.index())?.as_mut()?.kind {
+                NodeKind::Leaf(LeafPayload::Mesh(arc)) => Some(arc),
+                _ => None,
+            },
+        }
     }
 }

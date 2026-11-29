@@ -168,3 +168,24 @@ fn degenerate_radii_are_raised_to_a_micron() {
     assert_eq!(c.eye_distance, 1e-3 * HOME_RANGE_FACTOR);
     assert_eq!(c.mm_per_pixel(FOV, 0.0), c.mm_per_pixel(FOV, 1.0));
 }
+
+/// R332: in the Top view turned any way round, panning moves along the
+/// screen as it is drawn: the pan's right and up are the view matrix's.
+/// (World Y stood in for up near the pole, so after turning the plate 90
+/// degrees dragging left moved the view up.)
+#[test]
+fn panning_in_a_turned_top_view_follows_the_screen() {
+    for turn in [0.0f32, 30.0, 90.0, 180.0, 270.0] {
+        for view in [ViewAxis::Top, ViewAxis::Bottom] {
+            let mut c = ViewCamera::new(Vec3::ZERO, 50.0);
+            c.snap_to_axis(view);
+            c.turn_by_drag(turn / 180.0 * 600.0, 0.0, 600.0);
+            let view_matrix = c.world_to_view();
+            let drawn_right = Vec3::new(view_matrix.x_axis.x, view_matrix.y_axis.x, view_matrix.z_axis.x);
+            let drawn_up = Vec3::new(view_matrix.x_axis.y, view_matrix.y_axis.y, view_matrix.z_axis.y);
+            let (right, up) = c.right_and_up();
+            assert!((right - drawn_right).length() < 1e-3, "{view:?} turned {turn}: right {right} drawn {drawn_right}");
+            assert!((up - drawn_up).length() < 1e-3, "{view:?} turned {turn}: up {up} drawn {drawn_up}");
+        }
+    }
+}

@@ -18,13 +18,31 @@ pub struct SupportSettings {
     pub contact_depth_mm: f64,
     pub lattice_raft: bool,
     pub skate_raft: bool,
+    /// A solid raft whose plate contact is square islands between vented
+    /// grooves (R282), so it pries off easily.
+    pub dimple_raft: bool,
     pub min_column_diameter_mm: f64,
     pub max_column_diameter_mm: f64,
     pub symmetric_supports: bool,
     pub tree_supports: bool,
     pub branch_angle_deg: f64,
+    /// How far an overhang-grid contact is moved off a sharp edge (a crease
+    /// or the rim of a ledge), mm; 0 leaves the grid where it falls. A tip
+    /// on an edge rounds it off when it is removed, the same tip a little
+    /// way in leaves a mark on a plain patch that sands flat. Auto prepare's
+    /// looks modes set it; island-bottom contacts never move.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edge_clearance_mm: f64,
+    /// Plan the supports with the support planner for this prepare mode
+    /// (docs/SUPPORT_REBUILD_PLAN.md) instead of the overhang grid and island
+    /// completion. Set by Auto prepare's tuning, never a user setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned: Option<crate::orient::PrepareMode>,
     #[serde(default, skip_serializing, rename = "min_island_area_mm2")]
     pub retired_min_island_area: Retired,
+}
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Retired;
@@ -51,11 +69,14 @@ impl Default for SupportSettings {
             contact_depth_mm: 0.1,
             lattice_raft: false,
             skate_raft: false,
+            dimple_raft: false,
             min_column_diameter_mm: 0.8,
             max_column_diameter_mm: 2.0,
             symmetric_supports: false,
             tree_supports: true,
             branch_angle_deg: 40.0,
+            edge_clearance_mm: 0.0,
+            planned: None,
             retired_min_island_area: Retired,
         }
     }
@@ -112,6 +133,9 @@ impl SupportSettings {
         }
         if !self.contact_depth_mm.is_finite() || self.contact_depth_mm < 0.0 {
             return Err(InvalidSupportSettings("contact_depth_mm"));
+        }
+        if !self.edge_clearance_mm.is_finite() || self.edge_clearance_mm < 0.0 {
+            return Err(InvalidSupportSettings("edge_clearance_mm"));
         }
         if !(1.0..80.0).contains(&self.branch_angle_deg) {
             return Err(InvalidSupportSettings("branch_angle_deg"));

@@ -395,12 +395,10 @@ fn sliced(document: &SceneDocument) -> SliceResult {
     use sc_print_primitives::{AaLevel, BuildVolume, Mirror, PixelResolution};
     let schedule = LayerSchedule::uniform(0.1, 0.2, 2).unwrap();
     SliceResult {
-        merged: ContourStack::new(vec![
-            ContourLayer::new(0.2, vec![]),
-            ContourLayer::new(0.3, vec![]),
-        ])
-        .unwrap(),
-        schedule,
+        merged: Arc::new(
+            ContourStack::new(vec![ContourLayer::new(0.2, vec![]), ContourLayer::new(0.3, vec![])]).unwrap(),
+        ),
+        schedule: schedule.clone(),
         token: "document-test-token".into(),
         params: SliceParams {
             printer: "printer-a".parse().unwrap(),
@@ -412,7 +410,7 @@ fn sliced(document: &SceneDocument) -> SliceResult {
         profile: SliceProfile::new(
             BuildVolume::new(10.0, 10.0, 10.0).unwrap(),
             PixelResolution::new(10, 10).unwrap(),
-            schedule,
+            schedule.clone(),
             Mirror::default(),
             AaLevel::Off,
             sc_sl1cer::profile::PackingMode::None,
@@ -424,7 +422,7 @@ fn sliced(document: &SceneDocument) -> SliceResult {
 fn held_slices_are_projected_persisted_and_invalidated_by_committed_geometry() {
     let (document, id) = opened();
     let result = sliced(&document);
-    let schedule = result.schedule;
+    let schedule = result.schedule.clone();
     let generation = document.slice_serial_now();
     document.keep_slice(result);
     assert_eq!(document.slice_serial_now(), generation.wrapping_add(1));
@@ -432,7 +430,7 @@ fn held_slices_are_projected_persisted_and_invalidated_by_committed_geometry() {
     assert_eq!(document.layer_total(), Some(2));
     assert_eq!(document.layer_top_mm(1), Some(0.30000000000000004));
     assert_eq!(document.layer_top_mm(2), None);
-    assert_eq!(document.slice_layer_schedule(), Some(schedule));
+    assert_eq!(document.slice_layer_schedule(), Some(schedule.clone()));
     assert_eq!(document.read_layer(1, |_| 7), Some(7));
     assert!(document.slice_export_data().is_some());
     assert_eq!(
@@ -1066,4 +1064,182 @@ fn undo_addition_prunes_only_the_removed_selection() {
     document.choose(Selection::from_ids(vec![first, second]));
     document.step_back().unwrap();
     assert_eq!(document.chosen().ids(), vec![first]);
+}
+
+/// R337: each plate keeps its own resin. Choosing one sets the active
+/// plate's; switching plates (Slice all switches to each in turn) brings
+/// that plate's back; a new plate starts with the resin of the plate it
+/// was added from; "Use for all plates" gives every plate this one's; undo
+/// takes a choice back.
+#[test]
+fn each_plate_keeps_its_own_resin() {
+    let resin = |s: &str| Some(MaterialId::new(s).unwrap());
+    let (document, _) = opened();
+    document.choose_resin(resin("anycubic-standard"));
+    document.add_plate();
+    let second = document.active_plate();
+    assert_eq!(document.chosen_resin(), resin("anycubic-standard"), "a new plate copies its resin");
+    document.choose_resin(resin("elegoo-standard"));
+    assert_eq!(document.plate_resins(), vec![resin("anycubic-standard"), resin("elegoo-standard")]);
+    document.set_active_plate(1);
+    assert_eq!(document.chosen_resin(), resin("anycubic-standard"));
+    document.set_active_plate(second);
+    assert_eq!(document.chosen_resin(), resin("elegoo-standard"));
+    // Undo takes the second plate's choice back.
+    document.step_back().unwrap();
+    assert_eq!(document.chosen_resin(), resin("anycubic-standard"));
+    document.choose_resin(resin("elegoo-standard"));
+    document.use_resin_for_all_plates();
+    assert_eq!(document.plate_resins(), vec![resin("elegoo-standard"); 2]);
+    document.set_active_plate(1);
+    assert_eq!(document.chosen_resin(), resin("elegoo-standard"));
+}
+
+/// R337: a plate's resin is saved with its settings; settings saved before
+/// plates had a resin still read (the plate then prints the project's).
+#[test]
+fn a_plates_resin_is_saved_with_its_settings() {
+    use sc_print_profiles::scene_overrides::PlateSettings;
+    let mut settings = PlateSettings::default();
+    settings.resin = Some(MaterialId::new("phrozen-aqua-grey-4k").unwrap());
+    let text = settings.serialize().unwrap();
+    assert_eq!(PlateSettings::parse(&text).unwrap(), settings);
+    let old = PlateSettings { resin: None, ..settings.clone() }.serialize().unwrap();
+    assert!(!old.contains("resin"));
+    assert_eq!(PlateSettings::parse(&old).unwrap().resin, None);
+}
+
+/// R338: an exposure typed in the sidebar belongs to the resin it was typed
+/// for. Changing a plate's resin drops it (the plate prints the new resin's
+/// own exposure); the layer height and other plates' values stay.
+#[test]
+fn changing_a_plates_resin_drops_values_typed_for_the_old_one() {
+    use sc_print_primitives::{PositiveFiniteMm, PositiveFiniteSec};
+    let resin = |s: &str| Some(MaterialId::new(s).unwrap());
+    let (document, _) = opened();
+    document.choose_resin(resin("anycubic-standard"));
+    document.process_overrides.borrow_mut().normal_exposure_sec = Some(PositiveFiniteSec::new(9.0).unwrap());
+    document.process_overrides.borrow_mut().layer_height_mm = Some(PositiveFiniteMm::new(0.03).unwrap());
+    document.process_changed();
+    document.add_plate();
+    let second = document.active_plate();
+    assert_eq!(document.process_overrides.borrow().normal_exposure_sec.map(|v| v.value()), Some(9.0));
+    document.choose_resin(resin("elegoo-standard"));
+    let now = *document.process_overrides.borrow();
+    assert_eq!(now.normal_exposure_sec, None, "the old resin's exposure is gone");
+    assert_eq!(now.layer_height_mm.map(|v| v.value()), Some(0.03), "the layer height stays");
+    document.set_active_plate(1);
+    assert_eq!(
+        document.process_overrides.borrow().normal_exposure_sec.map(|v| v.value()),
+        Some(9.0),
+        "the first plate keeps its own"
+    );
+    document.set_active_plate(second);
+    assert_eq!(document.process_overrides.borrow().normal_exposure_sec, None);
+}
+
+/// A kept slice's contours are one copy, shared by the plate's result, the
+/// held slice, export and saving (a 306-part stack's contours took 7 GB, and
+/// keeping the slice copied them again: 17.7 GB, and the app was killed).
+#[test]
+fn a_kept_slice_is_one_copy_of_its_contours() {
+    let document = SceneDocument::new();
+    document.take_mesh_scene(Scene::from(unit_cube_mesh()), "cube.stl".into());
+    let result = sliced(&document);
+    let contours = result.merged.clone();
+    let schedule = result.schedule.clone();
+    document.keep_slice(result);
+    let held = document.read_slice(|r| r.merged.clone()).unwrap();
+    assert!(Arc::ptr_eq(&held, &contours), "the held slice copied its contours");
+    let plate = document.plate_results.borrow().get(&document.active_plate()).map(|r| r.merged.clone()).unwrap();
+    assert!(Arc::ptr_eq(&plate, &contours), "the plate's result copied them");
+    let (export, _) = document.slice_export_data().unwrap();
+    assert!(Arc::ptr_eq(&export, &contours), "export copied them");
+    if let Some((saved, _)) = document.slices_to_save(&schedule) {
+        assert!(Arc::ptr_eq(&saved.contours, &contours), "saving copied them");
+    }
+}
+
+#[test]
+fn a_replaced_slice_frees_its_contours_off_the_window_thread() {
+    let document = SceneDocument::new();
+    document.take_mesh_scene(Scene::from(unit_cube_mesh()), "cube.stl".into());
+    document.keep_slice(sliced(&document));
+    let first = Arc::downgrade(&document.read_slice(|r| r.merged.clone()).unwrap());
+    crate::slice_result::RELEASES.with(|released| released.borrow_mut().clear());
+    document.keep_slice(sliced(&document));
+    let released: Vec<_> = crate::slice_result::RELEASES.with(|released| released.borrow_mut().drain(..).collect());
+    assert_eq!(released.len(), 1, "the replaced contours were freed on the window's thread");
+    for handle in released {
+        handle.join().unwrap();
+    }
+    assert!(first.upgrade().is_none(), "the replaced contours were kept");
+    let held = document.read_slice(|r| r.merged.clone()).unwrap();
+    assert!(!held.is_empty(), "the new slice lost its contours");
+}
+
+// The viewer asks every frame which supports are stale; asked support by
+// support, each walked the whole scene and parsed its baseline again (a
+// 306-part stack's 2,142 supports, every frame). The one-pass answer is the
+// support-by-support one: owners turned or not, a missing owner, a baseline
+// that does not parse, a support marked stale, and a legacy unowned one.
+#[test]
+fn stale_supports_in_one_pass_are_the_support_by_support_answers() {
+    let mut graph = sample(2);
+    let (kept, turned) = (graph.roots()[0], graph.roots()[1]);
+    graph.set_local_transform(turned, Transform3D::Affine(AffineTransform3D::from_rotation_z(0.3))).unwrap();
+    let identity = "owner_linear = [[1,0,0],[0,1,0],[0,0,1]]";
+    let comments = [
+        format!("sc-generated-support\nowner = {}\n{identity}\n", kept.get()),
+        format!("sc-generated-support\nowner = {}\n{identity}\n", turned.get()),
+        format!("sc-generated-support\nowner = {}\n{identity}\n", turned.get()),
+        format!("sc-generated-support\nowner = 999\n{identity}\n"),
+        format!("sc-generated-support\nowner = {}\nowner_linear = [[1,0],[0,1]]\n", turned.get()),
+        format!("sc-generated-support\nowner = {}\ngeometry_stale = true\n{identity}\n", kept.get()),
+        format!("sc-generated-support\n{identity}\n"),
+    ];
+    let mut supports = Vec::new();
+    for comment in comments {
+        let meta = sc_scene::node::SceneMetadata { name: None, comment: Some(comment) };
+        let id = graph.add_leaf(Some(meta), shifted(1.0), LeafPayload::Mesh(Arc::new(unit_cube_mesh()))).unwrap();
+        graph.add_root(id).unwrap();
+        supports.push(id);
+    }
+    let one_by_one: std::collections::HashSet<NodeId> =
+        supports.iter().copied().filter(|&id| support_is_stale(&graph, id)).collect();
+    assert_eq!(stale_supports(&graph), one_by_one);
+    assert!(one_by_one.contains(&supports[1]) && one_by_one.contains(&supports[5]));
+    assert!(!one_by_one.contains(&supports[0]) && !one_by_one.contains(&supports[3]) && !one_by_one.contains(&supports[4]));
+}
+
+// Auto prepare's final arrange can lay a part in a quarter-turned row,
+// turning its supports with it; those supports still hold it and must not
+// show as stale (they showed yellow). A part turned without its supports
+// still makes them stale.
+#[test]
+fn supports_turned_with_their_part_are_not_stale() {
+    let mut graph = sample(2);
+    let (together, alone) = (graph.roots()[0], graph.roots()[1]);
+    let made_for = AffineTransform3D::from_rotation_z(0.4);
+    let quarter = AffineTransform3D::from_rotation_z(std::f64::consts::FRAC_PI_2);
+    let linear = |a: &AffineTransform3D| {
+        let l = a.linear();
+        format!("owner_linear = [[{},{},{}],[{},{},{}],[{},{},{}]]", l[0][0], l[0][1], l[0][2], l[1][0], l[1][1], l[1][2], l[2][0], l[2][1], l[2][2])
+    };
+    // Both parts posed as the supports were made, then turned a quarter:
+    // the first with its support, the second alone.
+    let turned = Transform3D::Affine(quarter).compose(&Transform3D::Affine(made_for));
+    graph.set_local_transform(together, turned).unwrap();
+    graph.set_local_transform(alone, turned).unwrap();
+    let mut supports = Vec::new();
+    for (owner, support_turn) in [(together, Transform3D::Affine(quarter)), (alone, Transform3D::Identity)] {
+        let comment = format!("sc-generated-support\nowner = {}\n{}\n", owner.get(), linear(&made_for));
+        let meta = sc_scene::node::SceneMetadata { name: None, comment: Some(comment) };
+        let id = graph.add_leaf(Some(meta), support_turn, LeafPayload::Mesh(Arc::new(unit_cube_mesh()))).unwrap();
+        graph.add_root(id).unwrap();
+        supports.push(id);
+    }
+    assert!(!support_is_stale(&graph, supports[0]), "turned with its part");
+    assert!(support_is_stale(&graph, supports[1]), "left behind by its part");
+    assert_eq!(stale_supports(&graph), [supports[1]].into_iter().collect());
 }

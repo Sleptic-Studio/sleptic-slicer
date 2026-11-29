@@ -57,6 +57,15 @@ pub struct CatalogResin {
     pub overhang_limit_deg: f64,
 }
 
+impl CatalogResin {
+    /// Sleptic's own generic resins (brand "Default": Standard 405nm,
+    /// ABS-like 405nm). They stay as the slicer's fallback but are never
+    /// offered to the user (R314: the maintainer wanted them gone).
+    pub fn is_builtin(&self) -> bool {
+        self.brand.trim().eq_ignore_ascii_case("default")
+    }
+}
+
 /// A user's extension to a resin: calibrations for more printers, under
 /// the resin's own id.
 #[derive(Clone, Debug, PartialEq)]
@@ -231,6 +240,18 @@ impl InstalledProfiles {
         best.map(|entry| entry.id.clone())
     }
 
+    /// A real resin to use in place of built-in resin `id` (R314): one the
+    /// user starred, else the first of the same kind, else the first.
+    pub fn resin_instead_of_builtin(&self, id: &MaterialId, stars: &BTreeSet<MaterialId>) -> Option<MaterialId> {
+        let builtin = self.materials.iter().find(|m| &m.id == id).filter(|m| m.is_builtin())?;
+        let real = || self.materials.iter().filter(|m| !m.is_builtin());
+        real()
+            .find(|m| stars.contains(&m.id))
+            .or_else(|| real().find(|m| m.resin_family.eq_ignore_ascii_case(&builtin.resin_family)))
+            .or_else(|| real().next())
+            .map(|m| m.id.clone())
+    }
+
     pub fn plate_volume_of(&self, id: &PrinterId) -> Option<BuildVolume> {
         self.printers
             .iter()
@@ -339,7 +360,8 @@ fn catalog_resin(source: ProfileSource, profile: MaterialProfile) -> CatalogResi
 pub fn resin_family_text(family: &str, support_overhang_angle_deg: f64) -> String {
     crate::i18n::tr!(
         "{} · supports overhangs under {}°",
-        family,
+        // The kind as people say it ("ABS-like", not "abs-like", R297).
+        crate::slice_selection::resin_kind_label(family),
         support_overhang_angle_deg.round()
     )
     .to_string()

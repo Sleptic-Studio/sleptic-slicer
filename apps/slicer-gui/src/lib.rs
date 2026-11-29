@@ -8,6 +8,7 @@ mod aa_level;
 mod about_window;
 mod app_settings;
 mod app_state;
+mod full_speed;
 mod auto_support_run;
 mod batch_prepare;
 pub mod build_volume;
@@ -67,6 +68,7 @@ mod reloaded_slices;
 mod safe_decode;
 mod repair_run;
 mod resin_colors;
+mod resin_tuning;
 mod save_progress;
 mod save_progress_panel;
 mod scene_document;
@@ -78,6 +80,10 @@ mod send_to_printer;
 mod shortcuts_window;
 mod single_instance;
 mod slice_cap;
+mod layer_view;
+mod simulation;
+mod variable_layers_tool;
+mod stack_tool;
 mod slice_export;
 mod slice_panel;
 mod slice_projection;
@@ -124,6 +130,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Data from before the app had its own name is copied over once,
     // before anything reads it.
     sc_app_paths::migrate_legacy_dirs();
+    if !full_speed::opt_out_of_power_throttling() {
+        eprintln!("Windows may slow slicing while the window is behind others");
+    }
     let options = launch_options::LaunchOptions::parse(std::env::args_os().skip(1))?;
     let server = match single_instance::begin(&options) {
         single_instance::Launch::Forwarded => return Ok(()),

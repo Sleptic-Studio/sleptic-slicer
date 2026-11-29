@@ -101,9 +101,10 @@ pub struct Package {
     warnings: Vec<PackageWarning>,
 }
 
-/// The largest decompressed part, and the largest package in total.
-const PART_CAP: u64 = 2 * 1024 * 1024 * 1024;
-const PACKAGE_CAP: u64 = 4 * 1024 * 1024 * 1024;
+/// The largest decompressed part, and the largest package in total: a
+/// package past either is refused when read.
+pub const PART_CAP: u64 = 2 * 1024 * 1024 * 1024;
+pub const PACKAGE_CAP: u64 = 4 * 1024 * 1024 * 1024;
 /// `[Content_Types].xml` and relationship parts are parsed whole into
 /// small records; far beyond what any real package needs, so a crafted one
 /// cannot make the reader hold gigabytes.
@@ -598,7 +599,7 @@ impl Package {
                 let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))?;
                 z.raw_copy_file(archive.by_index(0)?)?;
             } else {
-                z.start_file(&n.as_str()[1..], opt)?;
+                z.start_file(&n.as_str()[1..], entry_options(opt, data.len()))?;
                 for chunk in data.chunks(262144) {
                     z.write_all(chunk)?;
                 }
@@ -611,6 +612,19 @@ impl Package {
         z.finish()?;
         Ok(())
     }
+}
+
+/// The options for writing a part of `len` bytes: ZIP64 (`large_file`) from
+/// 4 GiB on, which the ZIP writer refuses to write without (a plate of 840
+/// finely tessellated supports made a 4 GiB model part, and saving the
+/// project failed with "Large file option has not been set").
+fn entry_options(opt: zip::write::SimpleFileOptions, len: usize) -> zip::write::SimpleFileOptions {
+    opt.large_file(needs_zip64(len))
+}
+
+/// Whether a part of `len` bytes needs ZIP64: its size does not fit 32 bits.
+pub(crate) fn needs_zip64(len: usize) -> bool {
+    len as u64 >= u64::from(u32::MAX)
 }
 
 /// `target` as an absolute part name: as it is when it starts with `/`,

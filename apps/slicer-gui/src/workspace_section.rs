@@ -38,6 +38,24 @@ pub(crate) fn cut_height_for(section: WorkspaceSection, layer_top_z: Option<f64>
         .map(|height| height as f32)
 }
 
+/// Which slice images a repaint must keep up to date with the shown layer:
+/// the 3D cut face only while the 3D view is up, the 2D layer path and its
+/// overlay only while the 2D layer view or the simulation is. Building both
+/// on every layer step made scrolling a 306-part stack take ~0.4 s a layer
+/// in 2D and ~0.2 s in 3D (each view paid for the other's hidden image).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShownCut {
+    pub(crate) face: bool,
+    pub(crate) layer_image: bool,
+}
+
+pub(crate) fn shown_cut(section: WorkspaceSection, preview_3d: bool) -> ShownCut {
+    if section != WorkspaceSection::Slice {
+        return ShownCut { face: true, layer_image: false };
+    }
+    ShownCut { face: preview_3d, layer_image: !preview_3d }
+}
+
 #[cfg(test)]
 #[path = "tests_workspace_section.rs"]
 mod tests_workspace_section;

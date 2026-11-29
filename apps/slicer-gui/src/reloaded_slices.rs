@@ -51,15 +51,20 @@ pub(crate) fn check_saved_slices(
     let payload = payload?;
     let (printer, resin) = (payload.printer.clone()?, payload.resin.clone()?);
     let first_layer_height = payload.first_layer_height;
-    let profile = resolve_current_profile(&printer, &resin, first_layer_height, AaLevel::Off, scene).ok()?;
-    let schedule = *profile.layer_schedule();
+    // The project's own process settings: a variable layer step shapes the
+    // layers of its tagged models (R290, from review).
+    let overrides: sc_print_profiles::SceneOverrides =
+        payload.process_overrides.as_deref().and_then(|text| toml::from_str(text).ok()).unwrap_or_default();
+    let profile = resolve_current_profile(&printer, &resin, first_layer_height, AaLevel::Off, scene, &overrides).ok()?;
+    let schedule = profile.layer_schedule().clone();
     let token = fingerprint?;
     let merged = slices?;
     if !still_matches(&token, scene, &schedule) {
         return None;
     }
+    let merged = std::sync::Arc::new(merged);
     Some(SavedSlices(Box::new(move |geometry| SliceResult {
-        merged,
+        merged: merged.clone(),
         schedule,
         token,
         params: SliceParams { printer, resin, first_layer_height, aa_level: AaLevel::Off, geometry },

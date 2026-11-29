@@ -142,7 +142,6 @@ export component MeshViewer inherits Rectangle {
         { title: @tr("Duplicate (Ctrl+D)"), action: 9, enabled: root.context-editable },
         { title: @tr("Delete"), action: 8, enabled: root.context-editable },
         { title: @tr("Center on plate"), action: 11, enabled: root.context-editable, separator: true },
-        { title: @tr("Drop to plate"), action: 12, enabled: root.context-editable },
         { title: @tr("Move to plate >"), action: -2, enabled: root.context-editable },
         { title: @tr("Mirror") + " >", action: -1, enabled: root.context-editable },
         { title: @tr("Reset transform"), action: 20, enabled: root.context-editable },
@@ -547,7 +546,7 @@ export component CanvasMenuOverlay inherits Rectangle {
         }
         if root.context-plates: Rectangle {
             x: Math.min(menu-body.x + menu-body.width, root.width - self.width);
-            y: Math.min(menu-body.y + 4px + 5 * 28px + 9px, root.height - self.height);
+            y: Math.min(menu-body.y + 4px + 4 * 28px + 9px, root.height - self.height);
             width: 140px; height: root.plate-ids.length * 28px + 8px;
             background: ShellTheme.panel; border-width: 1px; border-color: ShellTheme.border; border-radius: ShellTheme.radius;
             VerticalLayout { padding: 4px; spacing: 0px;
@@ -558,7 +557,7 @@ export component CanvasMenuOverlay inherits Rectangle {
         }
         if root.context-mirror: Rectangle {
             x: Math.min(menu-body.x + menu-body.width, root.width - self.width);
-            y: Math.min(menu-body.y + 4px + 6 * 28px + 9px, root.height - self.height);
+            y: Math.min(menu-body.y + 4px + 5 * 28px + 9px, root.height - self.height);
             width: 90px; height: 92px;
             background: ShellTheme.panel; border-width: 1px; border-color: ShellTheme.border; border-radius: ShellTheme.radius;
             VerticalLayout { padding: 4px; spacing: 0px;

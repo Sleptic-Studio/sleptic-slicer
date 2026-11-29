@@ -37,29 +37,60 @@ impl BuildVolume {
         self.size.z
     }
 
-    /// Plate-integrated tool tiles, Orca style: seven squares lying on the
-    /// bed (Z = 0) in a column just outside the plate's right edge, from
-    /// the back corner towards the front. Slot 0 shows the plate number,
-    /// slots 1..=5 the plate actions and slot 6 adds a plate. Sizes follow
-    /// Orca's PartPlate (16 mm on a 200 mm deep bed), capped so a tile fits
-    /// the gap between plates.
-    /// Returns `[min_x, min_y, max_x, max_y]` in plate-local mm.
+    /// The plate's border round the build area, mm (the plate mesh's).
+    pub const PLATE_OVERHANG_MM: f32 = 5.0;
+    /// Space between the tool tiles and round them on their lip, mm
+    /// (R303: tight, the maintainer wanted everything compact).
+    pub const TILE_GAP_MM: f32 = 0.8;
+    /// How far right of the build area's edge the tiles start, mm: just
+    /// clear of the edge line.
+    const TILE_INSET_MM: f32 = 1.5;
+    /// The widest the tool strip may be: the plates' gap less a margin, so
+    /// neighbouring plates never touch.
+    const STRIP_MAX_MM: f32 = sc_scene::PLATE_GAP_MM - 2.0 * Self::PLATE_OVERHANG_MM - 2.0;
+
+    /// The tool tiles beside the build area (R293, R303): one column when
+    /// the plate is deep enough for seven, else two. Returns (columns, tile
+    /// size, how far the lip reaches past the plate's border), mm.
+    fn tool_strip(&self) -> (usize, f32, f32) {
+        let gap = Self::TILE_GAP_MM;
+        // From the build area's back edge down to the plate's front edge.
+        let usable = self.size.y + Self::PLATE_OVERHANG_MM - gap;
+        // Orca's 16 mm per 200 mm of depth, at least 12 mm.
+        let wanted = (16.0 * self.size.y / 200.0).max(12.0);
+        let fit = |columns: usize| {
+            let rows = 7usize.div_ceil(columns) as f32;
+            let by_depth = (usable - (rows - 1.0) * gap) / rows;
+            let by_width = (Self::STRIP_MAX_MM - Self::TILE_INSET_MM - columns as f32 * gap) / columns as f32;
+            wanted.min(by_depth).min(by_width)
+        };
+        let columns = if fit(1) >= 0.85 * wanted || fit(1) >= fit(2) { 1 } else { 2 };
+        let size = fit(columns).max(4.0);
+        let right = Self::TILE_INSET_MM + columns as f32 * size + columns as f32 * gap;
+        (columns, size, (right - Self::PLATE_OVERHANG_MM).max(gap))
+    }
+
+    /// How far the tool lip reaches past the plate's right border, mm.
+    pub fn plate_strip_width(&self) -> f32 {
+        self.tool_strip().2
+    }
+
+    /// The tool tiles, Orca style: seven squares tight against the build
+    /// area's right edge, the first level with its back edge, from the back
+    /// towards the front (a second column when the plate is shallow).
+    /// Slot 0 shows the plate number, slots 1..=5 the plate actions and
+    /// slot 6 changes the plate's resin (R337). Returns `[min_x, min_y, max_x, max_y]` in
+    /// plate-local mm.
     pub fn plate_tile_rects(&self) -> [[f32; 4]; 7] {
-        const OVERHANG_MM: f32 = 8.0;
-        // Orca's 16 mm per 200 mm of depth, but never under 14 mm (small
-        // resin beds made them specks), capped by the free gap beside the
-        // plate and by the plate's own depth for the seven-tile column.
-        let factor = self.size.y / 200.0;
-        let gap_left = (3.0 * factor).max(1.5);
-        let gap_y = (3.0 * factor).max(1.5);
-        let size = (16.0 * factor)
-            .max(14.0)
-            .min(sc_scene::PLATE_GAP_MM - 2.0 * OVERHANG_MM - 2.0 * gap_left)
-            .min((self.size.y + 2.0 * OVERHANG_MM) / 7.0 - gap_y);
-        let x0 = 0.5 * self.size.x + OVERHANG_MM + gap_left;
-        let top = 0.5 * self.size.y + OVERHANG_MM;
+        let (columns, size, _) = self.tool_strip();
+        let gap = Self::TILE_GAP_MM;
+        let rows = 7usize.div_ceil(columns);
+        let left = 0.5 * self.size.x + Self::TILE_INSET_MM;
+        let top = 0.5 * self.size.y;
         std::array::from_fn(|i| {
-            let max_y = top - i as f32 * (size + gap_y);
+            let (column, row) = (i / rows, i % rows);
+            let x0 = left + column as f32 * (size + gap);
+            let max_y = top - row as f32 * (size + gap);
             [x0, max_y - size, x0 + size, max_y]
         })
     }
@@ -125,25 +156,35 @@ mod plate_tile_tests {
     use super::BuildVolume;
 
     #[test]
-    fn tiles_sit_beside_the_plate_inside_the_gap_without_overlapping() {
+    fn tiles_sit_in_the_plates_tool_strip_without_overlapping() {
         for volume in [
             BuildVolume::new(143.43, 89.6, 175.0),
+            BuildVolume::new(153.4, 77.8, 175.0),
             BuildVolume::new(192.0, 120.0, 200.0),
             BuildVolume::new(300.0, 300.0, 300.0),
         ] {
             let tiles = volume.plate_tile_rects();
-            let plate_edge = 0.5 * volume.width_mm() + 8.0;
-            let next_plate = plate_edge + sc_scene::PLATE_GAP_MM - 16.0;
+            // R303: tight beside the build area (within 2 mm of its right
+            // edge, the first level with its back edge), inside the lip.
+            let area_edge = 0.5 * volume.width_mm();
+            let plate_edge = area_edge + BuildVolume::PLATE_OVERHANG_MM;
+            let strip_end = plate_edge + volume.plate_strip_width();
+            let half_plate = 0.5 * volume.depth_mm() + BuildVolume::PLATE_OVERHANG_MM;
+            assert!(strip_end + BuildVolume::PLATE_OVERHANG_MM < 0.5 * volume.width_mm() + sc_scene::PLATE_GAP_MM);
+            let first = tiles.iter().map(|t| t[0]).fold(f32::INFINITY, f32::min);
+            assert!(first > area_edge + 0.5 && first < area_edge + 2.0, "{volume:?}: tiles start at {first}");
+            assert!((tiles[0][3] - 0.5 * volume.depth_mm()).abs() < 1e-4, "first tile level with the back edge");
             for [x0, y0, x1, y1] in tiles {
-                assert!(x0 > plate_edge && x1 < next_plate, "{volume:?}: {x0}..{x1}");
+                assert!(x1 < strip_end, "{volume:?}: {x0}..{x1}");
+                assert!(y0 > -half_plate && y1 < half_plate, "{volume:?}: {y0}..{y1} off the plate");
                 assert!((x1 - x0 - (y1 - y0)).abs() < 1e-4, "square tiles");
-                assert!(
-                    y0 > -0.5 * volume.depth_mm() - 8.0,
-                    "{volume:?}: below the plate"
-                );
+                assert!(x1 - x0 >= 10.0, "{volume:?}: tiles too small to click");
             }
-            for pair in tiles.windows(2) {
-                assert!(pair[1][3] < pair[0][1], "tiles overlap: {pair:?}");
+            for (i, a) in tiles.iter().enumerate() {
+                for b in &tiles[i + 1..] {
+                    let apart = a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+                    assert!(apart, "tiles overlap: {a:?} {b:?}");
+                }
             }
         }
     }

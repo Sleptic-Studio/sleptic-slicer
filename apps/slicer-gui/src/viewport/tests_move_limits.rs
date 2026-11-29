@@ -140,6 +140,35 @@ fn owned_raft_limits_descent_and_preserves_model_height() {
     let result = settle_on_plate(&scene, model, move_by([0.0, 0.0, 8.0]));
     assert_eq!(xyz(result), xyz(before));
 }
+/// Mid-drag, the supports have already followed the model to its last
+/// position. The limit must still measure them at the drag's start, or a
+/// supported part stops far from the wall (the area it moves in shrinks
+/// the further it is dragged).
+#[test]
+fn supports_that_already_followed_a_drag_do_not_shrink_its_room() {
+    let mut graph = Scene::new();
+    let owned = |model: NodeId| sc_scene::SceneMetadata {
+        name: None,
+        comment: Some(format!("sc-generated-support-raft\nowner = {}\n", model.get())),
+    };
+    let cube = || LeafPayload::Mesh(Arc::new(sc_mesh_fixtures::unit_cube_mesh()));
+    // The drag started with the model at x = 0; it is now at x = 40, and
+    // its raft went with it.
+    let model = graph.add_leaf(None, move_by([40.0, 0.0, 5.0]), cube()).unwrap();
+    graph.add_root(model).unwrap();
+    let raft = graph
+        .add_leaf(Some(owned(model)), move_by([40.0, 0.0, 0.5]), cube())
+        .unwrap();
+    graph.add_root(raft).unwrap();
+    let scene = SceneSpatial::from_graph(graph);
+    let before = move_by([0.0, 0.0, 5.0]);
+    let volume = BuildVolume::new(100.0, 60.0, 80.0);
+    let result = clamp_move_edit(&scene, model, before, move_by([45.0, 0.0, 5.0]), volume);
+    assert_eq!(xyz(result), [45.0, 0.0, 5.0]);
+    // The wall itself still holds.
+    let result = clamp_move_edit(&scene, model, before, move_by([70.0, 0.0, 5.0]), volume);
+    assert_eq!(xyz(result), [49.5, 0.0, 5.0]);
+}
 #[test]
 fn rotated_mesh_uses_vertex_bounds() {
     use sc_mesh_core::{IndexedMesh, primitives::Vertex};

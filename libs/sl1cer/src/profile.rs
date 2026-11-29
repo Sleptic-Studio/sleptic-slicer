@@ -93,9 +93,32 @@ impl UniformSchedule {
         (0..self.total_layers.get()).map(move |index| (index as f64).mul_add(height, first))
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Layers of their own heights (R282, variable layer height): each layer's
+/// top in whole nanometres, strictly rising, the first above 0. `nominal`
+/// is the print's chosen layer height, the thickest any layer gets past
+/// the first; exposure and the other per-height rules are set for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariableSchedule {
+    tops_nm: std::sync::Arc<[i64]>,
+    nominal: PositiveFiniteMm,
+}
+impl VariableSchedule {
+    /// `None` unless there is a layer and the tops rise from above 0.
+    pub fn new(tops_nm: Vec<i64>, nominal: PositiveFiniteMm) -> Option<Self> {
+        let rising = tops_nm.first().is_some_and(|&t| t > 0) && tops_nm.windows(2).all(|w| w[0] < w[1]);
+        rising.then(|| Self { tops_nm: tops_nm.into(), nominal })
+    }
+    pub fn tops_nm(&self) -> &[i64] {
+        &self.tops_nm
+    }
+    pub fn nominal(&self) -> PositiveFiniteMm {
+        self.nominal
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
 pub enum LayerSchedule {
     Uniform(UniformSchedule),
+    Variable(VariableSchedule),
 }
 impl LayerSchedule {
     pub fn uniform(h: f64, h0: f64, n: u32) -> Result<Self, InvalidLayerSchedule> {
@@ -104,16 +127,54 @@ impl LayerSchedule {
     pub fn total_layers(&self) -> u32 {
         match self {
             Self::Uniform(s) => s.total_layers.get(),
+            Self::Variable(s) => s.tops_nm.len() as u32,
         }
     }
-    pub fn iter_z(&self) -> impl ExactSizeIterator<Item = f64> + use<> {
+    /// The print's chosen layer height: every layer's for uniform layers,
+    /// the thickest past the first for variable ones.
+    pub fn nominal_height_mm(&self) -> f64 {
         match self {
-            Self::Uniform(s) => s.iter_z(),
+            Self::Uniform(s) => s.layer_height.value(),
+            Self::Variable(s) => s.nominal.value(),
         }
     }
-    pub fn iter_slab_tops(&self) -> impl ExactSizeIterator<Item = f64> + use<> {
+    pub fn first_layer_height_mm(&self) -> f64 {
         match self {
-            Self::Uniform(s) => s.iter_slab_tops(),
+            Self::Uniform(s) => s.first_layer_height.value(),
+            Self::Variable(s) => s.tops_nm[0] as f64 / 1e6,
+        }
+    }
+    /// Layer `index`'s own height, mm.
+    pub fn height_mm(&self, index: usize) -> f64 {
+        match self {
+            Self::Uniform(s) if index == 0 => s.first_layer_height.value(),
+            Self::Uniform(s) => s.layer_height.value(),
+            Self::Variable(s) => {
+                let below = if index == 0 { 0 } else { s.tops_nm[index - 1] };
+                (s.tops_nm[index] - below) as f64 / 1e6
+            }
+        }
+    }
+    /// Where each layer is cut: the middle of its slab.
+    pub fn iter_z(&self) -> Box<dyn ExactSizeIterator<Item = f64>> {
+        match self {
+            Self::Uniform(s) => Box::new(s.iter_z()),
+            Self::Variable(s) => {
+                let tops = s.tops_nm.clone();
+                Box::new((0..tops.len()).map(move |i| {
+                    let below = if i == 0 { 0 } else { tops[i - 1] };
+                    (below + tops[i]) as f64 / 2e6
+                }))
+            }
+        }
+    }
+    pub fn iter_slab_tops(&self) -> Box<dyn ExactSizeIterator<Item = f64>> {
+        match self {
+            Self::Uniform(s) => Box::new(s.iter_slab_tops()),
+            Self::Variable(s) => {
+                let tops = s.tops_nm.clone();
+                Box::new((0..tops.len()).map(move |i| tops[i] as f64 / 1e6))
+            }
         }
     }
 }
@@ -152,6 +213,11 @@ impl SliceProfile {
     }
     pub fn with_accuracy(mut self, v: Accuracy) -> Self {
         self.accuracy = v;
+        self
+    }
+    /// The same profile on other layers (variable layer height, R282).
+    pub fn with_schedule(mut self, v: LayerSchedule) -> Self {
+        self.schedule = v;
         self
     }
     pub fn with_calibration(mut self, v: MachineCalibration) -> Self {

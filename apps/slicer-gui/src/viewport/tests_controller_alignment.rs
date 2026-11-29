@@ -46,7 +46,7 @@ fn alignment_moves_only_needed_axes_and_has_one_undo() {
     assert_eq!(translation_of(&pose(&c)), [12.0, -8.0, 5.0]);
     assert!(!c.state.document.has_past());
     let c = cube_at([3.0, -4.0, 10.0]);
-    c.on_drop_to_plate_requested();
+    c.rest_on_plate();
     assert_eq!(translation_of(&pose(&c)), [3.0, -4.0, 0.5]);
 }
 
@@ -59,7 +59,7 @@ fn alignment_ignores_noop_and_non_transform_section() {
     c.state.place.set_section(WorkspaceSection::Prepare);
     c.on_center_on_plate_requested();
     assert_eq!(translation_of(&pose(&c)), [12.0, -8.0, 5.0]);
-    c.on_drop_to_plate_requested();
+    c.rest_on_plate();
     assert_eq!(translation_of(&pose(&c)), [12.0, -8.0, 5.0]);
 }
 

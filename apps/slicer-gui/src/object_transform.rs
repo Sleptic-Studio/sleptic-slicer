@@ -41,17 +41,25 @@ pub(crate) fn components(t: Transform3D) -> Option<([f64; 3], [f64; 3])> {
     ))
 }
 
+/// Axis value meaning all three scale axes at once (uniform scale): one
+/// edit, so one undo step. Sent as three edits, undo took back Z, then Y,
+/// then X (Sleptic).
+pub(crate) const ALL_AXES: usize = 3;
+
 pub(crate) fn edit(
     t: Transform3D,
     scale_edit: bool,
     axis: usize,
     value: f64,
 ) -> Option<Transform3D> {
-    if axis > 2 || !value.is_finite() || (scale_edit && value.abs() < 0.001) {
+    let all = scale_edit && axis == ALL_AXES;
+    if (axis > 2 && !all) || !value.is_finite() || (scale_edit && value.abs() < 0.001) {
         return None;
     }
     let (mut angles, mut scales) = components(t)?;
-    if scale_edit {
+    if all {
+        scales = [value; 3];
+    } else if scale_edit {
         scales[axis] = value;
     } else {
         angles[axis] = value;

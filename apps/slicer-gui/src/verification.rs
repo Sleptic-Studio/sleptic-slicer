@@ -43,6 +43,8 @@ pub(crate) fn install(
     let mut last = Vec::new();
     let mut stable = 0;
     let mut input_verified = false;
+    let mut stack_applied = false;
+    let mut prepare_after_fill = false;
     let polls = Cell::new(0u32);
     let mut idle_without_scene = 0u32;
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
@@ -58,6 +60,10 @@ pub(crate) fn install(
             if let Some(id) = printer.clone() { document.choose_printer(Some(id)); }
             if let Some(id) = material.clone() { document.choose_resin(Some(id)); }
             if let Some(mode) = &options.settings_mode { ui.set_settings_level(match mode.as_str() { "simple"=>0,"expert"=>2,_=>1 }); }
+            // R362: a plate to stack is filled with leg-wide aisles and
+            // prepared Functional, as a batch of parts would be.
+            if options.verify_input.as_deref()==Some("panel-stack") { ui.set_arrange_gap_mm("9".into()); ui.set_prepare_mode(0); }
+            if let Some(gap) = &options.arrange_gap { ui.set_arrange_gap_mm(gap.into()); }
             if let Some(search) = &options.search { ui.set_settings_search(search.into()); }
             if let Some(theme) = &options.theme { ui.set_theme(if theme=="light" { crate::ThemePreference::Light } else { crate::ThemePreference::Dark }); }
             ui.set_preview_3d(options.preview_view.as_deref()==Some("3d"));
@@ -93,11 +99,19 @@ pub(crate) fn install(
                 motion_editor=Some(d);
             }
             if let Some(height) = &options.layer_height { ui.invoke_process_setting_edited(0, height.into()); }
+            // The mode and the scale first, as a user sets them before using
+            // the tools: Fill plate orients in the mode toggled (it ran before
+            // the mode was set, so a scripted Artistic fill was Functional).
+            if let Some(mode) = &options.prepare_mode { ui.set_prepare_mode(match mode.as_str() { "artistic" => 2, "hybrid" => 1, _ => 0 }); }
+            if options.scale_to_fit { ui.invoke_scale_to_fit_requested(); }
             if options.auto_orient { ui.invoke_auto_orient_requested(); }
             if options.arrange { ui.invoke_arrange_requested(); }
             if let Some(axis) = options.mirror { ui.invoke_mirror_requested(axis); }
             if options.hollow || options.auto_drains { ui.invoke_hollow_requested(options.auto_drains); }
             if options.fill_plate { ui.invoke_fill_plate_requested(); }
+            // Fill plate works out its copies' room on a worker: Auto prepare
+            // is pressed once it is done, as a user would.
+            if options.auto_prepare && options.fill_plate { prepare_after_fill = true; return; }
             if options.auto_prepare { requested_supports = true; ui.invoke_auto_prepare_requested(); return; }
             if options.supports { requested_supports = true; ui.set_supports_enabled(true); ui.set_supports_tool_active(true); ui.invoke_auto_supports_requested(); return; }
             if options.slice_all { requested_slice = true; ui.invoke_slice_all_requested(); return; }
@@ -106,7 +120,10 @@ pub(crate) fn install(
         if ui.get_batch_busy() { stable = 0; return; }
         if let Some(plate) = options.plate && document.active_plate() != plate && !ui.get_slicing() { ui.invoke_plate_selected(plate as i32); }
         if ui.get_making_supports() { stable = 0; return; }
-        if requested_supports && !requested_slice && options.slice { requested_slice = true; ui.invoke_start_slice(); return; }
+        if prepare_after_fill { prepare_after_fill = false; requested_supports = true; ui.invoke_auto_prepare_requested(); stable = 0; return; }
+        // A plate to stack is sliced once it is stacked.
+        let stacking = options.verify_input.as_deref()==Some("panel-stack") && (!stack_applied || ui.get_stack_busy());
+        if requested_supports && !requested_slice && options.slice && !stacking { requested_slice = true; ui.invoke_start_slice(); return; }
         if ui.get_slicing() { stable = 0; return; }
         if requested_slice && ui.get_layer_total() == 0 && !ui.get_slice_failed() { return; }
         if let Some(workspace) = &options.workspace {
@@ -143,12 +160,23 @@ pub(crate) fn install(
                     ui.invoke_show_setup_requested();
                     ui.set_setup_step(step);
                 }
-                if input.starts_with("popup-") {ui.set_verification_popup(match input.as_str() {"popup-mirror"=>1,"popup-plate"=>2,"popup-slice"=>3,"popup-export"=>4,"popup-more"=>6,_=>5});}
+                if input.starts_with("popup-") {ui.set_verification_popup(match input.as_str() {"popup-mirror"=>1,"popup-plate"=>2,"popup-slice"=>3,"popup-export"=>4,"popup-more"=>6,"popup-prepare"=>7,_=>5});}
                 else if input=="panel-hollow" {ui.set_hollow_tool_active(true);}
                 else if input=="panel-supports" {ui.set_supports_tool_active(true);}
+                else if input=="panel-stack" {ui.set_stack_tool_active(true); ui.invoke_stack_tool_opened();}
+                // R355: the variable layer height tool open on the first model,
+                // Adaptive pressed and the pointer at 60% of its height.
+                else if input=="panel-variable-layers" {
+                    document.select_all();
+                    ui.set_variable_tool_active(true);
+                    ui.invoke_vlh_tool_opened();
+                    ui.invoke_vlh_adaptive(0.02);
+                    ui.invoke_vlh_hover(0.6);
+                }
                 // The dropdown's last row, as a user opens the chooser (R101).
                 else if input=="object-panel-hidden" {ui.set_parts_panel_shown(false);}
                 else if input=="chooser-printer" {ui.invoke_printer_picked(ui.get_printer_choices().row_count() as i32 - 1);}
+                else if input=="chooser-resin" {ui.invoke_resin_picked(ui.get_resin_choices().row_count() as i32 - 1);}
                 else if input=="panel-batch" {ui.invoke_batch_prepare_requested();}
                 else if input=="orient-options" {ui.set_orient_advanced(true);ui.set_orient_options_open(true);}
                 else if input=="calibration-dialog" {ui.set_calibration_open(true);}
@@ -184,6 +212,12 @@ pub(crate) fn install(
                 if input == "move-menu" { ui.invoke_move_menu_evidence(); }
                 stable = 0; return;
         }
+        // R362: the Stack tiers tool works out the stack, then stacks as
+        // many tiers as fit.
+        if options.verify_input.as_deref()==Some("panel-stack") {
+            if ui.get_stack_busy() { stable = 0; return; }
+            if !stack_applied && ui.get_stack_fit() >= 2 { stack_applied = true; ui.invoke_stack_apply(options.stack_tiers.map_or(ui.get_stack_fit(), |n| n.min(ui.get_stack_fit()))); stable = 0; return; }
+        }
         if ui.get_recipe_busy() {
             if options.verify_input.as_deref()==Some("recipe-progress")
                 && let Some(path)=&options.screenshot
@@ -199,6 +233,11 @@ pub(crate) fn install(
                         std::process::exit(0);
             }
             stable=0; return;
+        }
+        // Preview > Simulation (R282): opened once the slice is held, 37 %
+        // into the print.
+        if options.preview_view.as_deref()==Some("sim") && ui.get_section()==WorkspaceSection::Slice && !ui.get_preview_sim() {
+            ui.set_preview_sim(true); ui.invoke_simulation_opened(); ui.invoke_simulation_seeked(0.37); stable=0; return;
         }
         if options.benchmark && ui.get_benchmark_frames() < 120 {
             ui.set_benchmark_preview(true); ui.invoke_layer_picked(); return;
@@ -222,6 +261,17 @@ pub(crate) fn install(
             if let Some(path) = &options.screenshot {
                 image::save_buffer(path, capture.as_bytes(), capture.width(), capture.height(), image::ColorType::Rgba8)?;
             }
+            if let Some(path) = &options.save_project {
+                let payload = crate::scene_save::project_data_for_save(
+                    &document,
+                    preferences.default_printer.clone(),
+                    preferences.default_resin.clone(),
+                    &sc_print_profiles::ProfileLibraries::platform_default(),
+                );
+                if let Some(bundle) = crate::scene_save::ProjectSnapshot::of_document(&document, payload, path.clone()) {
+                    bundle.write(|_, _, _| {})?;
+                }
+            }
             if let Some(path) = &options.dump_state {
                 let mut state = serde_json::json!({
                     "printer_editor_error": editor.as_ref().map(|w| w.get_error().to_string()),
@@ -236,7 +286,7 @@ pub(crate) fn install(
                     "visible_panels": if ui.get_section() == WorkspaceSection::Slice { vec!["settings", "preview", "layer_slider", "stats", "status"] } else if ui.get_chosen_part_row() >= 0 { vec!["settings", "objects", "transforms", "viewport", "status"] } else { vec!["settings", "objects", "object_placeholder", "viewport", "status"] },
                     "settings_mode": ui.get_settings_level(),
                     "search": ui.get_settings_search().as_str(),
-                    "preview_view": if ui.get_preview_3d() { "3d" } else { "2d" },
+                    "preview_view": if ui.get_preview_sim() { "sim" } else if ui.get_preview_3d() { "3d" } else { "2d" },
                     "selected_object": ui.get_chosen_part_row(),
                     "selection_count": document.chosen().ids().len(),
                     "object_scale": (0..3).filter_map(|i|ui.get_object_scale().row_data(i).map(|s|s.to_string())).collect::<Vec<_>>(),
@@ -261,6 +311,8 @@ pub(crate) fn install(
                     "stats": { "print_time": ui.get_estimated_print_time_text().as_str(), "volume": ui.get_estimated_resin_volume_text().as_str(), "cost": ui.get_estimated_resin_cost_text().as_str(), "weight": ui.get_estimated_weight_text().as_str(), "exposure": ui.get_exposure_summary().as_str(), "z": ui.get_layer_z_text().as_str(), "layers": ui.get_layer_total() },
                     "window": { "width": capture.width(), "height": capture.height() }
                 });
+                state["sim_phase"]=serde_json::json!(ui.get_sim_phase_text().as_str());
+                state["sim_time"]=serde_json::json!(ui.get_sim_time_text().as_str());
                 state["machine_message"]=serde_json::json!(ui.get_machine_message().as_str());
                 state["machine_tool"]=serde_json::json!(ui.get_machine_tool());
                 state["orient_preset"]=serde_json::json!(ui.get_orient_preset());

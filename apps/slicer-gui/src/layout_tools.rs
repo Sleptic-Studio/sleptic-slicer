@@ -294,12 +294,20 @@ pub(crate) const FILL_COPY_TAG: &str = "sc-fill-copy-of = ";
 
 /// Plan a deterministic shelf-packed batch, including owned supports in each copy.
 /// IDs are allocated on the supplied scene; the returned edit installs the leaves.
+/// `room`: the points (world, mm) of the supports Auto prepare would give the
+/// part as it stands, worked out but not added (Sleptic: Fill plate makes as
+/// many copies as Auto prepare keeps); empty, the room is guessed.
 pub(crate) fn fill_plate(
     scene: &mut Scene,
     selected: NodeId,
     volume: BuildVolume,
     gap: f64,
+    room: &[DVec3],
 ) -> Option<(SceneEdit, usize)> {
+    fill_plate_impl(scene, selected, volume, gap, room)
+}
+
+fn fill_plate_impl(scene: &mut Scene, selected: NodeId, volume: BuildVolume, gap: f64, room: &[DVec3]) -> Option<(SceneEdit, usize)> {
     use sc_scene::node::{LeafAttachment, LeafPayload};
     use std::sync::Arc;
     let leaves = scene
@@ -324,10 +332,13 @@ pub(crate) fn fill_plate(
         })
         .collect();
     owned.sort_by_key(|&id| (id != selected, id));
-    let group_points: Vec<_> = owned
+    let mut group_points: Vec<_> = owned
         .iter()
         .flat_map(|&id| points(scene, id).unwrap_or_default())
         .collect();
+    if owned.len() == 1 {
+        group_points.extend_from_slice(room);
+    }
     let (group_min, group_max) = bounds(&group_points)?;
     let group_size = group_max - group_min;
     let capacity = sc_print_glue::orient::copies_per_plate(
@@ -391,6 +402,28 @@ pub(crate) fn fill_plate(
         }
         Some((candidate, batch))
     };
+    // A plate holding only this part is filled on the best grid (R282): the
+    // part turned to its tightest footprint, copies one way and turned a
+    // quarter, as many as fit. Shared plates keep the general packer.
+    let alone = scene
+        .reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)
+        .is_ok_and(|all| all.len() == owned.len());
+    if alone {
+        let pad = if owned.len() == 1 && room.is_empty() { SupportRoom::default().of(scene, selected) } else { 0.0 };
+        if let Some((edit, count)) = fill_on_grid(&owned, &group_points, pad, volume, gap, &with_copies) {
+            // Allocate the copies' ids on the scene, as planned on its clone.
+            if let SceneEdit::Compound(edits) = &edit {
+                for e in edits {
+                    if let SceneEdit::AddLeaf(sc_scene_edit::LeafRecord { node_id, .. }) = e
+                        && scene.allocate_unbound_node_id() != *node_id
+                    {
+                        return None;
+                    }
+                }
+            }
+            return Some((edit, count));
+        }
+    }
     let fits = |n: usize| {
         let (candidate, batch) = with_copies(n)?;
         let arrangement = arrange_with_gap(&candidate, volume, gap).ok()?;
@@ -430,6 +463,167 @@ pub(crate) fn fill_plate(
     }
     additions.push(arrangement);
     Some((SceneEdit::Compound(additions), count))
+}
+
+/// The turn (radians about the vertical) giving `points` their smallest
+/// footprint box: one of the convex hull's edge directions, the tightest
+/// box of a convex shape always lying along one (or 0 when nothing is
+/// gained).
+fn tightest_turn(points: &[DVec3]) -> f64 {
+    let mut xy: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+    xy.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    xy.dedup();
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut hull: Vec<[f64; 2]> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &[f64; 2]>> = if pass == 0 { Box::new(xy.iter()) } else { Box::new(xy.iter().rev()) };
+        for &p in iter {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    let area = |turn: f64| {
+        let (s, c) = turn.sin_cos();
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &hull {
+            // Turned the same way `fill_on_grid` turns the part (R289 review:
+            // this measured the opposite turn, so a part lying at 30 degrees
+            // was turned to 60 and fitted 4 copies instead of 13).
+            let q = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        (hi[0] - lo[0]) * (hi[1] - lo[1])
+    };
+    let mut best = (area(0.0), 0.0);
+    for i in 0..hull.len() {
+        let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+        // The turn that lays this hull edge along X.
+        let turn = -(b[1] - a[1]).atan2(b[0] - a[0]);
+        // Under 0.1 % smaller is not worth turning the part for.
+        if area(turn) < best.0 * 0.999 {
+            best = (area(turn), turn);
+        }
+    }
+    best.1
+}
+
+/// Fill plate on [`sc_print_glue::orient::grid_plan`] for a plate holding only `owned` (the part
+/// and its supports). The part is turned by [`tightest_turn`] plus a
+/// quarter where the plan says; the layout is centred on the plate. `None`
+/// when no copy fits.
+fn fill_on_grid(
+    owned: &[NodeId],
+    group_points: &[DVec3],
+    pad: f64,
+    volume: BuildVolume,
+    gap: f64,
+    with_copies: &dyn Fn(usize) -> Option<(Scene, Vec<SceneEdit>)>,
+) -> Option<(SceneEdit, usize)> {
+    let (plate_w, plate_d) = (f64::from(volume.width_mm()), f64::from(volume.depth_mm()));
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 3.0 };
+    let (lo, hi) = bounds(group_points)?;
+    // Too tall for the printer: no copies (R289 review: the grid path
+    // checked only the plate's width and depth).
+    if hi.z - lo.z > f64::from(volume.height_mm()) + 1e-6 {
+        return None;
+    }
+    let centre = DVec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, 0.0);
+    let base = tightest_turn(group_points);
+    // The footprint turned by `turn` about the centre: its box from the centre.
+    let footprint = |turn: f64| {
+        let (s, c) = turn.sin_cos();
+        let turned: Vec<DVec3> = group_points
+            .iter()
+            .map(|p| {
+                let (x, y) = (p.x - centre.x, p.y - centre.y);
+                DVec3::new(c * x - s * y, s * x + c * y, p.z)
+            })
+            .collect();
+        bounds(&turned).map(|(a, b)| (a - DVec3::new(pad, pad, 0.0), b + DVec3::new(pad, pad, 0.0)))
+    };
+    // Keep the part's own heading if turning gains no copy.
+    let count_at = |turn: f64| {
+        footprint(turn).map_or(0, |(a, b)| sc_print_glue::orient::grid_plan(b.x - a.x, b.y - a.y, plate_w, plate_d, gap).len())
+    };
+    // A part with supports keeps its heading, and takes a cell that is not
+    // turned: its supports record the turn they were made for (turned, they
+    // show as left over from an edit).
+    let supported = owned.len() > 1;
+    let turn = if !supported && count_at(base) > count_at(0.0) { base } else { 0.0 };
+    let (a, b) = footprint(turn)?;
+    let mut plan = sc_print_glue::orient::grid_plan(b.x - a.x, b.y - a.y, plate_w, plate_d, gap);
+    if supported {
+        plan.sort_by_key(|&(_, turned)| turned);
+    }
+    if plan.is_empty() || plan.len() > 10_000 {
+        return None;
+    }
+    let (candidate, mut edits) = with_copies(plan.len() - 1)?;
+    let part_linear = match candidate.world_transform_of(owned[0]).ok()? {
+        Transform3D::Affine(a) => *a.linear(),
+        Transform3D::Identity => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+    // Each copy's ids follow the original's, `owned.len()` at a time.
+    let mut groups: Vec<Vec<NodeId>> = vec![owned.to_vec()];
+    let copies: Vec<NodeId> = edits
+        .iter()
+        .filter_map(|e| match e {
+            SceneEdit::AddLeaf(record) => Some(record.node_id),
+            _ => None,
+        })
+        .collect();
+    groups.extend(copies.chunks(owned.len()).map(<[NodeId]>::to_vec));
+    // Centre the whole layout on the plate.
+    let extent = plan.iter().fold([0.0f64, 0.0f64], |e, &(corner, turned)| {
+        let (w, d) = if turned { (b.y - a.y, b.x - a.x) } else { (b.x - a.x, b.y - a.y) };
+        [e[0].max(corner[0] + w), e[1].max(corner[1] + d)]
+    });
+    let origin = [-plate_w / 2.0 + (plate_w - extent[0]) / 2.0, -plate_d / 2.0 + (plate_d - extent[1]) / 2.0];
+    for (group, &(corner, turned)) in groups.iter().zip(&plan) {
+        let angle = turn + if turned { std::f64::consts::FRAC_PI_2 } else { 0.0 };
+        let (box_lo, _) = footprint(angle)?;
+        let to = [origin[0] + corner[0] - box_lo.x, origin[1] + corner[1] - box_lo.y, -lo.z];
+        let delta = Transform3D::Affine(AffineTransform3D::from_translation(to))
+            .compose(&Transform3D::Affine(AffineTransform3D::from_rotation_z(angle)))
+            .compose(&Transform3D::Affine(AffineTransform3D::from_translation([-centre.x, -centre.y, 0.0])));
+        for &id in group {
+            edits.push(world_edit(&candidate, id, delta)?);
+        }
+        // A copy's supports turn with it: they record its turn, not the
+        // part's (Sleptic: the supports of a row turned a quarter showed
+        // yellow, as if left over from an edit).
+        if angle != 0.0 {
+            let (s, c) = angle.sin_cos();
+            let p = part_linear;
+            let turned = [
+                [c * p[0][0] - s * p[1][0], c * p[0][1] - s * p[1][1], c * p[0][2] - s * p[1][2]],
+                [s * p[0][0] + c * p[1][0], s * p[0][1] + c * p[1][1], s * p[0][2] + c * p[1][2]],
+                p[2],
+            ];
+            for edit in &mut edits {
+                if let SceneEdit::AddLeaf(record) = edit
+                    && group[1..].contains(&record.node_id)
+                    && let Some(comment) = record.meta.as_mut().and_then(|m| m.comment.as_mut())
+                    && comment.lines().any(|l| l.starts_with("owner_linear = "))
+                {
+                    *comment = comment
+                        .lines()
+                        .map(|l| if l.starts_with("owner_linear = ") { format!("owner_linear = {turned:?}") } else { l.to_string() })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n";
+                }
+            }
+        }
+    }
+    Some((SceneEdit::Compound(edits), plan.len() - 1))
 }
 
 /// Add geometry with a deterministic bottom-left packing search against fixed obstacles.
@@ -922,6 +1116,226 @@ pub(crate) fn arrange_with_gap(
     }
 }
 
+/// Whether a Fill plate batch (one part, its copies and their supports, and
+/// nothing else) is laid out so that each part with its supports stands on
+/// the plate and `gap` clear of every other: then Auto prepare keeps it as it
+/// is (Sleptic: arranged again after the supports, a filled plate's copies
+/// came out uneven, and fewer than the grid held).
+pub(crate) fn fill_layout_fits(scene: &Scene, volume: BuildVolume, gap: f64) -> bool {
+    let Ok(leaves) = scene.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip) else {
+        return false;
+    };
+    let supports = crate::auto_support_run::support_ids(scene);
+    let parts: Vec<NodeId> = leaves.into_iter().filter(|id| !supports.contains(id)).collect();
+    let copy_of = |id: NodeId| {
+        scene.node(id)?.meta.as_ref()?.comment.as_deref()?.lines().find_map(|line| line.strip_prefix(FILL_COPY_TAG))?.trim().parse::<u32>().ok()
+    };
+    let sources: Vec<NodeId> = parts.iter().copied().filter(|&id| copy_of(id).is_none()).collect();
+    let [source] = sources[..] else {
+        return false;
+    };
+    if parts.len() < 2 || parts.iter().any(|&id| id != source && copy_of(id) != Some(source.get())) {
+        return false;
+    }
+    let (half_w, half_d) = (f64::from(volume.width_mm()) / 2.0, f64::from(volume.depth_mm()) / 2.0);
+    let mut boxes = Vec::with_capacity(parts.len());
+    for &id in &parts {
+        let mut group = crate::scene_document::owned_support_ids(scene, id);
+        group.push(id);
+        let all: Vec<DVec3> = group.iter().flat_map(|&leaf| points(scene, leaf).unwrap_or_default()).collect();
+        let Some((lo, hi)) = bounds(&all) else {
+            return false;
+        };
+        if lo.x < -half_w - 1e-3 || lo.y < -half_d - 1e-3 || hi.x > half_w + 1e-3 || hi.y > half_d + 1e-3 {
+            return false;
+        }
+        boxes.push((lo, hi));
+    }
+    // Clear by the gap, less a hair for the f32 meshes.
+    let clear = (gap - 1e-3).max(0.0);
+    for (i, (a_lo, a_hi)) in boxes.iter().enumerate() {
+        for (b_lo, b_hi) in &boxes[i + 1..] {
+            let apart = a_hi.x + clear <= b_lo.x || b_hi.x + clear <= a_lo.x || a_hi.y + clear <= b_lo.y || b_hi.y + clear <= a_lo.y;
+            if !apart {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Arrange the plate; Fill plate copies that do not fit are left out, each
+/// with its supports, and the rest laid out (one edit): Auto prepare refills a
+/// filled plate with room guessed for supports, and the supports it then
+/// generates can need more (a filled plate of Benchies: "Objects that do not
+/// fit" after its supports). Returns the edit and how many copies were left
+/// out; `Err` names the parts that do not fit when any is not a copy.
+pub(crate) fn arrange_dropping_copies(scene: &Scene, volume: BuildVolume, gap: f64) -> Result<(SceneEdit, usize), Vec<NodeId>> {
+    let is_copy = |scene: &Scene, id: NodeId| {
+        scene
+            .node(id)
+            .and_then(|n| n.meta.as_ref())
+            .and_then(|m| m.comment.as_deref())
+            .is_some_and(|c| c.lines().any(|line| line.starts_with(FILL_COPY_TAG)))
+    };
+    let mut candidate = scene.clone();
+    let mut edits = Vec::new();
+    let mut dropped = 0;
+    loop {
+        match arrange_with_gap(&candidate, volume, gap) {
+            Ok(layout) => {
+                edits.push(layout);
+                return Ok((SceneEdit::Compound(edits), dropped));
+            }
+            Err(failed) => {
+                if failed.is_empty() || !failed.iter().all(|&id| is_copy(&candidate, id)) {
+                    return Err(failed);
+                }
+                for id in failed {
+                    let mut gone = crate::scene_document::owned_support_ids(&candidate, id);
+                    gone.push(id);
+                    for leaf in gone {
+                        let Some(edit) = SceneEdit::remove_leaf_with_gc(&candidate, leaf) else {
+                            continue;
+                        };
+                        edit.apply_to_scene(&mut candidate).map_err(|_| vec![leaf])?;
+                        edits.push(edit);
+                    }
+                    dropped += 1;
+                }
+            }
+        }
+    }
+}
+
+/// A Fill plate batch filled again from its part with the part's own
+/// supports, so the grid is sized by what each copy really takes: the copies
+/// and their supports are removed and the part, supports and all, copied as
+/// Fill plate copies it (Sleptic: Auto prepare keeps the most parts that fit
+/// with their supports; [`fill_layout_fits`] when they no longer fit as
+/// filled). How many parts it holds, with the edit; `None` unless the plate
+/// is one part, its copies and their supports.
+pub(crate) fn refill_with_supports(scene: &Scene, volume: BuildVolume, gap: f64) -> Option<(SceneEdit, usize)> {
+    let leaves = scene.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).ok()?;
+    let supports = crate::auto_support_run::support_ids(scene);
+    let copy_of = |id: NodeId| {
+        scene.node(id)?.meta.as_ref()?.comment.as_deref()?.lines().find_map(|line| line.strip_prefix(FILL_COPY_TAG))?.trim().parse::<u32>().ok()
+    };
+    let parts: Vec<NodeId> = leaves.iter().copied().filter(|id| !supports.contains(id)).collect();
+    let sources: Vec<NodeId> = parts.iter().copied().filter(|&id| copy_of(id).is_none()).collect();
+    let [source] = sources[..] else {
+        return None;
+    };
+    if parts.iter().any(|&id| id != source && copy_of(id) != Some(source.get())) {
+        return None;
+    }
+    let mut candidate = scene.clone();
+    let mut edits = Vec::new();
+    for &part in parts.iter().filter(|&&id| id != source) {
+        let mut gone = crate::scene_document::owned_support_ids(&candidate, part);
+        gone.push(part);
+        for leaf in gone {
+            let edit = SceneEdit::remove_leaf_with_gc(&candidate, leaf)?;
+            edit.apply_to_scene(&mut candidate).ok()?;
+            edits.push(edit);
+        }
+    }
+    let (fill, count) = fill_plate_impl(&mut candidate, source, volume, gap, &[])?;
+    edits.push(fill);
+    Some((SceneEdit::Compound(edits), count + 1))
+}
+
+/// Refill an unchanged Fill plate batch after turning its source. Mixed plates
+/// use the ordinary layout so no independently edited part is discarded.
+pub(crate) fn refill_prepared_copies(
+    scene: &Scene, turns: &[SceneEdit], volume: BuildVolume, gap: f64,
+) -> Option<SceneEdit> {
+    let leaves = scene.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip).ok()?;
+    let owner = |id: NodeId| scene.node(id)?.meta.as_ref()?.comment.as_deref()?
+        .lines().find_map(|line| line.strip_prefix(FILL_COPY_TAG))?.trim().parse::<u32>().ok();
+    let source = leaves.iter().copied().find(|&id| owner(id).is_none())?;
+    let source_mesh = scene.leaf_mesh_arc(source)?;
+    let linear = |id| match scene.world_transform_of(id).ok()? {
+        Transform3D::Identity => Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        Transform3D::Affine(a) => Some(*a.linear()),
+    };
+    let base = linear(source)?;
+    let same_grid_pose = |id| {
+        let Some(m) = linear(id) else { return false; };
+        // Fill's grid may turn a row by 90 degrees around the build axis.
+        [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].iter().any(|&(c, s)| {
+            (0..3).all(|j| (m[0][j] - (c * base[0][j] - s * base[1][j])).abs() < 1e-9
+                && (m[1][j] - (s * base[0][j] + c * base[1][j])).abs() < 1e-9
+                && (m[2][j] - base[2][j]).abs() < 1e-9)
+        })
+    };
+    if leaves.len() < 2 || leaves.iter().any(|&id| id != source &&
+        (owner(id) != Some(source.get()) || scene.leaf_mesh_arc(id).is_none_or(|mesh| !std::sync::Arc::ptr_eq(mesh, source_mesh)) || !same_grid_pose(id))) {
+        return None;
+    }
+    let mut candidate = scene.clone();
+    let mut edits = Vec::new();
+    for id in leaves.iter().copied().filter(|id| *id != source).rev() {
+        let edit = SceneEdit::remove_leaf_with_gc(&candidate, id)?;
+        edit.apply_to_scene(&mut candidate).ok()?;
+        edits.push(edit);
+    }
+    if let Some(turn) = turns.iter().find(|e| matches!(e, SceneEdit::SetLocalTransform { node_id, .. } if *node_id == source)) {
+        turn.apply_to_scene(&mut candidate).ok()?;
+        edits.push(turn.clone());
+    }
+    // Fill plate's own layout (Sleptic: Fill plate and Auto prepare work the
+    // same way): a row turned a quarter, where that fits more, is supported
+    // from its first copy (an identical copy, its contacts pasted).
+    let (fill, _) = fill_plate_impl(&mut candidate, source, volume, gap, &[])?;
+    edits.push(fill);
+    Some(SceneEdit::Compound(edits))
+}
+
+/// Auto prepare's turns and the plate layout as one edit. A turn that makes
+/// its part no longer fit beside the others is dropped (the part keeps its
+/// pose); if the parts still do not fit, every turn is dropped. `Err` names
+/// the parts that do not fit even as they were. Sleptic: Fill plate then
+/// Auto prepare turned each copy, arrange refused the layout, and supports
+/// were generated anyway on overlapping parts.
+pub(crate) fn orient_and_arrange(
+    scene: &Scene,
+    turns: Vec<SceneEdit>,
+    volume: BuildVolume,
+    gap: f64,
+) -> Result<(SceneEdit, usize), Vec<NodeId>> {
+    let total = turns.len();
+    let mut keep = turns;
+    loop {
+        let mut candidate = scene.clone();
+        for turn in &keep {
+            if let SceneEdit::SetLocalTransform { node_id, after, .. } = turn {
+                candidate
+                    .set_local_transform(*node_id, after.clone())
+                    .map_err(|_| vec![*node_id])?;
+            }
+        }
+        match arrange_with_gap(&candidate, volume, gap) {
+            Ok(layout) => {
+                let dropped = total - keep.len();
+                let mut edits = keep;
+                edits.push(layout);
+                return Ok((SceneEdit::Compound(edits), dropped));
+            }
+            Err(failed) if keep.is_empty() => return Err(failed),
+            Err(failed) => {
+                let before = keep.len();
+                keep.retain(|turn| {
+                    !matches!(turn, SceneEdit::SetLocalTransform { node_id, .. } if failed.contains(node_id))
+                });
+                if keep.len() == before {
+                    keep.clear();
+                }
+            }
+        }
+    }
+}
+
 /// Shared resin orientation with a hard build-envelope constraint.
 pub(crate) fn auto_orient(
     scene: &Scene,
@@ -971,6 +1385,22 @@ mod tests;
 /// Read the same weights for selected-model, whole-plate and batch orientation.
 /// Auto orient's objective. Fixed on purpose (Sleptic, 2026-10-30): users
 /// should not have to tune weights; the slicer knows the trade-offs.
+/// Auto prepare's mode, as its button's menu has it (0 Functional, 1 Hybrid,
+/// 2 Artistic; anything else Functional).
+pub(crate) fn prepare_mode(ui: &crate::MainWindow) -> sc_print_profiles::orient::PrepareMode {
+    prepare_mode_of(ui.get_prepare_mode())
+}
+
+/// See [`prepare_mode`].
+pub(crate) fn prepare_mode_of(index: i32) -> sc_print_profiles::orient::PrepareMode {
+    use sc_print_profiles::orient::PrepareMode;
+    match index {
+        1 => PrepareMode::Hybrid,
+        2 => PrepareMode::Artistic,
+        _ => PrepareMode::Functional,
+    }
+}
+
 pub(crate) fn orient_weights(_ui: &crate::MainWindow) -> [f64; 4] {
     sc_print_glue::orient::Preset::Balanced.weights()
 }

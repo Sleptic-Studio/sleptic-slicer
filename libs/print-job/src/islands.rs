@@ -17,7 +17,7 @@
 //! 94 s on a 4K screen; this is the bounded variant its notes asked for).
 
 use sc_sl1cer::contour::ContourStack;
-use sc_sl1cer::profile::{LayerSchedule, SliceProfile};
+use sc_sl1cer::profile::{SliceProfile};
 use sc_sl1cer::raster::accuracy::rasterize_accurate;
 use sc_sl1cer::raster::pixel_map::PixelMap;
 use sc_sl1cer::raster::rle::LayerRaster;
@@ -35,8 +35,13 @@ pub fn self_supporting_reach_px(profile: &SliceProfile) -> u32 {
     let b = profile.build_volume();
     let r = profile.pixel_resolution();
     let pitch = (b.x_mm() / f64::from(r.x())).max(b.y_mm() / f64::from(r.y()));
-    let LayerSchedule::Uniform(grid) = profile.layer_schedule();
-    let layer = grid.layer_height().value();
+    // Variable layers: the thinnest layer past the first, so a thin layer
+    // never counts as held by pixels farther off than it can reach (R290,
+    // from review: the nominal height gave thin layers too much reach).
+    let schedule = profile.layer_schedule();
+    let layer = (1..schedule.total_layers() as usize)
+        .map(|i| schedule.height_mm(i))
+        .fold(schedule.nominal_height_mm(), f64::min);
     if !(pitch > 0.0 && layer > 0.0) {
         return 0;
     }
@@ -46,7 +51,13 @@ pub fn self_supporting_reach_px(profile: &SliceProfile) -> u32 {
 }
 
 /// Layers rasterized together in parallel before they are scanned in order.
-const RASTER_BATCH: usize = 64;
+pub(crate) const RASTER_BATCH: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// Batches made ready while the one before was being scanned.
+    pub(crate) static OVERLAPPED_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Resin cures this far (mm) past a lit pixel's edge within its layer.
 const CURE_BLEED_MM: f64 = 0.05;
@@ -86,8 +97,9 @@ pub fn lip_limits(profile: &SliceProfile) -> ([u32; 2], usize) {
     let b = profile.build_volume();
     let r = profile.pixel_resolution();
     let pitch = [b.x_mm() / f64::from(r.x()), b.y_mm() / f64::from(r.y())];
-    let LayerSchedule::Uniform(grid) = profile.layer_schedule();
-    let layer = grid.layer_height().value();
+    // Variable layers (R282) count layers at the print's chosen height: on
+    // thinner layers that is less height, so stricter, never looser.
+    let layer = profile.layer_schedule().nominal_height_mm();
     if !(pitch[0] > 0.0 && pitch[1] > 0.0 && layer > 0.0) {
         return ([0, 0], 0);
     }
@@ -98,9 +110,10 @@ pub fn lip_limits(profile: &SliceProfile) -> ([u32; 2], usize) {
 }
 
 /// Layers a speck island may take to join supported material.
-fn speck_persistence_layers(profile: &SliceProfile) -> usize {
-    let LayerSchedule::Uniform(grid) = profile.layer_schedule();
-    let layer = grid.layer_height().value();
+pub(crate) fn speck_persistence_layers(profile: &SliceProfile) -> usize {
+    // Variable layers (R282) count layers at the print's chosen height: on
+    // thinner layers that is less height, so stricter, never looser.
+    let layer = profile.layer_schedule().nominal_height_mm();
     if !(layer > 0.0) {
         return 0;
     }
@@ -190,7 +203,7 @@ pub(crate) fn analyze_with(
     let map =
         PixelMap::new(b.x(), b.y(), *r, profile.mirror()).with_calibration(profile.calibration());
     let pixel_area_mm2 = b.x_mm() * b.y_mm() / (f64::from(r.x()) * f64::from(r.y()));
-    let LayerSchedule::Uniform(grid) = profile.layer_schedule();
+    let grid = profile.layer_schedule();
     let mut scanner = IslandScanner::new(
         pixel_area_mm2,
         self_supporting_reach_px(profile),
@@ -202,6 +215,7 @@ pub(crate) fn analyze_with(
     let mut volume_mm3 = 0.0;
     let profiling = std::env::var_os("SLEPTIC_PROFILE_ANALYSIS").is_some();
     let mut timings = [std::time::Duration::ZERO; 3];
+    let began = std::time::Instant::now();
     // Layers are rasterized, turned into spans and labelled against the layer
     // below in parallel, a batch at a time (each is independent of the
     // scan); the scan then runs in order, since it carries open specks from
@@ -211,88 +225,123 @@ pub(crate) fn analyze_with(
     use rayon::prelude::*;
     let layers = stack.layers();
     let (reach, bleed) = (scanner.reach, scanner.bleed);
-    let mut batch: Vec<(LayerRaster, Prepared)> = Vec::new();
-    let mut carried: Option<std::sync::Arc<Spans>> = None;
-    for i in 0..layers.len() {
-        if i % RASTER_BATCH == 0 {
-            let started = profiling.then(std::time::Instant::now);
-            let end = (i + RASTER_BATCH).min(layers.len());
-            let rasters: Vec<LayerRaster> = (i..end)
-                .into_par_iter()
-                .map(|k| {
-                    rasterize_accurate(
-                        &layers[k],
-                        &map,
-                        profile.aa_level(),
-                        0.0,
-                        profile.accuracy(),
-                        k,
-                    )
-                })
-                .collect();
-            if let Some(started) = started {
-                timings[0] += started.elapsed();
+    // One batch of layers made ready for the scan: each layer's raster
+    // coverage, spans labelled against the layer below and own risk part.
+    // `carried` is the previous batch's last spans.
+    type Ready = Vec<(f64, Prepared, Option<crate::risks::RiskLayer>)>;
+    let prepare = |range: std::ops::Range<usize>,
+                   carried: Option<std::sync::Arc<Spans>>|
+     -> (Ready, Option<std::sync::Arc<Spans>>, [std::time::Duration; 2]) {
+        // Each layer on its own, raster to risk part, while its raster is
+        // still in the cache (then dropped); four passes over the batch, each
+        // waiting for its slowest layer and reading every raster again, were
+        // most of a 306-part plate's analysis.
+        let started = std::time::Instant::now();
+        #[allow(clippy::type_complexity)]
+        let made: Vec<(f64, std::sync::Arc<Spans>, Option<crate::risks::RiskLayer>)> = range
+            .into_par_iter()
+            .map(|k| {
+                let raster = rasterize_accurate(
+                    &layers[k],
+                    &map,
+                    profile.aa_level(),
+                    0.0,
+                    profile.accuracy(),
+                    k,
+                );
+                let coverage = raster
+                    .runs()
+                    .iter()
+                    .map(|run| f64::from(run.value) * f64::from(run.length) / 255.0)
+                    .sum::<f64>();
+                let spans = std::sync::Arc::new(Spans::from_raster(&raster));
+                let own_risk = settings.map(|settings| crate::risks::RiskLayer::of(&raster, &spans, profile, &settings));
+                sc_sl1cer::raster::recycle(raster);
+                (coverage, spans, own_risk)
+            })
+            .collect();
+        let rastered = started.elapsed();
+        // Then each layer's regions against the layer below.
+        let started = std::time::Instant::now();
+        let prepared: Vec<Prepared> = (0..made.len())
+            .into_par_iter()
+            .map(|k| {
+                let below = if k == 0 {
+                    carried.clone()
+                } else {
+                    Some(made[k - 1].1.clone())
+                };
+                let infos = below
+                    .as_ref()
+                    .map(|below| regions(&made[k].1, below, reach, bleed, &[]));
+                Prepared {
+                    spans: made[k].1.clone(),
+                    infos,
+                }
+            })
+            .collect();
+        let labelled = started.elapsed();
+        let last = made.last().map(|m| m.1.clone());
+        let ready = made.into_iter().zip(prepared).map(|((c, _, k), p)| (c, p, k)).collect();
+        (ready, last, [rastered, labelled])
+    };
+    // A batch is scanned in layer order (the scan carries open specks from
+    // layer to layer) while the next one is made ready on the other cores:
+    // making them ready one after the other left all but one core idle
+    // through every scan (a 306-part plate's 4,910 layers, 28 s).
+    let batch_of = |i: usize| i..(i + RASTER_BATCH).min(layers.len());
+    let mut next = (!layers.is_empty()).then(|| prepare(batch_of(0), None));
+    let mut first = 0;
+    while let Some((ready, carried, spent)) = next.take() {
+        timings[0] += spent[0];
+        timings[1] += spent[1];
+        let following = first + ready.len();
+        let mut scan = |ready: Ready, timings: &mut [std::time::Duration; 3]| -> bool {
+            for (offset, (coverage, prepared, own_risk)) in ready.into_iter().enumerate() {
+                let i = first + offset;
+                let height = grid.height_mm(i);
+                volume_mm3 += coverage * pixel_area_mm2 * height;
+                let started = profiling.then(std::time::Instant::now);
+                scanner.push_prepared(prepared);
+                if stop_at_first_island && !scanner.islands.is_empty() {
+                    return false;
+                }
+                if let Some(started) = started {
+                    timings[1] += started.elapsed();
+                }
+                let started = profiling.then(std::time::Instant::now);
+                if let Some(risks) = risks.as_mut() {
+                    risks.push_prepared(own_risk.expect("made with the risk settings"), coverage * pixel_area_mm2);
+                }
+                if let Some(started) = started {
+                    timings[2] += started.elapsed();
+                }
             }
-            let started = profiling.then(std::time::Instant::now);
-            let spans: Vec<std::sync::Arc<Spans>> = rasters
-                .par_iter()
-                .map(|raster| std::sync::Arc::new(Spans::from_raster(raster)))
-                .collect();
-            let mut prepared: Vec<Prepared> = (0..spans.len())
-                .into_par_iter()
-                .map(|k| {
-                    let below = if k == 0 {
-                        carried.clone()
-                    } else {
-                        Some(spans[k - 1].clone())
-                    };
-                    let infos = below
-                        .as_ref()
-                        .map(|below| regions(&spans[k], below, reach, bleed, &[]));
-                    Prepared {
-                        spans: spans[k].clone(),
-                        infos,
-                    }
-                })
-                .collect();
-            carried = spans.last().cloned();
-            if let Some(started) = started {
-                timings[1] += started.elapsed();
-            }
-            prepared.reverse();
-            batch = rasters.into_iter().rev().zip(prepared).collect();
-        }
-        let (raster, prepared) = batch.pop().expect("one raster per layer of the batch");
-        let coverage: f64 = raster
-            .runs()
-            .iter()
-            .map(|run| f64::from(run.value) * f64::from(run.length) / 255.0)
-            .sum();
-        let height = if i == 0 {
-            grid.first_layer_height().value()
-        } else {
-            grid.layer_height().value()
+            true
         };
-        volume_mm3 += coverage * pixel_area_mm2 * height;
-        let started = profiling.then(std::time::Instant::now);
-        scanner.push_prepared(prepared);
-        if stop_at_first_island && !scanner.islands.is_empty() {
+        #[cfg(test)]
+        if following < layers.len() {
+            OVERLAPPED_BATCHES.with(|n| n.set(n.get() + 1));
+        }
+        // The scan stays on this thread; the next batch goes to the pool.
+        let mut after = None;
+        let go_on = rayon::in_place_scope(|scope| {
+            if following < layers.len() {
+                let (after, prepare) = (&mut after, &prepare);
+                scope.spawn(move |_| *after = Some(prepare(batch_of(following), carried)));
+            }
+            scan(ready, &mut timings)
+        });
+        if !go_on {
             break;
         }
-        if let Some(started) = started {
-            timings[1] += started.elapsed();
-        }
-        let started = profiling.then(std::time::Instant::now);
-        if let Some(risks) = risks.as_mut() {
-            risks.push(&raster, coverage * pixel_area_mm2);
-        }
-        if let Some(started) = started {
-            timings[2] += started.elapsed();
-        }
+        next = after;
+        first = following;
     }
     if profiling {
         eprintln!(
-            "R16 analysis phases: raster={:.6}s islands={:.6}s risks={:.6}s",
+            "R16 analysis phases: wall={:.6}s raster={:.6}s islands={:.6}s risks={:.6}s",
+            began.elapsed().as_secs_f64(),
             timings[0].as_secs_f64(),
             timings[1].as_secs_f64(),
             timings[2].as_secs_f64()
@@ -332,43 +381,55 @@ pub fn islands_in_rasters(
 }
 
 /// Incremental scan: feed layers bottom first; keeps only the layer below.
-struct IslandScanner {
+pub(crate) struct IslandScanner {
     pixel_area_mm2: f64,
-    reach: u32,
-    bleed: u32,
+    pub(crate) reach: u32,
+    pub(crate) bleed: u32,
     /// Layers a speck may take to join supported material; 0 reports
     /// every island at once.
-    persistence: usize,
+    pub(crate) persistence: usize,
     /// A lip's distance (pixels) from supported material in its layer, and
     /// the layers it may take to join it ([`LIP_GAP_MM`]); 0 disables.
     /// The lip gap in pixels: across (columns), along (rows).
-    lip_gap: [u32; 2],
-    lip_persistence: usize,
+    pub(crate) lip_gap: [u32; 2],
+    pub(crate) lip_persistence: usize,
     layer: usize,
     below: Option<std::sync::Arc<Spans>>,
     /// Per span of `below`: the open speck it continues, if any.
     below_specks: Vec<Option<usize>>,
     specks: Vec<Speck>,
-    islands: Vec<Island>,
+    layer_specks: Vec<Option<usize>>,
+    continued: Vec<bool>,
+    open: Vec<usize>,
+    held: std::collections::BTreeMap<u32, Vec<(u32, u32)>>,
+    #[cfg(test)]
+    closure_span_checks: usize,
+    pub(crate) islands: Vec<Island>,
+    /// For each of `islands`, its region's index in its layer's
+    /// [`regions`] (regions in the order of their first span), so a caller
+    /// that labels the layer the same way can tell which region it is.
+    island_regions: Vec<usize>,
 }
 
 /// A layer's spans and, when labelled ahead in parallel, its regions
 /// against the layer below assuming no open speck there.
-struct Prepared {
-    spans: std::sync::Arc<Spans>,
-    infos: Option<Vec<RegionInfo>>,
+pub(crate) struct Prepared {
+    pub(crate) spans: std::sync::Arc<Spans>,
+    pub(crate) infos: Option<Vec<RegionInfo>>,
 }
 
 /// A small island waiting to see whether it joins supported material.
 struct Speck {
     island: Island,
+    /// Its region's index in its first layer (see `island_regions`).
+    region: usize,
     open: bool,
     /// Layers it may take to join supported material.
     limit: usize,
 }
 
 impl IslandScanner {
-    fn new(pixel_area_mm2: f64, reach: u32, bleed: u32) -> Self {
+    pub(crate) fn new(pixel_area_mm2: f64, reach: u32, bleed: u32) -> Self {
         Self {
             pixel_area_mm2,
             reach,
@@ -380,7 +441,14 @@ impl IslandScanner {
             below: None,
             below_specks: Vec::new(),
             specks: Vec::new(),
+            layer_specks: Vec::new(),
+            continued: Vec::new(),
+            open: Vec::new(),
+            held: Default::default(),
+            #[cfg(test)]
+            closure_span_checks: 0,
             islands: Vec::new(),
+            island_regions: Vec::new(),
         }
     }
 
@@ -392,11 +460,13 @@ impl IslandScanner {
     /// One layer, its spans and (when computed ahead) its regions labelled
     /// as if no span below were an open speck. With an open speck below,
     /// the regions are labelled again here, with the specks.
-    fn push_prepared(&mut self, prepared: Prepared) {
+    pub(crate) fn push_prepared(&mut self, prepared: Prepared) {
         let Prepared { spans, infos } = prepared;
-        let mut specks = vec![None; spans.spans.len()];
+        self.layer_specks.clear();
+        self.layer_specks.resize(spans.spans.len(), None);
         if let Some(below) = &self.below {
-            let mut continued = vec![false; self.specks.len()];
+            self.continued.clear();
+            self.continued.resize(self.specks.len(), false);
             let infos = match infos {
                 Some(infos) if self.below_specks.iter().all(Option::is_none) => infos,
                 _ => regions(&spans, below, self.reach, self.bleed, &self.below_specks),
@@ -404,7 +474,10 @@ impl IslandScanner {
             // Supported spans of this layer by row, for the lip distance;
             // only needed when some region is not supported (R90: building
             // it every layer was a third of the scan).
-            let mut held: std::collections::BTreeMap<u32, Vec<(u32, u32)>> = Default::default();
+            for xs in self.held.values_mut() {
+                xs.clear();
+            }
+            let held = &mut self.held;
             if self.lip_gap != [0, 0] && infos.iter().any(|info| !info.supported) {
                 for info in infos.iter().filter(|info| info.supported) {
                     for &span in &info.spans {
@@ -426,16 +499,12 @@ impl IslandScanner {
                             })
                     })
             };
-            for info in infos {
-                let open: Vec<usize> = info
-                    .touched
-                    .iter()
-                    .copied()
-                    .filter(|&id| self.specks[id].open)
-                    .collect();
+            for (region, info) in infos.into_iter().enumerate() {
+                self.open.clear();
+                self.open.extend(info.touched.iter().copied().filter(|&id| self.specks[id].open));
                 if info.supported {
                     // Joined supported material in time: noise.
-                    for id in open {
+                    for &id in &self.open {
                         self.specks[id].open = false;
                     }
                     continue;
@@ -449,10 +518,10 @@ impl IslandScanner {
                         info.region.sum_y / info.region.pixels as f64,
                     ),
                 };
-                let id = if let Some(&keep) = open.iter().min() {
+                let id = if let Some(&keep) = self.open.iter().min() {
                     // Still apart from supported material: the speck goes on
                     // (specks that met are one island; the first one stands).
-                    for &other in &open {
+                    for &other in &self.open {
                         if other != keep {
                             self.specks[other].open = false;
                         }
@@ -468,45 +537,65 @@ impl IslandScanner {
                 {
                     self.specks.push(Speck {
                         island,
+                        region,
                         open: true,
                         limit,
                     });
-                    continued.push(false);
+                    self.continued.push(false);
                     self.specks.len() - 1
                 } else {
                     self.islands.push(island);
+                    self.island_regions.push(region);
                     continue;
                 };
-                continued[id] = true;
+                self.continued[id] = true;
                 for &span in &info.spans {
-                    specks[span] = Some(id);
+                    self.layer_specks[span] = Some(id);
                 }
             }
             // A speck that stayed apart for the whole persistence height,
             // or ended there, is a real island.
             for (id, speck) in self.specks.iter_mut().enumerate() {
-                if speck.open && (!continued[id] || self.layer - speck.island.layer >= speck.limit)
+                if speck.open && (!self.continued[id] || self.layer - speck.island.layer >= speck.limit)
                 {
                     speck.open = false;
                     self.islands.push(speck.island.clone());
-                    for class in specks.iter_mut().filter(|c| **c == Some(id)) {
-                        *class = None;
-                    }
+                    self.island_regions.push(speck.region);
+
+                }
+            }
+            // Clear all closed classifications in one pass, regardless of how
+            // many specks closed on this layer.
+            for class in &mut self.layer_specks {
+                #[cfg(test)]
+                { self.closure_span_checks += 1; }
+                if class.is_some_and(|id| !self.specks[id].open) {
+                    *class = None;
                 }
             }
         }
         self.below = Some(spans);
-        self.below_specks = specks;
+        std::mem::swap(&mut self.below_specks, &mut self.layer_specks);
         self.layer += 1;
     }
 
     /// The islands found, in layer order (open specks count).
-    fn finish(mut self) -> Vec<Island> {
+    fn finish(self) -> Vec<Island> {
+        self.finish_with_regions().0
+    }
+
+    /// [`Self::finish`] with each island's region index in its layer (see
+    /// `island_regions`), in the same order.
+    pub(crate) fn finish_with_regions(mut self) -> (Vec<Island>, Vec<usize>) {
         for speck in self.specks.iter().filter(|s| s.open) {
             self.islands.push(speck.island.clone());
+            self.island_regions.push(speck.region);
         }
-        self.islands.sort_by_key(|island| island.layer);
-        self.islands
+        // A stable sort, as before: islands of one layer keep their order.
+        let mut paired: Vec<(Island, usize)> =
+            self.islands.into_iter().zip(self.island_regions).collect();
+        paired.sort_by_key(|(island, _)| island.layer);
+        paired.into_iter().unzip()
     }
 }
 
@@ -522,7 +611,9 @@ pub(crate) struct Spans {
 impl Spans {
     pub(crate) fn from_raster(raster: &LayerRaster) -> Self {
         let width = u64::from(raster.width().max(1));
-        let mut spans = Vec::new();
+        // Sized once for the lit runs (a run across a row break adds one):
+        // grown a doubling at a time, every layer's queued threads on the heap.
+        let mut spans = Vec::with_capacity(raster.runs().iter().filter(|run| run.value > 0).count());
         let mut pos: u64 = 0;
         for run in raster.runs() {
             let end = pos + u64::from(run.length);
@@ -550,7 +641,7 @@ impl Spans {
             }
             pos = end;
         }
-        let mut rows: Vec<(u32, usize, usize)> = Vec::new();
+        let mut rows: Vec<(u32, usize, usize)> = Vec::with_capacity((raster.height() as usize).min(spans.len()));
         for (i, &(row, _, _)) in spans.iter().enumerate() {
             match rows.last_mut() {
                 Some(last) if last.0 == row => last.2 = i + 1,
@@ -560,12 +651,8 @@ impl Spans {
         Self { spans, rows }
     }
 
-    pub(crate) fn row(&self, row: u32) -> &[(u32, u32, u32)] {
-        self.row_indexed(row).1
-    }
-
     /// A row's spans with the index of its first span in `spans`.
-    fn row_indexed(&self, row: u32) -> (usize, &[(u32, u32, u32)]) {
+    pub(crate) fn row_indexed(&self, row: u32) -> (usize, &[(u32, u32, u32)]) {
         match self.rows.binary_search_by_key(&row, |r| r.0) {
             Ok(i) => (self.rows[i].1, &self.spans[self.rows[i].1..self.rows[i].2]),
             Err(_) => (0, &[]),
@@ -610,7 +697,7 @@ pub fn island_spans(
 /// of `below` lies within `reach` pixels of it (rows and columns; 0 =
 /// directly below only). Spans of `below` marked in `below_specks` hold
 /// nothing up: a span touching one lists the speck instead.
-fn label_spans(
+pub(crate) fn label_spans(
     layer: &Spans,
     below: &Spans,
     reach: u32,
@@ -618,7 +705,9 @@ fn label_spans(
     below_specks: &[Option<usize>],
 ) -> (Vec<usize>, Vec<bool>, Vec<Vec<usize>>) {
     let n = layer.spans.len();
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut parent = LABEL_PARENTS.with(|p| p.take());
+    parent.clear();
+    parent.extend(0..n);
 
     // Spans in one row with at most `bleed` unlit pixels between them.
     for &(_, first, end) in &layer.rows {
@@ -652,9 +741,19 @@ fn label_spans(
     // sorted by both ends, so the two-pointer sweep still finds any overlap.
     let mut supported = vec![false; n];
     let mut touched = vec![Vec::new(); n];
+    // The rows below by number, looked up directly (each row searched the
+    // rows below for every row it reaches).
+    let below_rows = below.rows.last().map_or(0, |r| r.0 as usize + 1);
+    let mut by_row = BELOW_ROWS.with(|p| p.take());
+    by_row.clear();
+    by_row.resize(below_rows, (0, 0));
+    for &(row, start, end) in &below.rows {
+        by_row[row as usize] = (start, end);
+    }
     for &(row, start, end) in &layer.rows {
         for under_row in row.saturating_sub(reach)..=row.saturating_add(reach) {
-            let (base, under) = below.row_indexed(under_row);
+            let (base, stop) = by_row.get(under_row as usize).copied().unwrap_or((0, 0));
+            let under = &below.spans[base..stop];
             let (mut i, mut j) = (start, 0);
             while i < end && j < under.len() {
                 let (_, a0, a1) = layer.spans[i];
@@ -670,19 +769,30 @@ fn label_spans(
             }
         }
     }
+    BELOW_ROWS.with(|p| p.set(by_row));
     (parent, supported, touched)
+}
+
+thread_local! {
+    /// Labelling's union-find parents and the row table of the layer below,
+    /// kept by each thread from one layer to the next (each layer's took
+    /// megabytes from the heap and gave them back, threads queueing for it).
+    static LABEL_PARENTS: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    static BELOW_ROWS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static REGION_SLOTS: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    static DISTANCES: std::cell::Cell<Vec<f64>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// One connected region of a layer: whether lit material below holds it,
 /// the open specks it touches below, and its spans.
-struct RegionInfo {
+pub(crate) struct RegionInfo {
     region: Region,
     supported: bool,
     touched: Vec<usize>,
     spans: Vec<usize>,
 }
 
-fn regions(
+pub(crate) fn regions(
     layer: &Spans,
     below: &Spans,
     reach: u32,
@@ -691,21 +801,30 @@ fn regions(
 ) -> Vec<RegionInfo> {
     let n = layer.spans.len();
     let (mut parent, supported, touched) = label_spans(layer, below, reach, bleed, below_specks);
-    let mut regions: Vec<Option<RegionInfo>> = (0..n).map(|_| None).collect();
+    // Each region where its root (its lowest span) is met first, so in root
+    // order: a slot per span (a few megabytes a layer) is not needed.
+    let mut slot = REGION_SLOTS.with(|p| p.take());
+    slot.clear();
+    slot.resize(n, usize::MAX);
+    let mut regions: Vec<RegionInfo> = Vec::new();
     for (i, &(row, x0, x1)) in layer.spans.iter().enumerate() {
         let root = find(&mut parent, i);
         let len = u64::from(x1 - x0);
-        let entry = regions[root].get_or_insert(RegionInfo {
-            region: Region {
-                pixels: 0,
-                sum_x: 0.0,
-                sum_y: 0.0,
-                contact_px: (0.0, 0.0),
-            },
-            supported: false,
-            touched: Vec::new(),
-            spans: Vec::new(),
-        });
+        if slot[root] == usize::MAX {
+            slot[root] = regions.len();
+            regions.push(RegionInfo {
+                region: Region {
+                    pixels: 0,
+                    sum_x: 0.0,
+                    sum_y: 0.0,
+                    contact_px: (0.0, 0.0),
+                },
+                supported: false,
+                touched: Vec::new(),
+                spans: Vec::new(),
+            });
+        }
+        let entry = &mut regions[slot[root]];
         entry.region.pixels += len;
         // Sum of pixel-centre x over the span, and its row centre.
         entry.region.sum_x += (f64::from(x0) + f64::from(x1)) / 2.0 * len as f64;
@@ -714,10 +833,12 @@ fn regions(
         entry.touched.extend(&touched[i]);
         entry.spans.push(i);
     }
-    let mut distances = vec![f64::INFINITY; n];
+    let mut distances = DISTANCES.with(|p| p.take());
+    distances.clear();
+    distances.resize(n, f64::INFINITY);
     for (i, &(row, x0, x1)) in layer.spans.iter().enumerate() {
         let root = find(&mut parent, i);
-        let info = regions[root].as_mut().unwrap();
+        let info = &mut regions[slot[root]];
         if info.supported {
             continue;
         }
@@ -732,9 +853,11 @@ fn regions(
             region.contact_px = (x, y);
         }
     }
+    LABEL_PARENTS.with(|p| p.set(parent));
+    REGION_SLOTS.with(|p| p.set(slot));
+    DISTANCES.with(|p| p.set(distances));
     regions
         .into_iter()
-        .flatten()
         .filter(|info| info.region.pixels > 0)
         .map(|mut info| {
             info.touched.sort_unstable();
@@ -744,7 +867,7 @@ fn regions(
         .collect()
 }
 
-fn find(parent: &mut [usize], mut x: usize) -> usize {
+pub(crate) fn find(parent: &mut [usize], mut x: usize) -> usize {
     while parent[x] != x {
         parent[x] = parent[parent[x]];
         x = parent[x];
@@ -779,6 +902,18 @@ mod tests {
             }
         }
         LayerRaster::new(0.0, w, rows.len() as u32, runs)
+    }
+
+    #[test]
+    fn closing_many_specks_checks_each_span_only_once() {
+        let mut scanner = super::IslandScanner::new(0.0025, 0, 0);
+        scanner.persistence = 1;
+        scanner.push(&raster(&["......................................."]));
+        scanner.push(&raster(&["#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#"]));
+        let before = scanner.closure_span_checks;
+        scanner.push(&raster(&["#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#"]));
+        assert_eq!(scanner.closure_span_checks - before, 20);
+        assert_eq!(scanner.finish().len(), 20);
     }
 
     #[test]

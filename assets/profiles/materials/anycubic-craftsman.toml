@@ -3,7 +3,7 @@ id = "anycubic-craftsman"
 brand = "Anycubic"
 family = "standard"
 name = "Craftsman Resin"
-profile_version = "1.0.0"
+profile_version = "1.1.0"
 
 [intent]
 target_layer_height_mm = 0.05
@@ -11,6 +11,7 @@ target_layer_height_mm = 0.05
 [defaults]
 density_g_ml = 1.1
 bottom_layer_count = 5
+price_per_liter = 54.99
 support_overhang_angle_deg = 45.0
 
 [defaults.scale_compensation_pct]
@@ -19,8 +20,100 @@ y = 0.0
 z = 0.0
 
 [per_printer.generic-machine]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 32.5
+bottom_layer_count = 6
+lift_distance_mm = 7.0
+lift_speed_mm_min = 210.0
+retract_speed_mm_min = 240.0
+
+[per_printer.anycubic-photon-d2-dl2p]
+light_off_delay_s = 1.0
 normal_exposure_sec = 2.5
-bottom_exposure_sec = 30.0
+bottom_exposure_sec = 28.0
+bottom_layer_count = 5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 120.0
+retract_speed_mm_min = 180.0
+
+[per_printer.anycubic-photon-m3-max-pm3m]
+light_off_delay_s = 2.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 35.0
+bottom_layer_count = 6
+lift_distance_mm = 8.0
+lift_speed_mm_min = 180.0
+retract_speed_mm_min = 240.0
+
+[per_printer.anycubic-photon-m3-plus-pm3m]
+light_off_delay_s = 0.1
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 23.0
+bottom_layer_count = 3
+lift_distance_mm = 8.0
+lift_speed_mm_min = 120.0
+retract_speed_mm_min = 180.0
+
+[per_printer.anycubic-photon-m3-pm3]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 23.0
+bottom_layer_count = 4
 lift_distance_mm = 6.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
+lift_speed_mm_min = 180.0
+retract_speed_mm_min = 240.0
+
+[per_printer.anycubic-photon-m3-premium-pm3r]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.5
+bottom_exposure_sec = 25.0
+bottom_layer_count = 2
+lift_distance_mm = 8.0
+lift_speed_mm_min = 360.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-4k-pwma]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 40.0
+bottom_layer_count = 6
+lift_distance_mm = 6.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-pwmo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.5
+bottom_exposure_sec = 40.0
+bottom_layer_count = 6
+lift_distance_mm = 6.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 360.0
+
+[per_printer.anycubic-photon-mono-x-6k-m3-plus-pwmb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.5
+bottom_exposure_sec = 40.0
+bottom_layer_count = 8
+lift_distance_mm = 8.0
+lift_speed_mm_min = 120.0
+retract_speed_mm_min = 180.0
+
+[per_printer.anycubic-photon-mono-x-pwmx]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 30.0
+bottom_layer_count = 8
+lift_distance_mm = 8.0
+lift_speed_mm_min = 240.0
+retract_speed_mm_min = 240.0
+
+[per_printer.anycubic-photon-ultra-dlp]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.0
+bottom_exposure_sec = 35.0
+bottom_layer_count = 4
+lift_distance_mm = 6.0
+lift_speed_mm_min = 300.0
+retract_speed_mm_min = 120.0

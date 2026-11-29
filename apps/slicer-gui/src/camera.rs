@@ -199,14 +199,16 @@ impl ViewCamera {
         Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, -depth, depth + self.eye_distance)
     }
 
-    /// The view's right and up directions in the world. Near straight down
-    /// or up, the line of sight is almost parallel to Z and round-off would
-    /// flip "right"; world Y stands in for Z there so the directions turn
-    /// smoothly over the pole.
+    /// The view's right and up directions in the world, as the view is
+    /// drawn. Right is level and follows the heading alone (the line of
+    /// sight crossed with Z, worked out from the azimuth so it holds even
+    /// looking almost straight down). R332: near straight down world Y stood
+    /// in for Z, which matched the drawn view only at the Top view's own
+    /// heading; turned 90 degrees there, dragging left moved the view up.
     pub(crate) fn right_and_up(&self) -> (Vec3, Vec3) {
         let forward = (self.look_at - self.eye_position()).normalize_or_zero();
-        let reference = if forward.dot(self.up_axis).abs() > 0.99 { Vec3::Y } else { self.up_axis };
-        let right = forward.cross(reference).normalize_or_zero();
+        let (sin_yaw, cos_yaw) = self.azimuth.sin_cos();
+        let right = Vec3::new(-sin_yaw, cos_yaw, 0.0);
         (right, right.cross(forward).normalize_or_zero())
     }
 

@@ -367,7 +367,7 @@ fn execute(
     step: &Step,
     context: &Context<'_>,
     token: &CancelToken,
-    hollows: &mut BTreeMap<NodeId, (sc_mesh_core::IndexedMesh, f64, Vec<[f64; 3]>)>,
+    hollows: &mut BTreeMap<NodeId, (sc_mesh_core::IndexedMesh, f64, sc_print_glue::hollow::HollowedMesh)>,
     slices: &mut Option<SlicedPlate>,
     name: &str,
     plate: u32,
@@ -431,41 +431,31 @@ fn execute(
                     .map_err(|e| e.to_string())?;
                 let local = sc_scene::bake_mesh_to_world(&hollow.mesh, &inverse)
                     .map_err(|e| e.to_string())?;
-                pending.push((id, mesh, hollow.suggested_holes, local));
+                pending.push((id, mesh, hollow, local));
             }
-            for (id, mesh, holes, local) in pending {
+            for (id, mesh, hollow, local) in pending {
                 replace(scene, id, local)?;
-                hollows.insert(id, (mesh, *wall_mm, holes));
+                hollows.insert(id, (mesh, *wall_mm, hollow));
             }
         }
         Step::DrainHoles { count, diameter_mm } => {
             for &id in ids {
-                let (source, wall, suggestions) = hollows
+                let (source, _wall, hollowed) = hollows
                     .get(&id)
                     .ok_or("Run hollow successfully before drain holes")?;
+                // Through the floor's wall only (R282), on the hollow already made.
+                let suggestions = sc_print_glue::hollow::drain_holes(source, hollowed, *diameter_mm);
                 if *count > suggestions.len() {
                     return Err(format!(
                         "Requested {count} holes; only {} safe cavity-floor positions available",
                         suggestions.len()
                     ));
                 }
-                let bottom = source
-                    .vertices
-                    .iter()
-                    .map(|v| f64::from(v.coords()[2]))
-                    .fold(f64::INFINITY, f64::min);
-                let holes: Vec<_> = suggestions
-                    .iter()
-                    .take(*count)
-                    .map(|&p| sc_print_glue::hollow::DrainHole {
-                        position: p,
-                        direction: [0., 0., -1.],
-                        diameter_mm: *diameter_mm,
-                        depth_mm: p[2] - bottom + 1.0,
-                    })
-                    .collect();
-                let hollow = sc_print_glue::hollow::hollow_with_holes(source, *wall, &holes)
-                    .map_err(|e| e.to_string())?;
+                let holes: Vec<_> = suggestions.into_iter().take(*count).collect();
+                let hollow = sc_print_glue::hollow::drill_hollowed(hollowed.clone(), &holes);
+                if !hollow.skipped_holes.is_empty() {
+                    eprintln!("warning: {} drain holes could not be cut cleanly and were left out", hollow.skipped_holes.len());
+                }
                 let inverse = scene
                     .world_transform_of(id)
                     .map_err(|e| e.to_string())?
@@ -610,9 +600,7 @@ pub(crate) fn export(
     use sc_sla_formats::{Format, WriterOptions};
     let format: Format = format.parse().map_err(|e| format!("{e}"))?;
     let mut options = WriterOptions::from_profile(slices.profile(), sc_sl1cer::VERSION);
-    if let Some(mesh) = scene.merge_meshes().map_err(|e| e.to_string())? {
-        options = options.with_preview_mesh(&mesh);
-    }
+    options = options.with_preview_scene(scene).map_err(|e| e.to_string())?;
     let calibration = sc_print_glue::calibration::regions(scene)?;
     if !calibration.is_empty() && format != Format::GcodeZip {
         return Err("Exposure calibration requires G-code ZIP with sequential PNG masks".into());

@@ -77,12 +77,6 @@ pub fn format_duration(total_seconds: f64) -> String {
 /// uniform layer height, matching how this schema represents a
 /// (non-adaptive) layer schedule.
 pub fn estimated_volume_mm3(stack: &ContourStack, schedule: &LayerSchedule) -> f64 {
-    // `Uniform` is `LayerSchedule`'s only variant today; the per-layer
-    // heights live on its `UniformSchedule` payload, not on the enum
-    // itself (only `total_layers` is exposed at that level).
-    let LayerSchedule::Uniform(uniform) = schedule;
-    let first_layer_height = uniform.first_layer_height().value();
-    let layer_height = uniform.layer_height().value();
     stack
         .layers()
         .iter()
@@ -96,11 +90,7 @@ pub fn estimated_volume_mm3(stack: &ContourStack, schedule: &LayerSchedule) -> f
                     polygon.outer().signed_area() + holes_area
                 })
                 .sum();
-            let height_mm = if i == 0 {
-                first_layer_height
-            } else {
-                layer_height
-            };
+            let height_mm = schedule.height_mm(i);
             area_mm2.max(0.0) * height_mm
         })
         .sum::<f64>()

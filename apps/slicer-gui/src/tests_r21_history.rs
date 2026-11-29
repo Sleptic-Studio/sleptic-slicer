@@ -96,7 +96,7 @@ fn daily_commands_restore_exact_geometry_metadata_transforms_and_plates() {
             "rotate" => ctrl.on_object_transform_committed(false, 1, "37".into()),
             "scale" => ctrl.on_object_transform_committed(true, 0, "1400".into()),
             "mirror" => ctrl.mirror_action(0),
-            "drop" => ctrl.on_drop_to_plate_requested(),
+            "drop" => ctrl.rest_on_plate(),
             "center" => ctrl.on_center_on_plate_requested(),
             "arrange" => ctrl.layout_action(true),
             "fill" => {

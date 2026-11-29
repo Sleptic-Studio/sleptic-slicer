@@ -50,10 +50,10 @@ use pipelines::mesh::MeshPipeline;
 use pipelines::outline::OutlinePipeline;
 use pipelines::plate::{PlateGpuBuffers, PlatePasses};
 use render_size::fit_texture_limit;
-pub(crate) use renderer_trait::{MeshRenderer, SceneLook};
+pub(crate) use renderer_trait::{LayerShading, MeshRenderer, SceneLook};
 pub(crate) use scene_upload::UploadedScene;
 use scene_upload::{
-    PART_TRANSFORM_ENTRY_BYTES, build_envelope_warning_mask, build_part_transform_entries, build_plate_warning_masks,
+    PART_TRANSFORM_ENTRY_BYTES, PartTransformEntry, build_envelope_warning_mask, build_part_transform_entries, build_plate_warning_masks,
     count_renderable_parts,
 };
 use targets::{DrawTargets, OutputPair};
@@ -65,11 +65,12 @@ thread_local! {
     static PLATE_LABEL: std::cell::RefCell<String> = std::cell::RefCell::new(String::from("SLEPTIC\n"));
 }
 
-/// The colour the parts are drawn in for a resin's colour (R121), 0..1 like
-/// the shader's other colours. A resin darker than a quarter grey is lifted
-/// to that, so its shape still shows under the light.
+/// The colour the parts are drawn in for a resin's colour (R121), sRGB 0..1
+/// like the shader's other colours. Only a near-black resin is lifted, to a
+/// tenth grey (R309: a quarter turned black resin grey; the sheen of the
+/// lighting shows its shape now).
 pub(crate) fn model_shade(rgb: [u8; 3]) -> [f32; 3] {
-    const FLOOR: f32 = 0.24;
+    const FLOOR: f32 = 0.10;
     let c = rgb.map(|v| f32::from(v) / 255.0);
     let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     if luma >= FLOOR {
@@ -158,6 +159,16 @@ const FILL_SHARE: f32 = 0.75;
 struct LiveScene {
     buffers: UploadedScene,
     part_bindings: wgpu::BindGroup,
+    /// The entries last written to the scene's transform table: a frame
+    /// writes only those that changed (every frame wrote all of them, 4 KB a
+    /// part: 10 MB a frame for a 306-part stack).
+    written: std::cell::RefCell<Vec<PartTransformEntry>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Part entries written to a transform table on this thread.
+    pub(crate) static ENTRY_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Tells devices apart, so a scene built for one is never installed on
@@ -250,6 +261,9 @@ pub struct ViewRenderer {
     passes: PassSet,
     live: Option<LiveScene>,
     frames: FrameTargets,
+    /// Per drawn part, whether it is a support (R315): supports are drawn
+    /// first, so a see-through clear model shows the supports behind it.
+    support_parts: std::cell::RefCell<Vec<bool>>,
 }
 
 // GPU handles say nothing useful when printed; whether a scene is held does.
@@ -313,6 +327,7 @@ impl ViewRenderer {
             },
             live: None,
             frames: FrameTargets::default(),
+            support_parts: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -324,6 +339,7 @@ impl ViewRenderer {
 
     pub fn drop_scene(&mut self) {
         self.live = None;
+        scene_upload::forget_placed_bounds();
         self.forget_sizes();
     }
 
@@ -345,13 +361,21 @@ impl ViewRenderer {
     pub fn prepare_scene(&mut self, graph: &Scene) -> Result<()> {
         let core = &self.gpu;
         anyhow::ensure!(!core.loss.is_lost(), scene_upload::SceneUploadDeviceLost);
-        // Dropped first, so the old and new scene never share the GPU.
-        self.live = None;
+        // The old scene's buffers this one still draws are kept (laying out
+        // or stacking a plate uploads every part again, and making every
+        // buffer again paused the window); the rest go before any new one is
+        // made, so the old and new scenes never hold the GPU twice over.
+        let reuse = self
+            .live
+            .take()
+            .filter(|old| old.buffers.scene_device_key() == core.token)
+            .map(|old| old.buffers.scene_buffers())
+            .unwrap_or_default();
         // An empty entry table cannot be bound.
         let parts = count_renderable_parts(graph)?;
         if parts > 0 {
             let core = &self.gpu;
-            let gpu = UploadedScene::create_gpu_scene(&core.gpu, core.token, graph, &core.loss)?;
+            let gpu = UploadedScene::create_gpu_scene_reusing(&core.gpu, core.token, graph, &core.loss, |_| {}, reuse)?;
             self.adopt_scene(gpu);
         } else {
             self.drop_scene();
@@ -371,6 +395,7 @@ impl ViewRenderer {
     }
 
     fn adopt_scene(&mut self, gpu: UploadedScene) {
+        scene_upload::forget_placed_bounds();
         // One entry's window of the table, as large as the layout expects;
         // each draw moves it to its entry with a dynamic offset.
         let window = wgpu::BufferBinding {
@@ -388,7 +413,7 @@ impl ViewRenderer {
             entries: std::slice::from_ref(&entry),
         };
         let models_bind_group = self.gpu.gpu.create_bind_group(&descriptor);
-        self.live = Some(LiveScene { buffers: gpu, part_bindings: models_bind_group });
+        self.live = Some(LiveScene { buffers: gpu, part_bindings: models_bind_group, written: Default::default() });
     }
 
     /// Makes what is sized to the view for `width` x `height`, keeping
@@ -554,17 +579,29 @@ impl ViewRenderer {
         if entries.len() != gpu.scene_draw_count() {
             return false;
         }
+        *self.support_parts.borrow_mut() = entries.iter().map(|e| e.flags[2] != 0).collect();
         // Each entry at its own stride (aligned, usually 256 bytes): the
-        // writes cannot be merged.
+        // writes cannot be merged. An entry the table already holds is not
+        // written again.
+        let mut written = installed.written.borrow_mut();
+        // A new table starts zeroed (wgpu zeroes every buffer it makes).
+        written.resize(entries.len(), <PartTransformEntry as bytemuck::Zeroable>::zeroed());
+        let selected: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         for (i, (entry, part)) in entries.iter_mut().zip(gpu.upload_scene_parts()).enumerate() {
             if selected.contains(&part.upload_part_node()) {
                 entry.flags[0] = 1;
             }
+            if bytemuck::bytes_of(entry) == bytemuck::bytes_of(&written[i]) {
+                continue;
+            }
+            #[cfg(test)]
+            ENTRY_WRITES.with(|n| n.set(n.get() + 1));
             self.gpu.commands.write_buffer(
                 gpu.scene_transform_buffer(),
                 i as u64 * gpu.scene_transform_stride(),
                 bytemuck::bytes_of(entry),
             );
+            written[i] = *entry;
         }
         !entries.is_empty()
     }
@@ -573,6 +610,23 @@ impl ViewRenderer {
     /// view. A view over the device's texture limit is drawn at the limit,
     /// in the same shape, so the texture can be smaller than asked.
     pub fn draw_frame(
+        &mut self,
+        scene_view: Option<SceneRender<'_>>,
+        volume: BuildVolume,
+        camera: &ViewCamera,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<wgpu::Texture>, FrameRefusal> {
+        // `SLEPTIC_PROFILE_FRAMES` prints each frame's time on this thread.
+        let began = std::time::Instant::now();
+        let drawn = self.draw_frame_now(scene_view, volume, camera, width, height);
+        if std::env::var_os("SLEPTIC_PROFILE_FRAMES").is_some() {
+            eprintln!("frame: {:.2} ms", began.elapsed().as_secs_f64() * 1000.0);
+        }
+        drawn
+    }
+
+    fn draw_frame_now(
         &mut self,
         scene_view: Option<SceneRender<'_>>,
         volume: BuildVolume,
@@ -631,6 +685,8 @@ impl ViewRenderer {
             volume.depth_mm(),
         );
         let [r, g, b] = self.look.support_warning_rgb;
+        let (view_back, view_up) = frame::view_basis(camera);
+        let (layer_shading, layer_samples) = frame::layer_shading(self.look.layer_shading.as_deref());
         let uniforms = FrameUniforms {
             clip_from_world: view_proj.to_cols_array_2d(),
             light_dir: frame::light_and_cut(scene_view.and_then(|s| s.cut_height)),
@@ -648,8 +704,12 @@ impl ViewRenderer {
                 self.look.model_color[0],
                 self.look.model_color[1],
                 self.look.model_color[2],
-                1.0,
+                if self.look.model_clear { 0.0 } else { 1.0 },
             ],
+            view_back,
+            view_up,
+            layer_shading,
+            layer_samples,
         };
         let uniform_bytes = bytemuck::bytes_of(&uniforms);
         let uniform_buffer = &self.passes.parts.uniform_buffer;
@@ -762,7 +822,12 @@ impl ViewRenderer {
             24..plate.edge_list_len,
         );
         if draw_parts && let Some(installed) = &self.live {
-            self.record_parts(&mut pass, installed, outlined, picked_parts);
+            // R316: clear resin is seen through, so its print must read as
+            // one body: the nearest surface first, depth only.
+            if self.look.model_clear {
+                self.record_parts(&mut pass, installed, outlined, picked_parts, &self.passes.parts.depth_prepass);
+            }
+            self.record_parts(&mut pass, installed, outlined, picked_parts, &self.passes.parts.pipeline);
         }
         // The cap: one quad at the cut, its corners and height from the
         // shared uniforms, so nothing else is bound.
@@ -803,15 +868,23 @@ impl ViewRenderer {
         live_scene: &LiveScene,
         outlined: Option<NodeId>,
         picked_parts: &[NodeId],
+        pipeline: &wgpu::RenderPipeline,
     ) {
-        pass.set_pipeline(&self.passes.parts.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(
             PartsGroup::Frame.slot(),
             &self.passes.parts.uniforms_bind_group,
             &[],
         );
         let gpu = &live_scene.buffers;
-        for (i, part) in gpu.upload_scene_parts().iter().enumerate() {
+        let supports = self.support_parts.borrow();
+        let is_support = |i: usize| supports.get(i).copied().unwrap_or(false);
+        // Supports first, then models (R315): a clear model drawn last
+        // blends over the supports behind it instead of hiding them.
+        let order = gpu.upload_scene_parts().iter().enumerate().filter(|(i, _)| is_support(*i)).chain(
+            gpu.upload_scene_parts().iter().enumerate().filter(|(i, _)| !is_support(*i)),
+        );
+        for (i, part) in order {
             if self.look.hidden_objects.contains(&i) {
                 continue;
             }
@@ -1046,14 +1119,16 @@ pub(crate) fn display_bounds(
 mod tests {
     use super::*;
 
-    /// R121: a resin's colour is used as it is; near-black is lifted just
-    /// enough to show shading.
+    /// R121, R309: a resin's colour is used as it is, Anycubic's black
+    /// included; only near-black is lifted, to a tenth grey.
     #[test]
     fn parts_take_the_resins_colour_lifted_if_too_dark() {
         assert_eq!(model_shade([204, 102, 51]), [0.8, 0.4, 0.2]);
-        let black = model_shade([0x3a, 0x3a, 0x3e]);
+        let anycubic_black = [0x21, 0x27, 0x21].map(|v: u8| f32::from(v) / 255.0);
+        assert_eq!(model_shade([0x21, 0x27, 0x21]), anycubic_black);
+        let black = model_shade([0x10, 0x10, 0x10]);
         let luma = 0.2126 * black[0] + 0.7152 * black[1] + 0.0722 * black[2];
-        assert!((luma - 0.24).abs() < 0.01, "{black:?}");
+        assert!((luma - 0.10).abs() < 0.01, "{black:?}");
     }
 
     #[test]

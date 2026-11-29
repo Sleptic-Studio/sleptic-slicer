@@ -1,0 +1,100 @@
+[identity]
+id = "phrozen-onyx-rigid-pro-410"
+brand = "Phrozen"
+family = "engineering"
+name = "ONYX Rigid Pro 410"
+profile_version = "1.1.0"
+
+[intent]
+target_layer_height_mm = 0.05
+
+[defaults]
+density_g_ml = 1.1
+bottom_layer_count = 5
+price_per_liter = 85.0
+support_overhang_angle_deg = 45.0
+
+[defaults.scale_compensation_pct]
+x = 0.0
+y = 0.0
+z = 0.0
+
+[per_printer.generic-machine]
+light_off_delay_s = 6.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 38.0
+lift_distance_mm = 7.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mega-8k-ctb]
+light_off_delay_s = 5.0
+normal_exposure_sec = 11.5
+bottom_exposure_sec = 37.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 45.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mega-8k-s-ctb]
+light_off_delay_s = 5.0
+normal_exposure_sec = 4.5
+bottom_exposure_sec = 20.0
+lift_distance_mm = 7.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-12k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 32.5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-4k-ctb]
+light_off_delay_s = 17.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 37.5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mighty-8k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 37.5
+lift_distance_mm = 8.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-4k-ctb]
+light_off_delay_s = 15.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 37.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-8k-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 37.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-8k-s-ctb]
+light_off_delay_s = 6.0
+normal_exposure_sec = 8.0
+bottom_exposure_sec = 17.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.phrozen-sonic-mini-ctb]
+light_off_delay_s = 15.0
+normal_exposure_sec = 9.0
+bottom_exposure_sec = 37.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0

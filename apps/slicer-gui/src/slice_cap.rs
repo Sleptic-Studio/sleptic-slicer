@@ -40,6 +40,19 @@ pub(crate) fn build_cap_raster(layer: &ContourLayer, plate: &BuildVolume) -> Opt
     build_cap_accurate(layer, plate, Accuracy::default(), AaLevel::Off, 0)
 }
 
+/// The display cap's texels across and down for `plate` (the size
+/// [`build_cap_accurate`] draws at); `None` for a plate without area.
+pub(crate) fn cap_size(plate: &BuildVolume) -> Option<(u32, u32)> {
+    let (lo, hi) = (plate.envelope_min_mm(), plate.envelope_max_mm());
+    let size = [f64::from(hi.x - lo.x), f64::from(hi.y - lo.y)];
+    let texel_mm = size[0].max(size[1]) / f64::from(MAX_CAP_SIDE_PX);
+    if !(texel_mm > 0.0) {
+        return None;
+    }
+    let [width, height] = size.map(|mm| ((mm / texel_mm).round() as u32).max(1));
+    Some((width, height))
+}
+
 /// `layer` drawn over the whole plate with the print corrections in
 /// `accuracy` (for layer number `index`) and anti-aliasing `aa`. Texels are
 /// as close to square as whole numbers allow. `None` for a plate without
@@ -53,11 +66,7 @@ pub(crate) fn build_cap_accurate(
 ) -> Option<CutImage> {
     let (lo, hi) = (plate.envelope_min_mm(), plate.envelope_max_mm());
     let size = [f64::from(hi.x - lo.x), f64::from(hi.y - lo.y)];
-    let texel_mm = size[0].max(size[1]) / f64::from(MAX_CAP_SIDE_PX);
-    if !(texel_mm > 0.0) {
-        return None;
-    }
-    let [width, height] = size.map(|mm| ((mm / texel_mm).round() as u32).max(1));
+    let (width, height) = cap_size(plate)?;
     // No mirroring: that flips what the printer shows, while this face has
     // to line up with the models as they stand on screen.
     let map = PixelMap::new(
@@ -227,10 +236,19 @@ pub(crate) fn island_overlay_rgba(
     raster: &CutImage,
     islands: &[(u32, u32, u32)],
 ) -> SharedPixelBuffer<Rgba8Pixel> {
-    let width = raster.width as usize;
-    let height = raster.height as usize;
+    island_overlay_sized((raster.width, raster.height), islands)
+}
+
+/// [`island_overlay_rgba`] for a cap `size` texels across and down: only the
+/// size is read, so the layer need not be drawn for it.
+pub(crate) fn island_overlay_sized(
+    size: (u32, u32),
+    islands: &[(u32, u32, u32)],
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let width = size.0 as usize;
+    let height = size.1 as usize;
     let [r, g, b] = SLICE_VIEW_ISLAND_RGB;
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(raster.width, raster.height);
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(size.0, size.1);
     let pixels = buffer.make_mut_slice();
     for &(row, x0, x1) in islands {
         let row = row as usize;

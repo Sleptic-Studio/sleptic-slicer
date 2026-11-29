@@ -24,7 +24,7 @@ use crate::scene_document::SceneDocument;
 /// when no slice is held (the caller gates the menu item on this
 /// same condition, but a stray callback could still race a scene
 /// close).
-pub(crate) fn prepare_slice_export(doc: &SceneDocument) -> Option<(ContourStack, WriterOptions)> {
+pub(crate) fn prepare_slice_export(doc: &SceneDocument) -> Option<(std::sync::Arc<ContourStack>, WriterOptions)> {
     let (merged, profile) = doc.slice_export_data()?;
     let options = WriterOptions::from_profile(&profile, VERSION);
     Some((merged, options))
@@ -46,7 +46,7 @@ pub(crate) fn write_slice_export(
 }
 
 /// Process settings snapshotted before dispatching export to a worker.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct JobExportSettings {
     config: sc_print_profiles::ResolvedPrintConfig,
     pub(crate) regions: Vec<sc_print_glue::calibration::Region>,
@@ -97,7 +97,7 @@ pub(crate) fn build_job_export(
     let profile = sc_sl1cer::profile::SliceProfile::new(
         *options.build_volume(),
         *options.pixel_resolution(),
-        *options.layer_schedule(),
+        options.layer_schedule().clone(),
         options.mirror(),
         options.aa(),
         sc_sl1cer::profile::PackingMode::None,
@@ -147,6 +147,191 @@ pub(crate) fn build_job_export(
         exposure_s: schedule.layers.iter().map(|l| l.exposure_s).collect(),
         script,
     })
+}
+
+/// The printer's own file format, when Sleptic writes it (R282): the writer
+/// and the file extension to save under.
+pub(crate) fn native_writer(
+    settings: &JobExportSettings,
+) -> Option<(Box<dyn sc_sla_formats::native::NativeWriter>, String)> {
+    // An exposure calibration plate needs one mask per exposure, which only
+    // the G-code ZIP can carry (R289 review: native files dropped them).
+    if !settings.regions.is_empty() {
+        return None;
+    }
+    let binding = settings.config.printer.capabilities.output_formats.first();
+    let format = binding.format.as_canonical();
+    let version = binding.version.as_ref().map_or("", |v| v.as_str());
+    let writer = sc_sla_formats::native::writer_for(format, version)?;
+    // Anycubic files take their version as extension (pwmx, pm3...).
+    let extension = match format {
+        "aff" | "azf" => version.to_string(),
+        "cxdlp" => "cxdlp".into(),
+        "nanodlp" => "nanodlp".into(),
+        other => other.to_string(),
+    };
+    Some((writer, extension))
+}
+
+/// The extension a printer job export of `doc` is saved under: the
+/// printer's own format's when Sleptic writes it, else "zip".
+pub(crate) fn job_extension(doc: &SceneDocument) -> String {
+    prepare_job_export(doc).map_or_else(|_| "zip".into(), |settings| job_extension_for(&settings))
+}
+
+fn job_extension_for(settings: &JobExportSettings) -> String {
+    native_writer(settings).map_or_else(|| "zip".into(), |(_, extension)| extension)
+}
+
+/// One layer's moves for a native file. A resin with its own motion
+/// (slow and fast lift and retract, waits) keeps both stages; otherwise
+/// the plate moves in one stage at the resin's lift and retract speeds.
+pub(crate) fn native_layer(l: &sc_print_job::ExposureLayer) -> sc_sla_formats::native::NativeLayer {
+    use sc_sla_formats::native::{NativeLayer, Stage};
+    let stage = |distance: Option<f64>, speed: Option<f64>| match (distance, speed) {
+        (Some(d), Some(s)) if d > 0.0 && s > 0.0 => Stage { distance_mm: d as f32, speed_mm_min: s as f32 },
+        _ => Stage::default(),
+    };
+    let m = &l.motion;
+    let (lift, retract) = if l.has_motion_override && m.total_lift_distance_mm() > 0.0 {
+        let lift = [
+            stage(m.lift_slow_distance_mm, m.lift_slow_speed_mm_min),
+            stage(m.lift_fast_distance_mm, m.lift_fast_speed_mm_min),
+        ];
+        let retract = [
+            stage(m.retract_fast_distance_mm, m.retract_fast_speed_mm_min),
+            stage(m.retract_slow_distance_mm, m.retract_slow_speed_mm_min),
+        ];
+        // A single stage always comes first.
+        let first = |[a, b]: [Stage; 2]| if a.distance_mm > 0.0 { [a, b] } else { [b, a] };
+        (first(lift), first(retract))
+    } else {
+        let distance = l.lift_distance_mm as f32;
+        (
+            [Stage { distance_mm: distance, speed_mm_min: l.lift_speed as f32 }, Stage::default()],
+            [Stage { distance_mm: distance, speed_mm_min: l.retract_speed as f32 }, Stage::default()],
+        )
+    };
+    let wait = |v: Option<f64>| v.unwrap_or(0.0).max(0.0) as f32;
+    NativeLayer {
+        z_mm: l.z_mm as f32,
+        height_mm: l.height_mm as f32,
+        exposure_s: l.exposure_s as f32,
+        light_off_s: l.light_off_delay_s as f32,
+        wait_after_lift_s: wait(m.wait_after_lift_s),
+        // The wait before curing follows the wait after the plate comes back;
+        // the printer's own G-code waits for both (R289 review: max lost one).
+        wait_after_retract_s: wait(m.wait_after_retract_s) + wait(m.wait_before_cure_s),
+        lift,
+        retract,
+        light_pwm: 255,
+        is_bottom: l.is_bottom,
+        ..Default::default()
+    }
+}
+
+/// Each layer's moves on `schedule` with these settings' resin, as a
+/// printer's own file records them (the Simulation view's clock, R282).
+pub(crate) fn layer_moves(
+    settings: &JobExportSettings,
+    schedule: &sc_sl1cer::profile::LayerSchedule,
+) -> Vec<sc_sla_formats::native::NativeLayer> {
+    let exposure = sc_print_job::ExposureSchedule::new(&settings.config.material_resolved, schedule);
+    exposure.layers.iter().map(native_layer).collect()
+}
+
+/// Everything a printer's own file records besides the layer images, from
+/// the print's settings and the slice (R282).
+pub(crate) fn native_job(
+    settings: &JobExportSettings,
+    stack: &ContourStack,
+    options: &WriterOptions,
+) -> Result<sc_sla_formats::native::NativeJob> {
+    use sc_sla_formats::native::{NativeJob, Rgb};
+    let config = &settings.config;
+    let material = &config.material_resolved;
+    let profile = sc_sl1cer::profile::SliceProfile::new(
+        *options.build_volume(),
+        *options.pixel_resolution(),
+        options.layer_schedule().clone(),
+        options.mirror(),
+        options.aa(),
+        sc_sl1cer::profile::PackingMode::None,
+    )
+    .with_calibration(options.calibration());
+    let schedule = sc_print_job::ExposureSchedule::new(material, profile.layer_schedule());
+    let estimate = sc_print_job::PrintEstimate::new(
+        &schedule,
+        sc_print_job::raster_volume_ml(stack, &profile),
+        settings.density,
+        settings.price,
+    );
+    let layers: Vec<_> = schedule.layers.iter().map(native_layer).collect();
+    let (version, identity) = {
+        let binding = config.printer.capabilities.output_formats.first();
+        (binding.version.as_ref().map_or(String::new(), |v| v.as_str().to_string()), &config.printer.identity)
+    };
+    let volume = options.build_volume();
+    let resolution = options.pixel_resolution();
+    let preview = options.preview_rgb().map_or_else(Rgb::default, |rgb| Rgb {
+        width: 256,
+        height: 256,
+        pixels: rgb.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect(),
+    });
+    Ok(NativeJob {
+        version,
+        software_version: Some(env!("CARGO_PKG_VERSION").into()),
+        machine_name: format!("{} {}", identity.manufacturer.as_str(), identity.name.as_str()),
+        resin_name: material.identity.name.as_str().to_string(),
+        resolution: [resolution.x(), resolution.y()],
+        display_mm: [volume.x_mm() as f32, volume.y_mm() as f32],
+        machine_z_mm: volume.z_mm() as f32,
+        anti_aliasing: match options.aa() {
+            sc_sl1cer::profile::AaLevel::Off => 1,
+            sc_sl1cer::profile::AaLevel::X2 => 2,
+            sc_sl1cer::profile::AaLevel::X4 => 4,
+            sc_sl1cer::profile::AaLevel::X8 => 8,
+        },
+        // A print shorter than its bottom and transition layers: the
+        // counts may not run past the layers there are (CTB refuses that).
+        bottom_layers: material.bottom_layer_count.min(layers.len() as u32),
+        transition_layers: material
+            .transition_layers
+            .min((layers.len() as u32).saturating_sub(material.bottom_layer_count)),
+        layers,
+        print_time_s: estimate.total_time_s as f32,
+        volume_ml: estimate.volume_ml as f32,
+        weight_g: estimate.weight_g as f32,
+        cost: estimate.cost.unwrap_or(0.0) as f32,
+        // The symbol the cost is shown in, as in the app (Preferences).
+        currency: crate::app_settings::AppSettings::load().currency_symbol(),
+        preview,
+        resin_type: material.identity.family.as_str().to_string(),
+        density_g_per_ml: settings.density.map(|d| d as f32),
+        price_per_litre: settings.price.map(|p| p as f32),
+        nominal_layer_height_mm: Some(options.layer_schedule().nominal_height_mm() as f32),
+        ..Default::default()
+    })
+}
+
+/// Writes the print in the printer's own format when Sleptic writes it,
+/// else as gcode-zip; the path actually written (its extension follows the
+/// format).
+pub(crate) fn write_job_export(
+    settings: &JobExportSettings,
+    stack: &ContourStack,
+    target: &Path,
+    options: &WriterOptions,
+) -> Result<std::path::PathBuf> {
+    if let Some((writer, extension)) = native_writer(settings) {
+        let job = native_job(settings, stack, options)?;
+        let path = target.with_extension(extension);
+        sc_sla_formats::native::write_native(stack, &path, options, &job, writer.as_ref())?;
+        return Ok(path);
+    }
+    let prepared = build_job_export(settings, stack, options)?;
+    sc_sla_formats::write_gcode_zip(stack, target, options, &prepared)?;
+    Ok(target.to_path_buf())
 }
 
 #[cfg(test)]
@@ -208,8 +393,8 @@ mod tests {
 
     fn hold_a_slice(doc: &SceneDocument) {
         doc.keep_slice(SliceResult {
-            merged: sample_stack(),
-            schedule: *sample_profile().layer_schedule(),
+            merged: Arc::new(sample_stack()),
+            schedule: sample_profile().layer_schedule().clone(),
             token: "test-token".to_string(),
             params: SliceParams {
                 printer: PrinterId::new("elegoo-saturn-4-ultra").expect("valid id"),
@@ -354,5 +539,153 @@ mod tests {
         let target = dir.path().join("gui.zip");
         sc_sla_formats::write_gcode_zip(&sample_stack(), &target, &options, &job).unwrap();
         assert!(target.is_file());
+    }
+
+    /// R282: a printer whose own format Sleptic writes gets that file (an
+    /// Anycubic Photon M3 a .pm3, Elegoo's Mars 4 a .goo); one without a
+    /// writer (the Sleptic DIY printer) still gets the gcode-zip.
+    #[test]
+    fn a_resins_two_stage_lift_reaches_the_native_layers() {
+        use sc_print_profiles::motion::Motion;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+        let printer = sc_print_profiles::load_printer_profile_from_path(&root.join("printers/elegoo-mars-4-goo.toml")).unwrap();
+        let material = sc_print_profiles::EffectiveMaterial::from(
+            sc_print_profiles::load_material_profile_from_path(&root.join("materials/standard-405.toml")).unwrap(),
+        );
+        let config = sc_print_profiles::resolve(&printer, &material, &sc_print_profiles::SceneOverrides::default()).unwrap();
+        let mut resin = config.material_resolved.clone();
+        let two_stage = Motion {
+            lift_slow_distance_mm: Some(2.0),
+            lift_slow_speed_mm_min: Some(60.0),
+            lift_fast_distance_mm: Some(4.0),
+            lift_fast_speed_mm_min: Some(300.0),
+            retract_fast_distance_mm: Some(5.0),
+            retract_fast_speed_mm_min: Some(240.0),
+            retract_slow_distance_mm: Some(1.0),
+            retract_slow_speed_mm_min: Some(90.0),
+            wait_before_cure_s: Some(1.5),
+            wait_after_retract_s: Some(0.5),
+            ..Motion::default()
+        };
+        resin.motion.normal = two_stage;
+        resin.motion.bottom = two_stage;
+        let grid = LayerSchedule::uniform(0.05, 0.05, 3).unwrap();
+        let schedule = sc_print_job::ExposureSchedule::new(&resin, &grid);
+        let layer = native_layer(&schedule.layers[2]);
+        let stage = |d: f32, s: f32| sc_sla_formats::native::Stage { distance_mm: d, speed_mm_min: s };
+        assert_eq!(layer.lift, [stage(2.0, 60.0), stage(4.0, 300.0)]);
+        assert_eq!(layer.retract, [stage(5.0, 240.0), stage(1.0, 90.0)]);
+        // Both waits, as the printer's G-code waits both (R289 review).
+        assert_eq!(layer.wait_after_retract_s, 2.0);
+        // A resin without its own motion moves in one stage.
+        let plain = sc_print_job::ExposureSchedule::new(&config.material_resolved, &grid);
+        let layer = native_layer(&plain.layers[2]);
+        if !plain.layers[2].has_motion_override {
+            assert_eq!(layer.lift[1], sc_sla_formats::native::Stage::default());
+            assert!(layer.lift[0].distance_mm > 0.0);
+        }
+    }
+
+    /// R289 review: a refused export leaves the file already there as it
+    /// was (it was emptied before the writer checked the job).
+    #[test]
+    fn a_refused_export_keeps_the_existing_file() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+        let material = sc_print_profiles::EffectiveMaterial::from(
+            sc_print_profiles::load_material_profile_from_path(&root.join("materials/standard-405.toml")).unwrap(),
+        );
+        let printer = sc_print_profiles::load_printer_profile_from_path(
+            &root.join("printers/anycubic-photon-mono-m7-pro-pwsz.toml"),
+        )
+        .unwrap();
+        let config = sc_print_profiles::resolve(&printer, &material, &sc_print_profiles::SceneOverrides::default()).unwrap();
+        let settings = JobExportSettings { regions: Vec::new(), config, density: None, price: None };
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("out.pwsz");
+        std::fs::write(&existing, b"an earlier print").unwrap();
+        // The sample profile's 1920 x 1080 screen is not the M7 Pro's: refused.
+        let options = WriterOptions::from_profile(&sample_profile(), VERSION);
+        assert!(write_job_export(&settings, &sample_stack(), &dir.path().join("out.zip"), &options).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"an earlier print");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no partial file left");
+    }
+
+    /// R288: every bundled printer exports its own file, except the ones
+    /// listed here (no writer yet), which get the G-code ZIP.
+    #[test]
+    fn every_bundled_printer_has_its_own_format_writer() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+        let material = sc_print_profiles::EffectiveMaterial::from(
+            sc_print_profiles::load_material_profile_from_path(&root.join("materials/standard-405.toml")).unwrap(),
+        );
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(root.join("printers")).unwrap() {
+            let path = entry.unwrap().path();
+            let printer = sc_print_profiles::load_printer_profile_from_path(&path).unwrap();
+            let config = sc_print_profiles::resolve(&printer, &material, &sc_print_profiles::SceneOverrides::default()).unwrap();
+            let settings = JobExportSettings { regions: Vec::new(), config, density: None, price: None };
+            if native_writer(&settings).is_none() {
+                missing.push(path.file_stem().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        missing.sort();
+        // The generic and DIY printers use the G-code ZIP.
+        assert_eq!(missing, ["generic-machine", "sleptic-diy-msla"]);
+    }
+
+    #[test]
+    fn export_writes_the_printers_own_format() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/profiles");
+        let material = sc_print_profiles::EffectiveMaterial::from(
+            sc_print_profiles::load_material_profile_from_path(&root.join("materials/standard-405.toml")).unwrap(),
+        );
+        let dir = tempdir().unwrap();
+        for (printer, written, starts) in [
+            ("anycubic-photon-m3-pm3", "out.pm3", &b"ANYCUBIC"[..]),
+            ("elegoo-mars-4-goo", "out.goo", &b"V3.0"[..]),
+            // CTB's own tests check its bytes against UVtools.
+            ("elegoo-mars-2-ctb", "out.ctb", &[][..]),
+            ("anycubic-photon-mono-m7-pro-pwsz", "out.pwsz", &b"PK"[..]),
+            ("anycubic-photon-mono-4-pm4n", "out.pm4n", &b"ANYCUBIC"[..]),
+            ("sleptic-diy-msla", "out.zip", &b"PK"[..]),
+        ] {
+            let printer = sc_print_profiles::load_printer_profile_from_path(
+                &root.join(format!("printers/{printer}.toml")),
+            )
+            .unwrap();
+            // The printer's own screen, as a real export slices for it
+            // (the zipped Anycubic files refuse any other resolution).
+            let hardware = printer.hardware.clone();
+            let options = WriterOptions::from_profile(
+                &SliceProfile::new(
+                    hardware.build_volume(),
+                    hardware.pixel_resolution(),
+                    LayerSchedule::uniform(0.05, 0.05, 1).unwrap(),
+                    Mirror::default(),
+                    AaLevel::Off,
+                    PackingMode::None,
+                ),
+                VERSION,
+            );
+            let config = sc_print_profiles::resolve(&printer, &material, &sc_print_profiles::SceneOverrides::default()).unwrap();
+            let settings = JobExportSettings { regions: Vec::new(), config, density: Some(1.2), price: Some(40.0) };
+            // The save dialog offers the extension actually written.
+            let offered = job_extension_for(&settings);
+            // An exposure calibration plate stays a G-code ZIP (R289 review).
+            let calibration = JobExportSettings {
+                regions: vec![sc_print_glue::calibration::Region { min: [0.0, 0.0], max: [5.0, 5.0], exposure_s: 2.0 }],
+                ..settings.clone()
+            };
+            assert_eq!(job_extension_for(&calibration), "zip");
+            let path = write_job_export(&settings, &sample_stack(), &dir.path().join("out.zip"), &options).unwrap();
+            assert_eq!(path.file_name().unwrap().to_str().unwrap(), written);
+            assert_eq!(format!("out.{offered}"), written);
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(bytes.starts_with(starts), "{written}");
+            // To check a file with an outside decoder: SLEPTIC_EXPORT_KEEP=<dir>.
+            if let Some(keep) = std::env::var_os("SLEPTIC_EXPORT_KEEP") {
+                std::fs::copy(&path, Path::new(&keep).join(written)).unwrap();
+            }
+        }
     }
 }

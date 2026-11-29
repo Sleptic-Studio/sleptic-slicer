@@ -137,7 +137,11 @@ pub(crate) fn load_chosen_profiles(
     let (resin, warnings) =
         libraries.effective_material_by_id(resin).map_err(|e| SliceFailure::because(Reason::ResinProfile, e))?;
     warnings.iter().for_each(|warning| eprintln!("warning: {warning}"));
-    Ok((printer, resin))
+    // R341: the product and colour of the resin the user has (picked beside
+    // the resin dropdown) print with their own values where the maker gives
+    // them.
+    let (product, color) = crate::resin_colors::chosen_names(resin.identity().id.as_str());
+    Ok((printer, resin.for_variant(product.as_deref(), color.as_deref())))
 }
 
 /// The layers slicing `scene` with this choice would use (compared on save
@@ -147,13 +151,16 @@ pub(crate) fn layers_for_choice(
     resin: &MaterialId,
     first_layer_height: Option<PositiveFiniteMm>,
     scene: &Scene,
+    overrides: &sc_print_profiles::SceneOverrides,
 ) -> Result<LayerSchedule, SliceFailure> {
     let (printer, resin) = load_chosen_profiles(printer, resin)?;
+    // The project's own settings: a variable layer step changes the layers
+    // (R290, from review: defaults here never matched a variable slice).
     let settings = SlicingParams {
         aa_level: AaLevel::Off,
         first_layer_height,
         layer_height_request: None,
-        process_overrides: Default::default(),
+        process_overrides: overrides.clone(),
     };
     PlateJob::new(scene, &printer, &resin, &settings).schedule().map_err(SliceFailure::from)
 }
@@ -167,10 +174,13 @@ pub(crate) fn resolve_current_profile(
     first_layer_height: Option<PositiveFiniteMm>,
     aa_level: AaLevel,
     scene: &Scene,
+    overrides: &sc_print_profiles::SceneOverrides,
 ) -> Result<SliceProfile, SliceFailure> {
     let (printer, resin) = load_chosen_profiles(printer, resin)?;
-    slice_profile_for_selection(scene, &printer, &resin, None, first_layer_height, aa_level, PackingMode::None)
-        .map_err(SliceFailure::from)
+    let profile = slice_profile_for_selection(scene, &printer, &resin, None, first_layer_height, aa_level, PackingMode::None)
+        .map_err(SliceFailure::from)?;
+    // Variable layers as slicing makes them (R290, from review).
+    Ok(sc_print_glue::adaptive_layers::with_variable_layers(profile, scene, overrides))
 }
 
 #[cfg(test)]

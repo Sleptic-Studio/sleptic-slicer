@@ -310,3 +310,40 @@ fn drain_holes_mirror_take_a_custom_length_and_come_off() {
     apply(&mut scene, HoleChange::Clear);
     assert!(holes(&scene).is_empty());
 }
+
+/// Auto drain holes on a real model (Sleptic scan: Grip.STL stayed solid
+/// with "could not be cut cleanly"). `SC_DRAIN_STL` names the model.
+#[test]
+#[ignore = "requires SC_DRAIN_STL"]
+fn auto_drains_on_a_real_model() {
+    let path = std::env::var_os("SC_DRAIN_STL").expect("SC_DRAIN_STL");
+    let mut scene =
+        sc_mesh_formats::loader::load_mesh_from_path(std::path::Path::new(&path), None, None)
+            .unwrap()
+            .graph;
+    scene.repair_meshes(sc_mesh_core::indexed_mesh::RepairPasses::default_repair());
+    let id = scene.first_leaf_id().unwrap();
+    let mesh = sc_scene::bake_leaf_to_world(&scene, id).unwrap();
+    let source = sc_print_glue::hollow::hollow_source(&mesh).into_owned();
+    let hollow = sc_print_glue::hollow::hollow(&source, 2.0).unwrap();
+    let holes = sc_print_glue::hollow::drain_holes(&source, &hollow, 3.0);
+    eprintln!("suggested {:?}", hollow.suggested_holes);
+    eprintln!("holes {:?}", holes.iter().map(|h| (h.position, h.depth_mm)).collect::<Vec<_>>());
+    let drilled = drill_hollowed(hollow.clone(), &holes);
+    eprintln!("skipped {:?}", drilled.skipped_holes);
+    let result = edit(&scene, id, 2.0, HoleChange::Auto(3.0));
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+/// Auto drain holes leave out a hole they cannot cut and keep the rest;
+/// only Auto with no hole cut at all, or a hole the user placed, is refused.
+#[test]
+fn auto_drains_leave_out_a_hole_they_cannot_cut() {
+    // Two existing holes, two added (2 and 3), hole 3 failed.
+    assert!(!refuses_skipped(true, 2, 4, &[3]));
+    assert!(refuses_skipped(true, 2, 4, &[2, 3]));
+    assert!(refuses_skipped(false, 2, 4, &[3]));
+    // Old holes that no longer cut are only dropped.
+    assert!(!refuses_skipped(true, 2, 4, &[0]));
+    assert!(!refuses_skipped(false, 2, 4, &[1]));
+}

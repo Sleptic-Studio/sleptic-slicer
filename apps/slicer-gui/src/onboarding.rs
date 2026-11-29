@@ -91,7 +91,7 @@ pub(crate) fn resin_rows(
     let mut resins: Vec<_> = catalog
         .resin_list()
         .iter()
-        .filter(|m| matches(query, &[&m.brand, &m.name, &m.resin_family]))
+        .filter(|m| !m.is_builtin() && matches(query, &[&m.brand, &m.name, &m.resin_family]))
         .map(|m| {
             let tuned = target
                 .as_ref()

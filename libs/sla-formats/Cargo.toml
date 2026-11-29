@@ -19,6 +19,7 @@ sc-mesh-formats.workspace = true
 sc-scene.workspace = true
 sc-sl1cer.workspace = true
 rayon.workspace = true
+sha2.workspace = true
 
 png = "0.18.1"
 

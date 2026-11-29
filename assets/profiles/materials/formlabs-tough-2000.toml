@@ -1,0 +1,55 @@
+[identity]
+id = "formlabs-tough-2000"
+brand = "Formlabs"
+family = "tough"
+name = "Tough 2000 Resin"
+profile_version = "1.1.0"
+
+[intent]
+target_layer_height_mm = 0.05
+
+[defaults]
+density_g_ml = 1.1
+bottom_layer_count = 5
+price_per_liter = 175.0
+support_overhang_angle_deg = 45.0
+
+[defaults.scale_compensation_pct]
+x = 0.0
+y = 0.0
+z = 0.0
+
+[per_printer.generic-machine]
+light_off_delay_s = 0.0
+normal_exposure_sec = 7.0
+bottom_exposure_sec = 30.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 480.0
+retract_speed_mm_min = 150.0
+
+[per_printer.anycubic-photon-mono-2-pm3n]
+light_off_delay_s = 1.0
+normal_exposure_sec = 7.0
+bottom_exposure_sec = 30.0
+bottom_layer_count = 5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 480.0
+retract_speed_mm_min = 480.0
+
+[per_printer.elegoo-mars-4-goo]
+light_off_delay_s = 0.0
+normal_exposure_sec = 7.0
+bottom_exposure_sec = 32.0
+bottom_layer_count = 5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 480.0
+retract_speed_mm_min = 480.0
+
+[per_printer.phrozen-sonic-mighty-8k-ctb]
+light_off_delay_s = 0.0
+normal_exposure_sec = 8.0
+bottom_exposure_sec = 30.0
+bottom_layer_count = 5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 480.0
+retract_speed_mm_min = 480.0

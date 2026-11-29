@@ -3,7 +3,7 @@ id = "elegoo-8k-standard"
 brand = "Elegoo"
 family = "standard"
 name = "8K Standard Resin"
-profile_version = "1.0.0"
+profile_version = "1.1.0"
 
 [intent]
 target_layer_height_mm = 0.05
@@ -11,6 +11,7 @@ target_layer_height_mm = 0.05
 [defaults]
 density_g_ml = 1.1
 bottom_layer_count = 5
+price_per_liter = 24.19
 support_overhang_angle_deg = 45.0
 
 [defaults.scale_compensation_pct]
@@ -19,8 +20,105 @@ y = 0.0
 z = 0.0
 
 [per_printer.generic-machine]
-normal_exposure_sec = 2.5
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.8
 bottom_exposure_sec = 30.0
 lift_distance_mm = 6.0
 lift_speed_mm_min = 60.0
 retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-jupiter-2-goo]
+light_off_delay_s = 1.0
+normal_exposure_sec = 3.25
+bottom_exposure_sec = 32.5
+lift_distance_mm = 9.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 390.0
+
+[per_printer.elegoo-mars-4-goo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-4-ultra-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 5.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-5-goo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 3.0
+bottom_exposure_sec = 30.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 75.0
+retract_speed_mm_min = 230.0
+
+[per_printer.elegoo-mars-5-ultra-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-saturn-2-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-3-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-3-ultra-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 90.0
+retract_speed_mm_min = 320.0
+
+[per_printer.elegoo-saturn-4-goo]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 35.0
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0
+
+[per_printer.elegoo-saturn-4-ultra-16k-ctb]
+light_off_delay_s = 1.2
+normal_exposure_sec = 2.55
+bottom_exposure_sec = 29.5
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-saturn-4-ultra-ctb]
+light_off_delay_s = 1.0
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 30.0
+lift_distance_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+
+[per_printer.elegoo-saturn-8k-ctb]
+light_off_delay_s = 0.5
+normal_exposure_sec = 2.75
+bottom_exposure_sec = 27.5
+lift_distance_mm = 7.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 180.0

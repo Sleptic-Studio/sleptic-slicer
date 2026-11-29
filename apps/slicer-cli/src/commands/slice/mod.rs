@@ -49,6 +49,10 @@ pub(crate) struct SliceArgs {
     pub layer_height: Option<PositiveFiniteMm>,
     pub first_layer_height: Option<PositiveFiniteMm>,
     pub aa: AaLevel,
+    /// Variable layer height's allowed step, mm (R282); `None` keeps the
+    /// project's own setting.
+    pub variable_layers: Option<PositiveFiniteMm>,
+    pub variable_layer_min: Option<PositiveFiniteMm>,
     pub verbose: bool,
     pub no_auto_place: bool,
     pub repair: bool,
@@ -156,7 +160,7 @@ fn one_plate(args: SliceArgs, libraries: &ProfileLibraries) -> Result<()> {
     };
     let plate_id = plate.id;
     // Settings saved with the plate win over the flags they overlap.
-    let saved = plate
+    let mut saved = plate
         .settings
         .as_deref()
         .and_then(|text| PlateSettings::parse(text).ok())
@@ -172,6 +176,17 @@ fn one_plate(args: SliceArgs, libraries: &ProfileLibraries) -> Result<()> {
     // centred on the plate unless told otherwise.
     if !is_project && !args.no_auto_place {
         place_on_plate(&mut scene, &printer.hardware.build_volume())?;
+    }
+    if args.variable_layers.is_some() {
+        saved.process.variable_layer_step_mm = args.variable_layers;
+        // The tool is per model in the app (R287); here it is on for all.
+        for id in scene.reachable_leaves(sc_scene::CsgPolicy::Descend, sc_scene::ReferencePolicy::Skip)? {
+            let meta = sc_print_glue::adaptive_layers::marked_meta(scene.node(id).and_then(|n| n.meta.as_ref()), true);
+            scene.set_node_meta(id, meta)?;
+        }
+    }
+    if args.variable_layer_min.is_some() {
+        saved.process.variable_layer_min_mm = args.variable_layer_min;
     }
     let params = SlicingParams {
         process_overrides: saved.process,
@@ -245,9 +260,7 @@ fn one_plate(args: SliceArgs, libraries: &ProfileLibraries) -> Result<()> {
     };
 
     let mut options = WriterOptions::from_profile(&profile, VERSION);
-    if let Some(mesh) = scene.merge_meshes()? {
-        options = options.with_preview_mesh(&mesh);
-    }
+    options = options.with_preview_scene(&scene)?;
     // Resolved now, used after the raster work: geometry-only formats still
     // export when the resin has no full calibration.
     let resolved = sc_print_profiles::resolve(&printer, &material, &saved.process);

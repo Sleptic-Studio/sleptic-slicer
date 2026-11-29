@@ -200,7 +200,8 @@ pub(crate) fn brand_lockup(label: &str) -> TextOutline {
 }
 
 /// The plate tool icon for tile `slot` (1 clear, 2 orient, 3 arrange, 4 lock,
-/// 5 settings) in its 24-unit viewBox; slot 0 (the plate number) is text.
+/// 5 add a plate, 6 the plate's resin) in its 24-unit viewBox; slot 0 (the
+/// plate number) is text.
 pub(crate) fn plate_icon(slot: usize) -> &'static TextOutline {
     static ICONS: std::sync::OnceLock<[TextOutline; 7]> = std::sync::OnceLock::new();
     let icons = ICONS.get_or_init(|| {
@@ -210,10 +211,12 @@ pub(crate) fn plate_icon(slot: usize) -> &'static TextOutline {
             svg_outline(include_str!("../ui/icons/rotate.svg")),
             svg_outline(include_str!("../ui/icons/arrange.svg")),
             svg_outline(include_str!("../ui/icons/lock.svg")),
-            svg_outline(include_str!("../ui/icons/gear.svg")),
-            // A plus framed by a plate outline: a bare plus, turned with the
-            // tile, read as a close "x" from the default camera.
+            // Add a plate (R344; it was the plate's settings, which stay in
+            // the plate's right-click menu).
             svg_outline(include_str!("../ui/icons/plate-add.svg")),
+            // The plate's resin (R337; it was Add plate, now its own button
+            // beside the 3D view, R335).
+            svg_outline(include_str!("../ui/icons/plate-resin.svg")),
         ]
     });
     &icons[slot.min(6)]

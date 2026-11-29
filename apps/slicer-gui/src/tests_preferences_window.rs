@@ -72,21 +72,23 @@ fn pills(row: &ResinProfileEntry) -> Vec<(String, CalibrationTagClass)> {
 }
 #[test]
 fn filter_and_position_boundary_table() {
-    let tabs = vec!["All".into(), "Factory".into(), "Elsewhere".into()];
+    // R293: "Your printers" first, then "All", then the makers.
+    let tabs = vec!["Your printers".into(), "All".into(), "Factory".into(), "Elsewhere".into()];
     for (index, expected) in [
         (-1, None),
         (0, None),
-        (1, Some("Factory")),
-        (2, Some("Elsewhere")),
-        (3, None),
+        (1, None),
+        (2, Some("Factory")),
+        (3, Some("Elsewhere")),
+        (4, None),
     ] {
         assert_eq!(brand_at(&tabs, index), expected);
     }
     for (label, index) in [
-        (None, 0),
-        (Some("All"), 0),
-        (Some("Factory"), 1),
-        (Some("missing"), 0),
+        (None, 1),
+        (Some("All"), 1),
+        (Some("Factory"), 2),
+        (Some("missing"), 1),
     ] {
         assert_eq!(brand_position(&tabs, label), index);
     }
@@ -360,7 +362,8 @@ fn valid_selections_favourites_and_external_bus_updates_match_the_catalog() {
         bus.current_values().default_resin,
         Some(library.resin_list()[0].id.clone())
     );
-    ui.invoke_printer_maker_picked(0);
+    // "All" (R293: tab 0 is "Your printers").
+    ui.invoke_printer_maker_picked(1);
     ui.invoke_printer_star_toggled(1);
     assert!(
         bus.current_values()
